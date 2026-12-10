@@ -75,6 +75,7 @@ def _preflight(
     policy="auto",
     speaker_detection=True,
     fmt="json",
+    torch_cuda_available=None,
 ):
     config = TranscriptRunConfig(
         model_name="medium",
@@ -96,6 +97,7 @@ def _preflight(
         hf_token="hf_test" if diarization_device is not None else None,
         effective_diarization_device=diarization_device,
         missing_hf_token=False,
+        torch_cuda_available=torch_cuda_available,
     )
 
 
@@ -380,18 +382,13 @@ def test_frame_device_resolution_matches_the_platform_execution_backend(
     assert resolve_frame_device(preflight) == expected
 
 
-def test_frame_device_resolution_avoids_cuda_with_cpu_only_torch_wheel(monkeypatch):
-    monkeypatch.setitem(sys.modules, "torch", None)
-    monkeypatch.setattr(
-        importlib.metadata,
-        "version",
-        lambda name: "2.8.0+cpu" if name == "torch" else "1.0.0",
-    )
+def test_frame_device_resolution_avoids_cuda_with_cpu_only_torch_wheel():
     preflight = _preflight(
         runtime=LINUX,
         backend="faster-whisper",
         transcription_device="cuda",
         diarization_device="cpu",
+        torch_cuda_available=False,
     )
 
     assert resolve_frame_device(preflight) == "cpu"

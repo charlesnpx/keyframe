@@ -248,25 +248,29 @@ def test_preflight_avoids_cuda_diarization_with_cpu_only_torch_wheel(monkeypatch
         "version",
         lambda name: "2.8.0+cpu" if name == "torch" else "1.0.0",
     )
+    monkeypatch.setattr(
+        transcript,
+        "probe_cuda_available",
+        lambda *, environ=None: True,
+    )
 
     result = preflight_transcript_run(
         _config(),
         environment={"HF_TOKEN": "hf_test"},
         runtime_platform=LINUX,
-        cuda_probe=lambda: True,
         faster_whisper_probe=lambda: True,
     )
 
     assert result.effective_backend == "faster-whisper"
     assert result.transcription_device == "cuda"
     assert result.effective_diarization_device == "cpu"
+    assert result.torch_cuda_available is False
 
     with pytest.raises(transcript.UnsupportedDiarizationDeviceError):
         preflight_transcript_run(
             _config(diarization_device="cuda"),
             environment={"HF_TOKEN": "hf_test"},
             runtime_platform=LINUX,
-            cuda_probe=lambda: True,
             faster_whisper_probe=lambda: True,
         )
 

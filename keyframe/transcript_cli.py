@@ -66,6 +66,7 @@ class TranscriptPreflight:
     hf_token: str | None
     effective_diarization_device: str | None
     missing_hf_token: bool
+    torch_cuda_available: bool | None = None
 
     @property
     def diarization_enabled(self) -> bool:
@@ -128,6 +129,7 @@ def preflight_transcript_run(
 
     environment = os.environ if environment is None else environment
     runtime_platform = runtime_platform or transcript.current_runtime_platform()
+    use_default_cuda_probe = cuda_probe is None
     cuda_probe = cuda_probe or (
         lambda: transcript.probe_cuda_available(environ=environment)
     )
@@ -170,6 +172,11 @@ def preflight_transcript_run(
         if effective_backend == "mlx"
         else ("cuda" if has_cuda() else "cpu")
     )
+    torch_cuda_available = (
+        has_cuda() and not _torch_is_cpu_only_wheel()
+        if use_default_cuda_probe
+        else has_cuda()
+    )
     raw_token = environment.get("HF_TOKEN") or ""
     hf_token = raw_token.strip() or None
     missing_hf_token = bool(config.speaker_detection and hf_token is None)
@@ -181,7 +188,7 @@ def preflight_transcript_run(
         else:
             effective_diarization_device = transcript.resolve_diarization_device(
                 requested_device,
-                cuda_available=has_cuda() and not _torch_is_cpu_only_wheel(),
+                cuda_available=torch_cuda_available,
                 mps_available=has_mps(),
                 runtime_platform=runtime_platform,
             )
@@ -194,6 +201,7 @@ def preflight_transcript_run(
         hf_token=hf_token,
         effective_diarization_device=effective_diarization_device,
         missing_hf_token=missing_hf_token,
+        torch_cuda_available=torch_cuda_available,
     )
 
 

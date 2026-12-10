@@ -30,7 +30,6 @@ from keyframe.transcript_cli import (
     _print_preflight,
     _print_schedule,
     _print_transcript_result,
-    _torch_is_cpu_only_wheel,
     _write_final_outputs,
 )
 
@@ -208,7 +207,7 @@ def resolve_frame_device(preflight: TranscriptPreflight) -> str:
     )
     if (
         any(device == "cuda" or device.startswith("cuda:") for device in devices)
-        and not _torch_is_cpu_only_wheel()
+        and preflight.torch_cuda_available is not False
     ):
         return "cuda"
     return "cpu"
