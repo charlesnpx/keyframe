@@ -1,4 +1,4 @@
-"""Resource admission, worker budgets, and MLX-to-Whisper fallback policy."""
+"""Resource admission, worker budgets, and automatic transcription fallback policy."""
 
 from __future__ import annotations
 
@@ -184,6 +184,10 @@ def transcription_demand(
         if device not in (None, "mlx"):
             raise ValueError("MLX transcription must use the mlx device")
         effective_device = "mlx"
+    elif backend == "faster-whisper":
+        effective_device = (device or "cuda").strip().lower()
+        if effective_device != "cuda" and not effective_device.startswith("cuda:"):
+            raise ValueError("faster-whisper transcription must use a cuda device")
     elif backend == "whisper":
         effective_device = (device or "cpu").strip().lower()
         if effective_device != "cpu" and not (
@@ -191,7 +195,9 @@ def transcription_demand(
         ):
             raise ValueError("OpenAI Whisper device must be cpu or cuda")
     else:
-        raise ValueError("effective transcription backend must be mlx or whisper")
+        raise ValueError(
+            "effective transcription backend must be mlx, faster-whisper, or whisper"
+        )
     return StageDemand("transcription", effective_device, memory_gib * GIB)
 
 
@@ -636,11 +642,11 @@ def complete_transcription_with_auto_fallback(
     final_output_paths: Iterable[str | Path] = (),
     clock: Callable[[], float] = time.monotonic,
 ) -> TranscriptionExecution:
-    """Complete MLX auto mode, relaunching eligible failures in a fresh worker.
+    """Complete auto mode, relaunching eligible MLX or faster-whisper failures.
 
     The initial handle is always fully joined by ``StageSupervisor.complete``
     before this function considers fallback. A fresh resource probe then decides
-    whether CPU Whisper may overlap any still-running companion stages.
+    whether the Whisper fallback may overlap any still-running companion stages.
     """
 
     from keyframe.stage_supervisor import (
@@ -654,23 +660,27 @@ def complete_transcription_with_auto_fallback(
     except StageWorkerError as exc:
         if (
             requested_backend != "auto"
-            or effective_backend != "mlx"
+            or effective_backend not in {"mlx", "faster-whisper"}
             or not exc.fallback_eligible
         ):
             raise
+        backend_label = "MLX" if effective_backend == "mlx" else "faster-whisper"
         process = transcription_handle.process
         if process.is_alive() or process.exitcode is None:
             raise StageProtocolError(
-                "MLX worker must exit before starting its Whisper fallback"
+                f"{backend_label} worker must exit before starting its Whisper fallback"
             ) from exc
 
         still_running = tuple(
             active for active in active_stages if _handle_is_running(active.handle)
         )
+        fallback_device = (
+            "cuda" if effective_backend == "faster-whisper" else "cpu"
+        )
         fallback = transcription_demand(
             model_name,
             backend="whisper",
-            device="cpu",
+            device=fallback_device,
         )
         fallback_schedule = scheduler.decide(
             (fallback, *(active.demand for active in still_running))
@@ -696,9 +706,12 @@ def complete_transcription_with_auto_fallback(
                         )
                     )
 
+        fallback_label = "CPU Whisper" if fallback_device == "cpu" else "Whisper"
         scheduler.logger.warning(
-            "Eligible MLX failure (%s); starting fresh CPU Whisper worker with %s threads",
+            "Eligible %s failure (%s); starting fresh %s worker with %s threads",
+            backend_label,
             exc.error_type or type(exc).__name__,
+            fallback_label,
             fallback_schedule.cpu_threads_for("transcription"),
         )
         try:

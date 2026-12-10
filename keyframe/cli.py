@@ -649,7 +649,7 @@ def _add_extract_args(parser):
                         choices=["txt", "srt", "vtt", "json"],
                         help="Transcript format (default: txt)")
     parser.add_argument("--transcription-backend", default="auto",
-                        choices=["auto", "mlx", "whisper"],
+                        choices=["auto", "mlx", "faster-whisper", "whisper"],
                         help="Transcription backend (default: auto)")
     parser.add_argument("--diarization-device", default="auto",
                         choices=["auto", "cpu", "mps", "cuda"],
