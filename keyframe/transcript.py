@@ -19,12 +19,14 @@ Models in order of speed -> accuracy:
 from __future__ import annotations
 
 import argparse
+import importlib.util
 import io
 import json
 import math
 import os
 import platform
 import re
+import subprocess
 import sys
 import time
 import warnings
@@ -39,7 +41,7 @@ from keyframe.artifacts import atomic_write_json, atomic_write_text, reject_path
 
 
 PYANNOTE_MODEL = "pyannote/speaker-diarization-community-1"
-TRANSCRIPTION_BACKENDS = ("auto", "mlx", "whisper")
+TRANSCRIPTION_BACKENDS = ("auto", "mlx", "faster-whisper", "whisper")
 DIARIZATION_DEVICES = ("auto", "cpu", "mps", "cuda")
 MLX_MINIMUM_MACOS_MAJOR = 14
 MLX_MINIMUM_DARWIN_MAJOR = 23
@@ -189,6 +191,10 @@ class RuntimePlatform:
             and self.darwin_major >= MLX_MINIMUM_DARWIN_MAJOR
         )
 
+    @property
+    def supports_faster_whisper(self) -> bool:
+        return self.system == "Linux"
+
 
 class TranscriptionError(RuntimeError):
     """Base class for stage errors that callers may classify without string parsing."""
@@ -244,6 +250,10 @@ class MLXInferenceError(MLXBackendError):
 
 class MLXTranscriptValidationError(MLXInferenceError):
     """MLX returned structurally valid JSON that fails transcript validation."""
+
+
+class FasterWhisperBackendError(TranscriptionError):
+    """A faster-whisper failure for which auto mode may start a fresh Whisper process."""
 
 
 @dataclass(frozen=True)
@@ -933,6 +943,42 @@ def _assign_speakers(
     return tuple(labeled_segments)
 
 
+def probe_cuda_available(
+    *,
+    environ: Mapping[str, str] | None = None,
+    timeout: float = 2.0,
+) -> bool:
+    """Return whether nvidia-smi reports a visible CUDA GPU without importing Torch."""
+    from keyframe.paddle_runtime import parse_nvidia_smi_devices
+
+    env = os.environ if environ is None else environ
+    if "CUDA_VISIBLE_DEVICES" in env:
+        tokens = tuple(
+            token.strip()
+            for token in env.get("CUDA_VISIBLE_DEVICES", "").split(",")
+            if token.strip()
+        )
+        if not tokens or tokens == ("-1",):
+            return False
+    try:
+        result = subprocess.run(
+            (
+                "nvidia-smi",
+                "--query-gpu=index,uuid,name,compute_cap",
+                "--format=csv,noheader,nounits",
+            ),
+            check=False,
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+        )
+    except (OSError, subprocess.SubprocessError, TimeoutError):
+        return False
+    if result.returncode != 0:
+        return False
+    return bool(parse_nvidia_smi_devices(result.stdout, environ=env))
+
+
 def cuda_is_available() -> bool:
     try:
         import torch
@@ -941,6 +987,16 @@ def cuda_is_available() -> bool:
     try:
         return bool(torch.cuda.is_available())
     except (AttributeError, RuntimeError):
+        return False
+
+
+def faster_whisper_is_available() -> bool:
+    """Return whether faster_whisper can be imported without importing it or PyAV."""
+    if "faster_whisper" in sys.modules:
+        return sys.modules["faster_whisper"] is not None
+    try:
+        return importlib.util.find_spec("faster_whisper") is not None
+    except (ImportError, ModuleNotFoundError, ValueError):
         return False
 
 
@@ -1148,27 +1204,64 @@ def current_runtime_platform() -> RuntimePlatform:
 def resolve_transcription_backend(
     requested: str,
     runtime_platform: RuntimePlatform | None = None,
+    *,
+    cuda_probe: Callable[[], bool] | None = None,
+    faster_whisper_probe: Callable[[], bool] | None = None,
 ) -> str:
     if requested not in TRANSCRIPTION_BACKENDS:
         choices = ", ".join(TRANSCRIPTION_BACKENDS)
         raise ValueError(f"unknown transcription backend {requested!r}; choose from: {choices}")
 
     runtime_platform = runtime_platform or current_runtime_platform()
+    probe_faster_whisper = faster_whisper_probe or faster_whisper_is_available
+    probe_cuda = cuda_probe or probe_cuda_available
+
     if requested == "auto":
-        return "mlx" if runtime_platform.supports_mlx_whisper else "whisper"
-    if requested == "mlx" and not runtime_platform.supports_mlx_whisper:
-        raise UnsupportedTranscriptionBackendError(
-            "MLX transcription requires Apple Silicon running macOS 14 or newer "
-            f"(detected system={runtime_platform.system!r}, "
-            f"machine={runtime_platform.machine!r}, "
-            f"macos_major={runtime_platform.macos_major!r}, "
-            f"darwin_major={runtime_platform.darwin_major!r})"
-        )
+        if runtime_platform.supports_mlx_whisper:
+            return "mlx"
+        if (
+            runtime_platform.supports_faster_whisper
+            and bool(probe_faster_whisper())
+            and bool(probe_cuda())
+        ):
+            return "faster-whisper"
+        return "whisper"
+    if requested == "mlx":
+        if not runtime_platform.supports_mlx_whisper:
+            raise UnsupportedTranscriptionBackendError(
+                "MLX transcription requires Apple Silicon running macOS 14 or newer "
+                f"(detected system={runtime_platform.system!r}, "
+                f"machine={runtime_platform.machine!r}, "
+                f"macos_major={runtime_platform.macos_major!r}, "
+                f"darwin_major={runtime_platform.darwin_major!r})"
+            )
+        return "mlx"
+    if requested == "faster-whisper":
+        if not runtime_platform.supports_faster_whisper:
+            raise UnsupportedTranscriptionBackendError(
+                "faster-whisper transcription requires Linux with an available CUDA GPU "
+                f"(detected system={runtime_platform.system!r}, "
+                f"machine={runtime_platform.machine!r}); use --transcription-backend auto "
+                "or --transcription-backend whisper instead"
+            )
+        if not bool(probe_faster_whisper()):
+            raise UnsupportedTranscriptionBackendError(
+                "faster-whisper transcription was requested, but faster_whisper is not "
+                "installed or importable; install faster-whisper or rerun with "
+                "--transcription-backend whisper"
+            )
+        if not bool(probe_cuda()):
+            raise UnsupportedTranscriptionBackendError(
+                "faster-whisper transcription requires an available CUDA GPU, but no "
+                "CUDA device was detected; check nvidia-smi and CUDA_VISIBLE_DEVICES "
+                "or rerun with --transcription-backend whisper"
+            )
+        return "faster-whisper"
     return requested
 
 
 def is_auto_fallback_eligible(exc: BaseException) -> bool:
-    return isinstance(exc, MLXBackendError)
+    return isinstance(exc, (MLXBackendError, FasterWhisperBackendError))
 
 
 def _load_mlx_runtime() -> MLXRuntime:
@@ -1323,6 +1416,108 @@ def _extract_with_mlx(
         ) from exc
 
 
+def _load_faster_whisper_model_class() -> Callable[..., Any]:
+    try:
+        from faster_whisper import WhisperModel
+    except (AttributeError, ImportError, OSError) as exc:
+        raise FasterWhisperBackendError(
+            "the faster-whisper runtime could not be imported"
+        ) from exc
+    if not callable(WhisperModel):
+        raise FasterWhisperBackendError("faster_whisper.WhisperModel is not callable")
+    return WhisperModel
+
+
+def _extract_with_faster_whisper(
+    video: Path,
+    model_name: str,
+    runtime_platform: RuntimePlatform | None = None,
+) -> TranscriptionResult:
+    runtime_platform = runtime_platform or current_runtime_platform()
+    if not runtime_platform.supports_faster_whisper:
+        raise UnsupportedTranscriptionBackendError(
+            "faster-whisper transcription requires Linux with an available CUDA GPU "
+            f"(detected system={runtime_platform.system!r}, "
+            f"machine={runtime_platform.machine!r}); use --transcription-backend auto "
+            "or --transcription-backend whisper instead"
+        )
+    if model_name not in MLX_MODEL_SPECS:
+        raise ValueError(f"unsupported faster-whisper model size: {model_name!r}")
+
+    print("Importing faster-whisper runtime...")
+    whisper_model_cls = _load_faster_whisper_model_class()
+
+    print("Loading faster-whisper model...")
+    try:
+        model = whisper_model_cls(
+            model_name,
+            device="cuda",
+            compute_type="float16",
+        )
+    except TranscriptionCancelled:
+        raise
+    except Exception as exc:
+        raise FasterWhisperBackendError(
+            f"failed to load faster-whisper model {model_name!r} on CUDA float16"
+        ) from exc
+
+    print("Transcribing with faster-whisper (CUDA float16)...")
+    try:
+        transcribe_result = model.transcribe(
+            str(video),
+            beam_size=5,
+            vad_filter=False,
+            word_timestamps=False,
+            condition_on_previous_text=True,
+        )
+        if (
+            not isinstance(transcribe_result, Sequence)
+            or isinstance(transcribe_result, (str, bytes))
+            or len(transcribe_result) != 2
+        ):
+            raise TypeError(
+                "faster-whisper transcription result must be a (segments, info) pair"
+            )
+        raw_segments_iter, info = transcribe_result
+        if not isinstance(raw_segments_iter, Iterable) or isinstance(
+            raw_segments_iter, (str, bytes, Mapping)
+        ):
+            raise TypeError("faster-whisper transcription result has no segment iterable")
+
+        raw_segments = [
+            {"start": segment.start, "end": segment.end, "text": segment.text}
+            for segment in raw_segments_iter
+        ]
+        try:
+            segments = _normalize_inference_segments(
+                raw_segments,
+                backend="faster-whisper",
+            )
+        except CheckpointValidationError as exc:
+            raise FasterWhisperBackendError(
+                "faster-whisper transcript failed validation"
+            ) from exc
+
+        language_value = getattr(info, "language", None)
+        language = str(language_value) if language_value else "unknown"
+        return TranscriptionResult(
+            segments,
+            language,
+            {
+                "device": "cuda",
+                "compute_type": "float16",
+            },
+        )
+    except TranscriptionCancelled:
+        raise
+    except FasterWhisperBackendError:
+        raise
+    except Exception as exc:
+        raise FasterWhisperBackendError(
+            f"faster-whisper inference failed for model {model_name!r}"
+        ) from exc
+
+
 def _extract_with_whisper(video: Path, model_name: str) -> TranscriptionResult:
     try:
         import whisper
@@ -1361,9 +1556,21 @@ def _extract_with_transcription_backend(
     model_name: str,
     requested_backend: str,
     runtime_platform: RuntimePlatform | None = None,
+    *,
+    resolved_backend: str | None = None,
 ) -> TranscriptionResult:
     runtime_platform = runtime_platform or current_runtime_platform()
-    effective_backend = resolve_transcription_backend(requested_backend, runtime_platform)
+    if resolved_backend is not None:
+        if resolved_backend not in TRANSCRIPTION_BACKENDS or resolved_backend == "auto":
+            raise ValueError(
+                f"invalid resolved transcription backend {resolved_backend!r}"
+            )
+        effective_backend = resolved_backend
+    else:
+        effective_backend = resolve_transcription_backend(
+            requested_backend,
+            runtime_platform,
+        )
     print(
         "Transcription backend: "
         f"requested={requested_backend}, effective={effective_backend}"
@@ -1375,6 +1582,13 @@ def _extract_with_transcription_backend(
             f"{model_spec.repository}@{model_spec.revision}"
         )
         return _extract_with_mlx(video, model_name, runtime_platform)
+    if effective_backend == "faster-whisper":
+        print(f"faster-whisper model: {model_name} (device=cuda, compute_type=float16)")
+        return _extract_with_faster_whisper(
+            video,
+            model_name,
+            runtime_platform,
+        )
     return _extract_with_whisper(video, model_name)
 
 
@@ -1464,7 +1678,7 @@ def extract_transcript(
         speaker_detection:
                      Attempt pyannote speaker detection when HF_TOKEN is set
         transcription_backend:
-                     Transcription backend: auto, mlx, or whisper
+                     Transcription backend: auto, mlx, faster-whisper, or whisper
 
     Returns:
         (segments, language) tuple

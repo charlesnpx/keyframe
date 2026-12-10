@@ -61,13 +61,15 @@ models or touch a Hugging Face cache.
 ### Adopted runtime behavior
 
 The CLI is the supported product surface. `--transcription-backend auto`
-selects MLX on supported Macs and OpenAI Whisper elsewhere. Explicit MLX fails
-during preflight on unsupported machines, before imports or model acquisition.
-An eligible automatic MLX import, acquisition, load, or inference failure exits
-that process before a fresh CPU Whisper fallback starts. On supported Macs, the
-exact immutable model revision is first resolved with local-only cache access;
-network resolution is attempted only for a genuine cache miss. Reliable worker
-metadata records the resolution source and duration.
+selects MLX on supported Macs, `faster-whisper` on Linux when CUDA is available
+and `faster_whisper` is importable, and OpenAI Whisper elsewhere. Explicit MLX
+and `faster-whisper` requests fail during preflight on unsupported or
+unprepared machines, before imports or model acquisition. An eligible automatic
+MLX or `faster-whisper` import, acquisition, load, or inference failure exits
+that process before a fresh OpenAI Whisper fallback starts. On supported Macs,
+the exact immutable model revision is first resolved with local-only cache
+access; network resolution is attempted only for a genuine cache miss. Reliable
+worker metadata records the resolution source and duration.
 
 `transcript.raw.json` is atomically published immediately after transcription,
 before pyannote speaker assignment. A successful diarization pass separately
@@ -157,7 +159,66 @@ diarization checkpoints, final TXT/JSON speaker-labeled transcripts, and the
 candidate frame manifest were present; the machine-readable report passed all
 checked-in thresholds with no failures.
 
-## 2. WhisperKit and SpeakerKit
+## 2. faster-whisper (CTranslate2 FP16 on Linux CUDA)
+
+[faster-whisper](https://github.com/SYSTRAN/faster-whisper) runs Whisper models
+through CTranslate2 on Linux NVIDIA CUDA without adding new package
+dependencies (`faster-whisper` and `ctranslate2` are already installed through
+`whisperx==3.8.6`).
+
+Status: implemented and unit-tested as the automatic Linux CUDA backend when
+`faster_whisper` is importable and an NVIDIA GPU is visible. Hardware benchmark
+verification on a Linux CUDA host (RTX 2080 Ti against the Section 7.2
+thresholds below) is pending.
+
+### Adopted runtime contract
+
+- CLI and config surface: `TRANSCRIPTION_BACKENDS = ("auto", "mlx", "faster-whisper", "whisper")`,
+  exposed through `--transcription-backend faster-whisper`.
+- Automatic selection (`--transcription-backend auto`):
+  - Darwin ARM64 macOS 14+ selects `"mlx"`.
+  - Linux with an available CUDA GPU (probed via `nvidia-smi` without creating
+    a parent-process CUDA context or importing `torch`) and importable
+    `faster_whisper` (checked without importing `faster_whisper` or `av`)
+    selects `"faster-whisper"`.
+  - All other hosts select `"whisper"`.
+- Explicit preflight rejection: `--transcription-backend faster-whisper` fails
+  fast during preflight off Linux, when `faster_whisper` is not importable, or
+  when no visible CUDA GPU is detected. `faster_whisper` and PyAV (`av`) are
+  never imported on macOS.
+- Accuracy-preserving decoding parameters:
+  - `WhisperModel(model_name, device="cuda", compute_type="float16")`
+    (explicitly `float16`, never `int8`, to avoid degrading proper nouns and
+    technical terms).
+  - `model.transcribe(str(video), beam_size=5, vad_filter=False, word_timestamps=False, condition_on_previous_text=True)`.
+- Checkpoint parity: yielded segments pass through
+  `_normalize_inference_segments(..., backend="faster-whisper")` and emit the
+  exact `transcript.raw.json` schema (`start`, `end`, `text`) with the same
+  timestamp monotonicity and catastrophic repetition checks as MLX and OpenAI
+  Whisper.
+- Automatic fallback: eligible `faster-whisper` import, model acquisition,
+  load, CUDA compute, or transcript validation failures in `auto` mode exit the
+  worker process cleanly and retry once in a fresh `openai-whisper` worker
+  through `complete_transcription_with_auto_fallback()`.
+- Scheduler ownership: `faster-whisper` claims the `cuda` accelerator in
+  `transcription_demand()`, so it serializes against other stages claiming the
+  same CUDA device while allowing CPU companion stages when memory admits.
+
+### Promotion and quality thresholds (Linux CUDA)
+
+Hardware benchmark verification of `faster-whisper` (`medium`, `float16`)
+against OpenAI Whisper (`medium`, CUDA) on a Linux RTX 2080 Ti host is pending.
+`scripts/benchmark_transcription.py` currently targets macOS/MLX release
+validation and does not run Linux CUDA benchmarks. Target Section 7.2 thresholds
+for Linux CUDA hardware verification:
+
+- Normalized word agreement >= 99.0%.
+- No opening segment loss and no increase in excess duplicate five-grams versus
+  the baseline.
+- Peak VRAM <= 3.0 GiB (below OpenAI Whisper's ~3.5 GiB).
+- Wall-time speedup >= 2.5x on CUDA.
+
+## 3. WhisperKit and SpeakerKit
 
 [WhisperKit](https://github.com/argmaxinc/argmax-oss-swift) runs Whisper through Core ML. The same project includes SpeakerKit, which runs pyannote Community-1 diarization through Core ML.
 
@@ -166,7 +227,7 @@ checked-in thresholds with no failures.
 - Integration would use a small Swift helper, local server, or subprocess boundary.
 - Compare a recommended nonquantized `large-v3-turbo` configuration before considering compressed models.
 
-## 3. whisper.cpp
+## 4. whisper.cpp
 
 [whisper.cpp](https://github.com/ggml-org/whisper.cpp) is a mature C/C++ Whisper implementation with Metal acceleration and an optional Core ML encoder.
 
@@ -174,7 +235,7 @@ checked-in thresholds with no failures.
 - Decoder and segmentation behavior can differ from OpenAI Whisper despite sharing weights.
 - Test an unquantized F16 model before treating Q5 or Q8 variants as quality-equivalent.
 
-## 4. Apple SpeechTranscriber
+## 5. Apple SpeechTranscriber
 
 [SpeechTranscriber](https://developer.apple.com/documentation/speech/speechtranscriber) and SpeechAnalyzer are system-native on macOS 26 and use downloadable Apple speech models.
 
@@ -182,7 +243,7 @@ checked-in thresholds with no failures.
 - Requires a small Swift helper because the API is Swift-concurrency-oriented.
 - It is a different model, so meeting jargon, accents, punctuation, omissions, and timestamps need independent review.
 
-## 5. Different models through MLX-Audio
+## 6. Different models through MLX-Audio
 
 [MLX-Audio](https://github.com/Blaizzy/mlx-audio) exposes non-Whisper speech models on Apple Silicon.
 

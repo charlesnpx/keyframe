@@ -23,6 +23,7 @@ from keyframe.stage_scheduler import (
 )
 from keyframe.stage_supervisor import (
     StageCheckpointError,
+    StageProtocolError,
     StageSupervisor,
     StageWorkerError,
     TranscriptionWorkerRequest,
@@ -95,6 +96,21 @@ def test_auto_schedule_covers_device_pairings(first, second, expected_mode):
     decision = _scheduler().decide((first, second))
 
     assert decision.mode == expected_mode
+
+
+def test_faster_whisper_stage_scheduler_demand_and_device_pairings():
+    demand = transcription_demand("medium", backend="faster-whisper")
+    assert demand.device == "cuda"
+    assert demand.accelerator == "cuda:0"
+    assert demand.memory_bytes == 6 * GIB
+
+    with pytest.raises(ValueError, match="cuda"):
+        transcription_demand("medium", backend="faster-whisper", device="cpu")
+
+    scheduler = _scheduler()
+    assert scheduler.decide((demand, diarization_demand("cpu"))).mode == "parallel"
+    assert scheduler.decide((demand, diarization_demand("cuda"))).mode == "serial"
+    assert scheduler.decide((demand, frame_demand("cuda"))).mode == "serial"
 
 
 @pytest.mark.parametrize("cpus", [1, 2, 3])
@@ -628,6 +644,65 @@ def test_cancellation_and_checkpoint_write_failures_are_not_worker_fallbacks(
     assert not terminal.messages[0].fallback_eligible
 
 
+def test_transcription_worker_resolves_backend_once_and_matches_executed_backend(
+    tmp_path,
+    monkeypatch,
+):
+    terminal = _TerminalCapture()
+    probe_calls = 0
+    executed = []
+
+    def flaky_cuda_probe():
+        nonlocal probe_calls
+        probe_calls += 1
+        return probe_calls == 1
+
+    monkeypatch.setattr(
+        transcript,
+        "current_runtime_platform",
+        lambda: transcript.RuntimePlatform("Linux", "x86_64", None, 6),
+    )
+    monkeypatch.setattr(transcript, "faster_whisper_is_available", lambda: True)
+    monkeypatch.setattr(transcript, "probe_cuda_available", flaky_cuda_probe)
+    monkeypatch.setattr(
+        transcript,
+        "_extract_with_faster_whisper",
+        lambda video, model, _platform: executed.append(("faster-whisper", video, model))
+        or transcript.TranscriptionResult(
+            (transcript.TranscriptSegment(0.0, 1.0, "ok"),),
+            "en",
+            {"device": "cuda", "compute_type": "float16"},
+        ),
+    )
+    monkeypatch.setattr(
+        transcript,
+        "_extract_with_whisper",
+        lambda *_args, **_kwargs: pytest.fail("whisper must not run after faster-whisper resolved"),
+    )
+    monkeypatch.setattr(
+        "keyframe.stage_supervisor.configure_worker_thread_budget",
+        lambda *_args, **_kwargs: None,
+    )
+    request = TranscriptionWorkerRequest(
+        video_path=str(tmp_path / "recording.mp4"),
+        model_name="tiny",
+        requested_backend="auto",
+        checkpoint_path=str(tmp_path / "transcript.raw.json"),
+    )
+
+    transcription_worker_entry(
+        request,
+        terminal,
+        _ProgressCapture(),
+        _UnsetCancellation(),
+    )
+
+    assert probe_calls == 1
+    assert executed == [("faster-whisper", tmp_path / "recording.mp4", "tiny")]
+    assert len(terminal.messages) == 1
+    assert terminal.messages[0].metadata["effective_backend"] == "faster-whisper"
+
+
 class _FakeProcess:
     _next_pid = 1000
 
@@ -808,6 +883,66 @@ def test_checkpoint_failure_never_falls_back():
         )
 
     assert supervisor.started == []
+
+
+def test_auto_faster_whisper_failure_falls_back_to_fresh_whisper_worker():
+    scheduler = _scheduler()
+    eligible_error = StageWorkerError(
+        "transcription",
+        "CUDA load error",
+        exitcode=1,
+        error_type="FasterWhisperBackendError",
+        fallback_eligible=True,
+    )
+
+    initial = _FakeHandle()
+    companion_cuda = _FakeHandle(alive=True)
+    supervisor = _FakeSupervisor(initial, eligible_error)
+
+    result = complete_transcription_with_auto_fallback(
+        supervisor,
+        initial,
+        scheduler=scheduler,
+        video_path="recording.mp4",
+        model_name="medium",
+        requested_backend="auto",
+        effective_backend="faster-whisper",
+        active_stages=(ActiveStage(diarization_demand("cuda"), companion_cuda),),
+        clock=lambda: 9.0,
+    )
+
+    assert result.fallback_used is True
+    assert result.handle is supervisor.started[0][2]
+    assert companion_cuda.waited is True
+    assert result.waited_for_active_stages is True
+    assert supervisor.started[0][1]["requested_backend"] == "whisper"
+
+    explicit_supervisor = _FakeSupervisor(initial, eligible_error)
+    with pytest.raises(StageWorkerError) as raised:
+        complete_transcription_with_auto_fallback(
+            explicit_supervisor,
+            initial,
+            scheduler=scheduler,
+            video_path="recording.mp4",
+            model_name="medium",
+            requested_backend="faster-whisper",
+            effective_backend="faster-whisper",
+        )
+    assert raised.value is eligible_error
+    assert explicit_supervisor.started == []
+
+    still_alive = _FakeHandle(alive=True)
+    alive_supervisor = _FakeSupervisor(still_alive, eligible_error)
+    with pytest.raises(StageProtocolError, match="faster-whisper worker must exit"):
+        complete_transcription_with_auto_fallback(
+            alive_supervisor,
+            still_alive,
+            scheduler=scheduler,
+            video_path="recording.mp4",
+            model_name="medium",
+            requested_backend="auto",
+            effective_backend="faster-whisper",
+        )
 
 
 def _spawned_mlx_failure(request, terminal_send, progress_queue, cancellation_event):

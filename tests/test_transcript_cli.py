@@ -1,5 +1,8 @@
 import errno
+import importlib.metadata
 import json
+import subprocess
+import sys
 from types import SimpleNamespace
 
 import pytest
@@ -195,11 +198,100 @@ def test_preflight_selects_cuda_for_whisper_and_diarization_when_available():
         environment={"HF_TOKEN": "hf_test"},
         runtime_platform=LINUX,
         cuda_probe=lambda: True,
+        faster_whisper_probe=lambda: False,
     )
 
     assert result.effective_backend == "whisper"
     assert result.transcription_device == "cuda"
     assert result.effective_diarization_device == "cuda"
+
+
+def test_preflight_selects_faster_whisper_on_linux_cuda_when_available():
+    result = preflight_transcript_run(
+        _config(),
+        environment={"HF_TOKEN": "hf_test"},
+        runtime_platform=LINUX,
+        cuda_probe=lambda: True,
+        faster_whisper_probe=lambda: True,
+    )
+
+    assert result.effective_backend == "faster-whisper"
+    assert result.transcription_device == "cuda"
+    assert result.effective_diarization_device == "cuda"
+
+
+def test_preflight_respects_cuda_visible_devices_environment(monkeypatch):
+    monkeypatch.setattr(
+        subprocess,
+        "run",
+        lambda *_args, **_kwargs: pytest.fail(
+            "nvidia-smi must not run when CUDA_VISIBLE_DEVICES hides all GPUs"
+        ),
+    )
+
+    result = preflight_transcript_run(
+        _config(),
+        environment={"CUDA_VISIBLE_DEVICES": "", "HF_TOKEN": "hf_test"},
+        runtime_platform=LINUX,
+        faster_whisper_probe=lambda: True,
+    )
+
+    assert result.effective_backend == "whisper"
+    assert result.transcription_device == "cpu"
+    assert result.effective_diarization_device == "cpu"
+
+
+def test_preflight_avoids_cuda_diarization_with_cpu_only_torch_wheel(monkeypatch):
+    monkeypatch.setitem(sys.modules, "torch", None)
+    monkeypatch.setattr(
+        importlib.metadata,
+        "version",
+        lambda name: "2.8.0+cpu" if name == "torch" else "1.0.0",
+    )
+    monkeypatch.setattr(
+        transcript,
+        "probe_cuda_available",
+        lambda *, environ=None: True,
+    )
+
+    result = preflight_transcript_run(
+        _config(),
+        environment={"HF_TOKEN": "hf_test"},
+        runtime_platform=LINUX,
+        faster_whisper_probe=lambda: True,
+    )
+
+    assert result.effective_backend == "faster-whisper"
+    assert result.transcription_device == "cuda"
+    assert result.effective_diarization_device == "cpu"
+    assert result.torch_cuda_available is False
+
+    with pytest.raises(transcript.UnsupportedDiarizationDeviceError):
+        preflight_transcript_run(
+            _config(diarization_device="cuda"),
+            environment={"HF_TOKEN": "hf_test"},
+            runtime_platform=LINUX,
+            faster_whisper_probe=lambda: True,
+        )
+
+
+def test_preflight_rejects_explicit_faster_whisper_when_unavailable():
+    with pytest.raises(transcript.UnsupportedTranscriptionBackendError):
+        preflight_transcript_run(
+            _config(transcription_backend="faster-whisper"),
+            environment={},
+            runtime_platform=LINUX,
+            cuda_probe=lambda: False,
+            faster_whisper_probe=lambda: True,
+        )
+
+    with pytest.raises(transcript.UnsupportedTranscriptionBackendError):
+        preflight_transcript_run(
+            _config(transcription_backend="faster-whisper"),
+            environment={},
+            runtime_platform=SUPPORTED_MAC,
+            cuda_probe=lambda: pytest.fail("macOS must not probe CUDA"),
+        )
 
 
 def test_preflight_honors_forced_cpu_diarization_with_cuda_transcription():
@@ -336,6 +428,7 @@ def test_new_cli_options_default_to_auto():
     [
         ("--transcription-backend", "auto"),
         ("--transcription-backend", "mlx"),
+        ("--transcription-backend", "faster-whisper"),
         ("--transcription-backend", "whisper"),
         ("--diarization-device", "auto"),
         ("--diarization-device", "cpu"),
