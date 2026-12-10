@@ -95,12 +95,11 @@ def detect_scenes(video_path, timestamps, threshold=27.0, frame_skip=0):
     sm.add_detector(ContentDetector(threshold=threshold))
     sm.detect_scenes(video, frame_skip=int(frame_skip), show_progress=True)
     scene_list = sm.get_scene_list()
+    scenes = scene_list_to_sample_ranges(scene_list, timestamps)
 
     if not scene_list:
-        print(f"  No scene cuts detected — treating entire video as one scene")
-        return [(0, len(timestamps) - 1)] if timestamps else []
-
-    scenes = scene_list_to_sample_ranges(scene_list, timestamps)
+        print("  No scene cuts detected — treating entire video as one scene")
+        return scenes
 
     print(f"  Detected {len(scenes)} scenes:")
     for i, (s, e) in enumerate(scenes):
@@ -156,13 +155,9 @@ _PADDLE_THREAD_ENV_VARS = (
     "OPENBLAS_NUM_THREADS",
     "MKL_NUM_THREADS",
 )
-_EXACT_STATIC_CONTENT_DELTA_LIMIT = 0.25
-_EXACT_STATIC_MAX_PIXEL_DIFF = 2
 
 
-def _resolve_paddle_cpu_threads(cpu_threads=None):
-    if cpu_threads is not None:
-        return max(1, int(cpu_threads))
+def _resolve_paddle_cpu_threads():
     raw = os.environ.get("OMP_NUM_THREADS")
     if raw is not None:
         try:
@@ -186,94 +181,51 @@ def _cap_paddle_thread_env(cpu_threads):
             os.environ[var] = str(limit)
 
 
-def _paddle_ocr_constructor(
-    device,
-    *,
-    cpu_threads=None,
-    text_recognition_batch_size=_DEFAULT_PADDLE_REC_BATCH_SIZE,
-):
-    import inspect
+def _unsupported_paddle_kwargs(exc, active_keys):
+    message = str(exc)
+    lowered = message.lower()
+    if (
+        "unexpected keyword argument" not in lowered
+        and "unknown argument" not in lowered
+    ):
+        return ()
+    return tuple(key for key in active_keys if key in message)
 
-    resolved_threads = _resolve_paddle_cpu_threads(cpu_threads)
+
+def _paddle_ocr_constructor(device):
+    resolved_threads = _resolve_paddle_cpu_threads()
     _cap_paddle_thread_env(resolved_threads)
     from paddleocr import PaddleOCR
 
-    base_kwargs = {
+    kwargs = {
         "lang": "en",
         "device": device,
         "use_doc_orientation_classify": False,
         "use_doc_unwarping": False,
         "use_textline_orientation": False,
-    }
-    optional_kwargs = {
         "cpu_threads": resolved_threads,
+        "text_recognition_batch_size": _DEFAULT_PADDLE_REC_BATCH_SIZE,
     }
-    if text_recognition_batch_size is not None:
-        optional_kwargs["text_recognition_batch_size"] = max(
-            1, int(text_recognition_batch_size)
-        )
-
-    supported_optional = {}
-    try:
-        sig = inspect.signature(PaddleOCR.__init__)
-        accepts_var_kw = any(
-            param.kind == inspect.Parameter.VAR_KEYWORD
-            for param in sig.parameters.values()
-        )
-        for key, value in optional_kwargs.items():
-            if accepts_var_kw or key in sig.parameters:
-                supported_optional[key] = value
-    except (TypeError, ValueError):
-        supported_optional = dict(optional_kwargs)
-
-    attempts = [{**base_kwargs, **supported_optional}]
-    if "text_recognition_batch_size" in supported_optional:
-        without_batch = {
-            key: value
-            for key, value in supported_optional.items()
-            if key != "text_recognition_batch_size"
-        }
-        attempts.append({**base_kwargs, **without_batch})
-    if supported_optional:
-        attempts.append(base_kwargs)
-
-    last_type_error = None
-    for kwargs in attempts:
+    optional_keys = ["cpu_threads", "text_recognition_batch_size"]
+    while True:
         try:
             return PaddleOCR(**kwargs)
-        except TypeError as exc:
-            last_type_error = exc
-    raise last_type_error
+        except (TypeError, ValueError) as exc:
+            unsupported = _unsupported_paddle_kwargs(exc, optional_keys)
+            if not unsupported:
+                raise
+            for key in unsupported:
+                kwargs.pop(key, None)
+                optional_keys.remove(key)
 
 
 class ManagedPaddleOCR:
     """Own one explicit PaddleOCR device and one first-use GPU fallback."""
 
-    def __init__(
-        self,
-        device="cpu",
-        runtime_selection=None,
-        constructor=None,
-        *,
-        cpu_threads=None,
-        text_recognition_batch_size=_DEFAULT_PADDLE_REC_BATCH_SIZE,
-    ):
+    def __init__(self, device="cpu", runtime_selection=None, constructor=None):
         self.device = str(device or "cpu")
         self.runtime_selection = runtime_selection
-        self.cpu_threads = _resolve_paddle_cpu_threads(cpu_threads)
-        self.text_recognition_batch_size = (
-            max(1, int(text_recognition_batch_size))
-            if text_recognition_batch_size is not None
-            else None
-        )
-        if constructor is not None:
-            self._constructor = constructor
-        else:
-            self._constructor = lambda target_device: _paddle_ocr_constructor(
-                target_device,
-                cpu_threads=self.cpu_threads,
-                text_recognition_batch_size=self.text_recognition_batch_size,
-            )
+        self._constructor = constructor or _paddle_ocr_constructor
         self._prediction_count = 0
         try:
             self._engine = self._constructor(self.device)
@@ -347,23 +299,13 @@ class ManagedPaddleOCR:
         return result
 
 
-def _load_ocr_engine(
-    ocr_device="cpu",
-    paddle_runtime=None,
-    *,
-    cpu_threads=None,
-    text_recognition_batch_size=_DEFAULT_PADDLE_REC_BATCH_SIZE,
-):
+def _load_ocr_engine(ocr_device="cpu", paddle_runtime=None):
     """Load PaddleOCR engine for non-macOS (called in background thread)."""
-    resolved_threads = _resolve_paddle_cpu_threads(cpu_threads)
     os.environ["FLAGS_use_mkldnn"] = "0"
     os.environ.setdefault("PADDLE_PDX_DISABLE_MODEL_SOURCE_CHECK", "True")
-    _cap_paddle_thread_env(resolved_threads)
     return ManagedPaddleOCR(
         device=ocr_device,
         runtime_selection=paddle_runtime,
-        cpu_threads=resolved_threads,
-        text_recognition_batch_size=text_recognition_batch_size,
     )
 
 
@@ -772,82 +714,6 @@ def _is_macos():
     return platform.system() == "Darwin"
 
 
-def _resolve_candidate_dhash(cand, dhashes=None):
-    if cand.visual.dhash is not None:
-        return int(cand.visual.dhash)
-    if dhashes is not None and 0 <= int(cand.sample_idx) < len(dhashes):
-        return int(dhashes[int(cand.sample_idx)])
-    return None
-
-
-def _resolve_candidate_dwell_id(cand, dwell_ids=None):
-    if cand.temporal.dwell_id is not None:
-        return int(cand.temporal.dwell_id)
-    if dwell_ids is not None and 0 <= int(cand.sample_idx) < len(dwell_ids):
-        return int(dwell_ids[int(cand.sample_idx)])
-    return None
-
-
-def _exact_static_pixel_match(img_cand, img_prev):
-    arr_cand = np.asarray(img_cand)
-    arr_prev = np.asarray(img_prev)
-    if arr_cand.size == 0 or arr_cand.shape != arr_prev.shape:
-        return False
-    if np.array_equal(arr_cand, arr_prev):
-        return True
-    max_diff = int(
-        np.max(np.abs(arr_cand.astype(np.int16) - arr_prev.astype(np.int16)))
-    )
-    return max_diff <= _EXACT_STATIC_MAX_PIXEL_DIFF
-
-
-def _find_exact_static_primary_match(
-    cand,
-    img_cand,
-    same_dwell_primaries,
-    frames,
-    *,
-    frame_metrics=None,
-    dhashes=None,
-    owns_images=False,
-):
-    cand_dhash = _resolve_candidate_dhash(cand, dhashes)
-    if cand_dhash is None:
-        return None
-    for prev in same_dwell_primaries:
-        if prev.evidence.ocr_text is None:
-            continue
-        prev_dhash = _resolve_candidate_dhash(prev, dhashes)
-        if prev_dhash is None or hamming(cand_dhash, prev_dhash) != 0:
-            continue
-
-        content_delta = None
-        if frame_metrics is not None:
-            content_delta = frame_metrics.content_delta_between(
-                cand.sample_idx, prev.sample_idx
-            )
-            if (
-                content_delta is None
-                or float(content_delta) >= _EXACT_STATIC_CONTENT_DELTA_LIMIT
-            ):
-                continue
-
-        img_prev = frames[prev.sample_idx]
-        try:
-            if content_delta is None:
-                from keyframe.visual import mean_abs_content_delta
-
-                content_delta = mean_abs_content_delta(img_cand, img_prev)
-                if float(content_delta) >= _EXACT_STATIC_CONTENT_DELTA_LIMIT:
-                    continue
-            if _exact_static_pixel_match(img_cand, img_prev):
-                return prev
-        finally:
-            if owns_images:
-                img_prev.close()
-    return None
-
-
 def ocr_candidates(
     candidates,
     frames,
@@ -855,11 +721,6 @@ def ocr_candidates(
     *,
     ocr_device="cpu",
     paddle_runtime=None,
-    frame_metrics=None,
-    dwell_ids=None,
-    dhashes=None,
-    static_reuse_primary_idxs=None,
-    static_reuse_primaries=None,
 ):
     """Run OCR on each candidate frame. Uses Apple Vision on macOS, PaddleOCR elsewhere."""
     candidates = candidate_records(candidates)
@@ -867,35 +728,18 @@ def ocr_candidates(
     backend = "Apple Vision" if use_apple else "PaddleOCR"
     print(f"\n── Pass 2b: OCR text extraction ({len(candidates)} frames, {backend}) ──")
 
-    seeded_primaries = (
-        candidate_records(static_reuse_primaries)
-        if static_reuse_primaries is not None
-        else ()
-    )
-    if static_reuse_primary_idxs is not None:
-        primary_idx_set = {int(idx) for idx in static_reuse_primary_idxs}
-    elif seeded_primaries:
-        primary_idx_set = {int(cand.sample_idx) for cand in seeded_primaries}
-    else:
-        primary_idx_set = None
-
-    ocrd_primaries_by_dwell = {}
-
-    def record_primary(record):
-        if (
-            primary_idx_set is None
-            or int(record.sample_idx) not in primary_idx_set
-            or record.evidence.ocr_text is None
-        ):
-            return
-        dwell_id = _resolve_candidate_dwell_id(record, dwell_ids)
-        if dwell_id is not None:
-            ocrd_primaries_by_dwell.setdefault(dwell_id, []).append(record)
-
-    for prev in seeded_primaries:
-        record_primary(prev)
-
+    need_ocr = any(cand.evidence.ocr_text is None for cand in candidates)
     paddle_engine = None
+    if not use_apple and need_ocr:
+        if preloaded_engine is not None:
+            paddle_engine = preloaded_engine
+        else:
+            os.environ.setdefault("PADDLE_PDX_DISABLE_MODEL_SOURCE_CHECK", "True")
+            paddle_engine = ManagedPaddleOCR(
+                device=ocr_device,
+                runtime_selection=paddle_runtime,
+            )
+
     ocr_texts = []
     updated_candidates = []
     owns_images = bool(getattr(frames, "is_disk_backed", False))
@@ -904,7 +748,6 @@ def ocr_candidates(
             raw_text = str(cand.evidence.ocr_text)
             ocr_texts.append(raw_text)
             updated_candidates.append(cand)
-            record_primary(cand)
             preview = raw_text[:120] if raw_text else "(no text)"
             print(f"  [{i+1}/{len(candidates)}] {cand.timestamp:5.1f}s -> "
                   f"cached, {len(raw_text)} chars: \"{preview}\"")
@@ -912,65 +755,14 @@ def ocr_candidates(
 
         img = frames[cand.sample_idx]
         try:
-            if (
-                primary_idx_set is not None
-                and int(cand.sample_idx) not in primary_idx_set
-            ):
-                cand_dwell = _resolve_candidate_dwell_id(cand, dwell_ids)
-                same_dwell = (
-                    ocrd_primaries_by_dwell.get(cand_dwell, ())
-                    if cand_dwell is not None
-                    else ()
-                )
-                matched_primary = (
-                    _find_exact_static_primary_match(
-                        cand,
-                        img,
-                        same_dwell,
-                        frames,
-                        frame_metrics=frame_metrics,
-                        dhashes=dhashes,
-                        owns_images=owns_images,
-                    )
-                    if same_dwell
-                    else None
-                )
-                if matched_primary is not None:
-                    raw_text = str(matched_primary.evidence.ocr_text)
-                    ocr_texts.append(raw_text)
-                    updated_candidates.append(
-                        cand.with_evidence(
-                            ocr_text=raw_text,
-                            ocr_cache_source="exact_static_reuse",
-                        )
-                    )
-                    preview = raw_text[:120] if raw_text else "(no text)"
-                    print(
-                        f"  [{i+1}/{len(candidates)}] {cand.timestamp:5.1f}s -> "
-                        f"exact_static_reuse (sample {matched_primary.sample_idx}), "
-                        f"{len(raw_text)} chars: \"{preview}\""
-                    )
-                    continue
-
-            if not use_apple and paddle_engine is None:
-                if preloaded_engine is not None:
-                    paddle_engine = preloaded_engine
-                else:
-                    os.environ.setdefault("PADDLE_PDX_DISABLE_MODEL_SOURCE_CHECK", "True")
-                    paddle_engine = ManagedPaddleOCR(
-                        device=ocr_device,
-                        runtime_selection=paddle_runtime,
-                    )
             lines = _ocr_apple_vision(img) if use_apple else _ocr_paddle(img, paddle_engine)
         finally:
             if owns_images:
                 img.close()
 
         raw_text = " ".join(lines)
-        updated = cand.with_evidence(ocr_text=raw_text)
         ocr_texts.append(raw_text)
-        updated_candidates.append(updated)
-        record_primary(updated)
+        updated_candidates.append(cand.with_evidence(ocr_text=raw_text))
         preview = raw_text[:120] if raw_text else "(no text)"
         print(f"  [{i+1}/{len(candidates)}] {cand.timestamp:5.1f}s -> "
               f"{len(lines)} lines, {len(raw_text)} chars: \"{preview}\"")

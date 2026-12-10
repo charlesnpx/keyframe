@@ -587,6 +587,82 @@ def test_inline_scene_detection_matches_standalone_cuts_on_hard_cuts_and_scrolls
     assert temporal.scenes
 
 
+@pytest.mark.skipif(
+    shutil.which("ffmpeg") is None,
+    reason="ffmpeg is required to synthesize VFR test video",
+)
+def test_inline_scene_detection_aligns_vfr_cuts_and_covers_all_samples(tmp_path):
+    import keyframe.frames as frames_mod
+
+    height, width = 240, 320
+    slide_a = np.full((height, width, 3), (240, 240, 240), dtype=np.uint8)
+    cv2.rectangle(slide_a, (0, 0), (width, 40), (30, 30, 30), -1)
+    slide_b = np.full((height, width, 3), (30, 30, 50), dtype=np.uint8)
+    cv2.rectangle(slide_b, (40, 40), (280, 200), (200, 60, 60), -1)
+    slide_c = np.full((height, width, 3), (235, 245, 20), dtype=np.uint8)
+    cv2.rectangle(slide_c, (20, 20), (300, 220), (245, 245, 245), 6)
+
+    path_a = tmp_path / "vfr_slide_a.png"
+    path_b = tmp_path / "vfr_slide_b.png"
+    path_c = tmp_path / "vfr_slide_c.png"
+    assert cv2.imwrite(str(path_a), slide_a)
+    assert cv2.imwrite(str(path_b), slide_b)
+    assert cv2.imwrite(str(path_c), slide_c)
+
+    # 30fps (3s) -> cut -> 1fps (3s) -> cut -> 30fps (3s).
+    lines: list[str] = []
+    for _ in range(90):
+        lines.append(f"file '{path_a.name}'")
+        lines.append("duration 0.033333")
+    for _ in range(3):
+        lines.append(f"file '{path_b.name}'")
+        lines.append("duration 1.0")
+    for _ in range(90):
+        lines.append(f"file '{path_c.name}'")
+        lines.append("duration 0.033333")
+    lines.append(f"file '{path_c.name}'")
+
+    concat_file = tmp_path / "vfr_cuts_concat.txt"
+    concat_file.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    video = tmp_path / "vfr_cuts.mp4"
+    subprocess.run(
+        [
+            "ffmpeg",
+            "-y",
+            "-f",
+            "concat",
+            "-safe",
+            "0",
+            "-i",
+            str(concat_file),
+            "-fps_mode",
+            "vfr",
+            "-c:v",
+            "mpeg4",
+            "-pix_fmt",
+            "yuv420p",
+            str(video),
+        ],
+        check=True,
+        capture_output=True,
+    )
+
+    streamed = stream_video_features(
+        video,
+        0.5,
+        embed_images=lambda images: np.ones((len(images), 3), dtype=np.float32),
+        scene_detect_max_fps=15.0,
+        scene_threshold=27.0,
+    )
+    standalone = frames_mod.detect_scenes(str(video), streamed.timestamps, threshold=27.0)
+
+    assert streamed.detected_scenes is not None
+    assert len(streamed.detected_scenes) == 3
+    assert streamed.detected_scenes[0][0] == 0
+    assert streamed.detected_scenes[-1][1] == len(streamed.timestamps) - 1
+    assert streamed.detected_scenes == standalone
+
+
 def test_exact_static_ocr_reuse_never_skips_small_text_badge_change(monkeypatch):
     import keyframe.frames as frames_mod
     from keyframe.dedupe import compute_dhash, hamming
@@ -601,6 +677,7 @@ def test_exact_static_ocr_reuse_never_skips_small_text_badge_change(monkeypatch)
     )
     from keyframe.pipeline.orchestrator import RescueEvidenceStage
     from keyframe.pipeline.trace import NoOpTraceSink
+    from keyframe.scoring import assign_dwell_ids
     from keyframe.visual import build_frame_metric_table
 
     # Build a 1080p UI-like frame with a gentle horizontal luminance slope so
@@ -612,6 +689,12 @@ def test_exact_static_ocr_reuse_never_skips_small_text_badge_change(monkeypatch)
     for row in range(160, 960, 90):
         base_arr[row : row + 2, 300:1820, :] = (170, 175, 185)
 
+    # Sample 0 sits exactly hamming=6 away from base_arr so threshold-5 dwell
+    # numbering (primary_selection) assigns sample 1 dwell_id=1 while default
+    # threshold-6 assign_dwell_ids() keeps samples 0..3 in dwell_id=0.
+    intro_arr = base_arr.copy()
+    intro_arr[270:570, 1380:1500, :] = 140
+
     badge_arr = base_arr.copy()
     # Plant a small 20x10px red validation badge inside the content area.
     badge_arr[300:310, 600:620, :] = (220, 30, 30)
@@ -619,46 +702,56 @@ def test_exact_static_ocr_reuse_never_skips_small_text_badge_change(monkeypatch)
     identical_arr = base_arr.copy()
 
     frames = [
+        Image.fromarray(intro_arr, mode="RGB"),
         Image.fromarray(base_arr, mode="RGB"),
         Image.fromarray(badge_arr, mode="RGB"),
         Image.fromarray(identical_arr, mode="RGB"),
     ]
     dhashes = [compute_dhash(img) for img in frames]
-    metrics = build_frame_metric_table(frames, [0.0, 0.5, 1.0], [0, 15, 30])
+    metrics = build_frame_metric_table(
+        frames, [0.0, 0.5, 1.0, 1.5], [0, 15, 30, 45]
+    )
+
+    assert hamming(dhashes[0], dhashes[1]) == 6
+    assert assign_dwell_ids(dhashes, hamming_threshold=5) == [0, 1, 1, 1]
+    assert assign_dwell_ids(dhashes) == [0, 0, 0, 0]
 
     # Confirm the 20x10px badge fools both dHash and low-res content_delta,
     # proving the full-frame pixel diff check is what prevents a recall miss.
-    assert hamming(dhashes[1], dhashes[0]) == 0
-    assert metrics.content_delta_between(1, 0) < 0.25
-    assert hamming(dhashes[2], dhashes[0]) == 0
-    assert metrics.content_delta_between(2, 0) < 0.25
+    assert hamming(dhashes[2], dhashes[1]) == 0
+    assert metrics.content_delta_between(2, 1) < 0.25
+    assert hamming(dhashes[3], dhashes[1]) == 0
+    assert metrics.content_delta_between(3, 1) < 0.25
 
     ocr_calls: list[int] = []
 
     def fake_ocr(img):
         arr = np.asarray(img)
         if np.array_equal(arr[300:310, 600:620, :], badge_arr[300:310, 600:620, :]):
-            ocr_calls.append(1)
+            ocr_calls.append(2)
             return ["Account form", "Invalid email"]
-        ocr_calls.append(0)
+        ocr_calls.append(1)
         return ["Account form"]
 
     monkeypatch.setattr(frames_mod, "_is_macos", lambda: True)
     monkeypatch.setattr(frames_mod, "_ocr_apple_vision", fake_ocr)
 
+    # Primary carries threshold-5 dwell_id=1 from primary selection; shortlist
+    # candidates have dwell_id=None. RescueEvidenceStage must use one dwell_ids
+    # numbering for both so reuse still triggers on sample 3.
     primary = (
-        CandidateRecord(sample_idx=0, frame_idx=0, timestamp=0.0)
-        .with_visual(clip_cluster=0, dhash=dhashes[0])
-        .with_temporal(scene_id=0)
+        CandidateRecord(sample_idx=1, frame_idx=15, timestamp=0.5)
+        .with_visual(clip_cluster=0, dhash=dhashes[1])
+        .with_temporal(scene_id=0, dwell_id=1)
     )
     rescue_badge = (
-        CandidateRecord(sample_idx=1, frame_idx=15, timestamp=0.5, origin="rescue")
-        .with_visual(clip_cluster=0, dhash=dhashes[1])
+        CandidateRecord(sample_idx=2, frame_idx=30, timestamp=1.0, origin="rescue")
+        .with_visual(clip_cluster=0, dhash=dhashes[2])
         .with_temporal(scene_id=0)
     )
     rescue_identical = (
-        CandidateRecord(sample_idx=2, frame_idx=30, timestamp=1.0, origin="rescue")
-        .with_visual(clip_cluster=0, dhash=dhashes[2])
+        CandidateRecord(sample_idx=3, frame_idx=45, timestamp=1.5, origin="rescue")
+        .with_visual(clip_cluster=0, dhash=dhashes[3])
         .with_temporal(scene_id=0)
     )
 
@@ -674,11 +767,13 @@ def test_exact_static_ocr_reuse_never_skips_small_text_badge_change(monkeypatch)
     )
     sampling = SamplingOutput(
         frame_store=FrameStore(frames=frames),
-        samples=SampleTable(timestamps=[0.0, 0.5, 1.0], frame_indices=[0, 15, 30]),
+        samples=SampleTable(
+            timestamps=[0.0, 0.5, 1.0, 1.5], frame_indices=[0, 15, 30, 45]
+        ),
     )
     features = FeatureOutput(
         dhashes=dhashes,
-        clip_embeddings=np.ones((3, 4), dtype=np.float32),
+        clip_embeddings=np.ones((4, 4), dtype=np.float32),
         frame_metrics=metrics,
     )
 
@@ -689,14 +784,14 @@ def test_exact_static_ocr_reuse_never_skips_small_text_badge_change(monkeypatch)
     ctx = make_context(KeyframeExtractionConfig(), NoOpTraceSink())
     RescueEvidenceStage(_StubPreloader()).run(proposal, sampling, ctx, features=features)
 
-    # OCR must run on both the primary (0) and the 20x10px badge frame (1),
-    # and must NOT run on the truly identical static frame (2).
-    assert ocr_calls == [0, 1]
+    # OCR must run on both the primary (1) and the 20x10px badge frame (2),
+    # and must NOT run on the truly identical static frame (3).
+    assert ocr_calls == [1, 2]
     by_idx = {cand.sample_idx: cand for cand in proposal.rescue_shortlist}
-    assert by_idx[1].evidence.ocr_text == "Account form Invalid email"
-    assert by_idx[1].evidence.ocr_cache_source == "rescue"
-    assert by_idx[2].evidence.ocr_text == "Account form"
-    assert by_idx[2].evidence.ocr_cache_source == "exact_static_reuse"
+    assert by_idx[2].evidence.ocr_text == "Account form Invalid email"
+    assert by_idx[2].evidence.ocr_cache_source == "rescue"
+    assert by_idx[3].evidence.ocr_text == "Account form"
+    assert by_idx[3].evidence.ocr_cache_source == "exact_static_reuse"
 
 
 def test_paddle_ocr_constructor_caps_omp_threads_and_falls_back_cleanly(monkeypatch):
@@ -764,3 +859,31 @@ def test_paddle_ocr_constructor_caps_omp_threads_and_falls_back_cleanly(monkeypa
     fake_mod.PaddleOCR = _LegacyPaddleOCR
     frames_mod._paddle_ocr_constructor("cpu")
     assert seen_legacy == [{"device": "cpu", "lang": "en"}]
+
+    seen_paddlex = []
+
+    class _PaddleXValueErrorOCR:
+        def __init__(self, **kwargs):
+            seen_paddlex.append(dict(kwargs))
+            if "text_recognition_batch_size" in kwargs:
+                raise ValueError("Unknown argument: text_recognition_batch_size")
+
+    fake_mod.PaddleOCR = _PaddleXValueErrorOCR
+    frames_mod._paddle_ocr_constructor("cpu")
+    assert len(seen_paddlex) == 2
+    assert "text_recognition_batch_size" in seen_paddlex[0]
+    assert "text_recognition_batch_size" not in seen_paddlex[1]
+    assert seen_paddlex[1]["cpu_threads"] == 2
+
+    unrelated_attempts = 0
+
+    class _InternalTypeErrorOCR:
+        def __init__(self, **_kwargs):
+            nonlocal unrelated_attempts
+            unrelated_attempts += 1
+            raise TypeError("internal paddle init failure")
+
+    fake_mod.PaddleOCR = _InternalTypeErrorOCR
+    with pytest.raises(TypeError, match="internal paddle init failure"):
+        frames_mod._paddle_ocr_constructor("cpu")
+    assert unrelated_attempts == 1

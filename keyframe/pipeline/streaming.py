@@ -227,39 +227,40 @@ def stream_video_features(
         progress_last = progress_started
         progress_interval_seconds = 30.0
 
-        scene_fps = (
-            fps
-            if fps > 0
-            else (
-                nominal_rate
+        if timing_source == "nominal_source_index_cfr":
+            scene_fps = (
+                float(nominal_rate)
                 if nominal_rate is not None and nominal_rate > 0
                 else 0.0
             )
-        )
+        elif fps > 0:
+            scene_fps = fps
+        elif (
+            video_timing is not None
+            and video_timing.nominal_frame_rate is not None
+            and video_timing.nominal_frame_rate > 0
+        ):
+            scene_fps = float(video_timing.nominal_frame_rate)
+        else:
+            scene_fps = 0.0
         scene_stride: int | None = None
+        scene_min_interval: float | None = None
         scene_detector: Any = None
         scene_downscale: float | None = None
         scene_cuts: list[Any] = []
-        scene_start_tc: Any = None
-        frame_timecode_cls: Any = None
-        compute_downscale_fn: Any = None
-        get_scenes_from_cuts_fn: Any = None
+        last_scene_ts: float | None = None
         if scene_fps > 0:
             with defer_optional_pyav_import():
-                from scenedetect import FrameTimecode as _FrameTimecode
-                from scenedetect.detectors import ContentDetector as _ContentDetector
+                from scenedetect import FrameTimecode
+                from scenedetect.detectors import ContentDetector
                 from scenedetect.scene_manager import (
-                    compute_downscale_factor as _compute_downscale_factor,
-                    get_scenes_from_cuts as _get_scenes_from_cuts,
+                    compute_downscale_factor,
+                    get_scenes_from_cuts,
                 )
 
-            frame_timecode_cls = _FrameTimecode
-            compute_downscale_fn = _compute_downscale_factor
-            get_scenes_from_cuts_fn = _get_scenes_from_cuts
             scene_stride = max(1, round(scene_fps / float(scene_detect_max_fps)))
-            scene_detector = _ContentDetector(threshold=float(scene_threshold))
-            if width > 0 and height > 0:
-                scene_downscale = float(compute_downscale_fn(max(width, height)))
+            scene_min_interval = 1.0 / float(scene_detect_max_fps)
+            scene_detector = ContentDetector(threshold=float(scene_threshold))
 
         def flush_batch() -> None:
             nonlocal batch, batch_bytes
@@ -301,8 +302,11 @@ def stream_video_features(
                 decision = target_sampler.consider(timestamp)
                 need_scene = (
                     scene_detector is not None
-                    and scene_stride is not None
-                    and (frame_idx % scene_stride == 0)
+                    and scene_min_interval is not None
+                    and (
+                        last_scene_ts is None
+                        or (timestamp - last_scene_ts) >= scene_min_interval - 1e-9
+                    )
                 )
                 if decision is None and not need_scene:
                     frame_idx += 1
@@ -316,7 +320,7 @@ def stream_video_features(
                     scene_h, scene_w = frame.shape[:2]
                     if scene_downscale is None:
                         scene_downscale = float(
-                            compute_downscale_fn(max(int(scene_w), int(scene_h)))
+                            compute_downscale_factor(max(int(scene_w), int(scene_h)))
                         )
                     if scene_downscale > 1.0:
                         small_bgr = cv2.resize(
@@ -329,10 +333,9 @@ def stream_video_features(
                         )
                     else:
                         small_bgr = frame
-                    scene_tc = frame_timecode_cls(frame_idx, scene_fps)
-                    if scene_start_tc is None:
-                        scene_start_tc = scene_tc
+                    scene_tc = FrameTimecode(float(timestamp), scene_fps)
                     scene_cuts.extend(scene_detector.process_frame(scene_tc, small_bgr))
+                    last_scene_ts = float(timestamp)
 
                 if decision is None:
                     frame_idx += 1
@@ -397,26 +400,23 @@ def stream_video_features(
 
         detected_scenes: list[tuple[int, int]] | None = None
         if scene_detector is not None:
-            if frame_idx > 0 and scene_start_tc is not None:
+            if last_scene_ts is not None:
                 scene_cuts.extend(
                     scene_detector.post_process(
-                        frame_timecode_cls(max(0, frame_idx - 1), scene_fps)
+                        FrameTimecode(float(last_scene_ts), scene_fps)
                     )
                 )
             if timestamps:
-                if scene_cuts and scene_start_tc is not None:
-                    unique_cuts = sorted(
-                        {tc.frame_num: tc for tc in scene_cuts}.values(),
-                        key=lambda tc: tc.frame_num,
-                    )
-                    scene_list = get_scenes_from_cuts_fn(
-                        cut_list=unique_cuts,
-                        start_pos=scene_start_tc,
-                        end_pos=frame_timecode_cls(frame_idx, scene_fps),
-                    )
-                    detected_scenes = scene_list_to_sample_ranges(scene_list, timestamps)
-                else:
-                    detected_scenes = [(0, len(timestamps) - 1)]
+                end_sec = max(
+                    float(timestamps[-1]),
+                    float(last_scene_ts) if last_scene_ts is not None else 0.0,
+                )
+                scene_list = get_scenes_from_cuts(
+                    cut_list=scene_cuts,
+                    start_pos=FrameTimecode(0.0, scene_fps),
+                    end_pos=FrameTimecode(end_sec, scene_fps),
+                )
+                detected_scenes = scene_list_to_sample_ranges(scene_list, timestamps)
             else:
                 detected_scenes = []
 
