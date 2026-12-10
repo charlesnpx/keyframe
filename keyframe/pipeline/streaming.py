@@ -38,8 +38,7 @@ from keyframe.visual import (
     FrameMetricTable,
     build_compact_frame_metric_table,
     build_frame_metric_table,
-    content_crop,
-    laplacian_sharpness,
+    laplacian_sharpness_gray,
 )
 
 
@@ -82,8 +81,12 @@ class StreamedFeatures:
     sampling_timing: dict[str, Any]
 
 
+def _rgb_bytes_digest(payload: bytes) -> str:
+    return hashlib.blake2b(payload, digest_size=16).hexdigest()
+
+
 def _rgb_digest(image: Image.Image) -> str:
-    return hashlib.sha256(image.tobytes()).hexdigest()
+    return _rgb_bytes_digest(image.tobytes())
 
 
 def _format_elapsed(seconds: float) -> str:
@@ -107,10 +110,10 @@ def _frame_bytes(width: int, height: int) -> int:
     return value
 
 
-def _stream_metric_row(image: Image.Image) -> dict[str, float]:
-    """Calculate the existing low-resolution metrics for one disposable image."""
-    table = build_frame_metric_table((image,), (0.0,), (0,))
-    return {
+def _stream_metric_row_from_gray(gray_image: Image.Image) -> tuple[dict[str, float], np.ndarray]:
+    """Calculate low-resolution metrics and central content array from grayscale."""
+    table = build_frame_metric_table((gray_image,), (0.0,), (0,))
+    row = {
         "textline_score": float(table.textline_score[0]),
         "edge_score": float(table.edge_score[0]),
         "entropy": float(table.entropy[0]),
@@ -124,6 +127,7 @@ def _stream_metric_row(image: Image.Image) -> dict[str, float]:
         "visual_unique_buckets": float(table.visual_unique_buckets[0]),
         "sharpness": float(table.sharpness[0]),
     }
+    return row, table.content_gray_stack[0]
 
 
 def stream_video_features(
@@ -212,7 +216,7 @@ def stream_video_features(
         frame_idx = 0
         try:
             while True:
-                ok, frame = cap.read()
+                ok = cap.grab()
                 if not ok:
                     break
                 raw_decoder_seconds = float(cap.get(cv2.CAP_PROP_POS_MSEC)) / 1000.0
@@ -238,6 +242,10 @@ def stream_video_features(
                     frame_idx += 1
                     continue
 
+                ok, frame = cap.retrieve()
+                if not ok or frame is None:
+                    break
+
                 progress_now = time.monotonic()
                 if progress_now - progress_last >= progress_interval_seconds:
                     progress_last = progress_now
@@ -258,25 +266,23 @@ def stream_video_features(
                 if batch and batch_bytes + current_bytes > _MAX_CLIP_BATCH_BYTES:
                     flush_batch()
 
+                gray_u8 = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
                 rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
                 image = Image.fromarray(rgb)
                 timestamps.append(float(decision.timestamp))
                 frame_indices.append(int(frame_idx))
                 consumed_targets.append(float(decision.consumed_target))
                 next_targets.append(float(decision.next_target))
-                dhashes.append(int(compute_dhash(image)))
-                pixel_digests.append(_rgb_digest(image))
+                gray_image = Image.fromarray(gray_u8, mode="L")
+                try:
+                    dhashes.append(int(compute_dhash(gray_image)))
+                    row, content = _stream_metric_row_from_gray(gray_image)
+                finally:
+                    gray_image.close()
+                pixel_digests.append("")
                 frame_sizes.append((int(width_now), int(height_now)))
-                row = _stream_metric_row(image)
                 metric_rows.append(row)
-                # clip_oversegment historically used source-resolution sharpness,
-                # while a one-cluster scene used the compact FrameMetricTable
-                # score. Retain both scalar forms without retaining the image.
-                source_sharpness.append(float(laplacian_sharpness(image)))
-                content = np.asarray(
-                    content_crop(image).convert("L").resize((160, 90), Image.Resampling.BILINEAR),
-                    dtype=np.float32,
-                )
+                source_sharpness.append(float(laplacian_sharpness_gray(gray_u8)))
                 content_prev_delta.append(
                     float(np.mean(np.abs(previous_content - content))) if previous_content is not None else 0.0
                 )
@@ -340,6 +346,7 @@ def stream_video_features(
         sampling_timing = {
             **probe_metadata,
             "source": timing_source,
+            "decode_mode": "cv2_grab",
             "interval_seconds": interval_seconds,
             "epsilon_seconds": PRESENTATION_TIME_EPSILON_SECONDS,
             "decoder_origin_seconds": decoder_timing.origin_seconds,
@@ -453,7 +460,7 @@ class CandidateImageProvider:
             raise FrameCacheError(f"could not read cached candidate {index}: {exc}") from exc
         if _rgb_digest(image) != self._digests[index]:
             image.close()
-            raise FrameCacheError(f"cached candidate {index} failed its SHA-256 verification")
+            raise FrameCacheError(f"cached candidate {index} failed its integrity verification")
         return image
 
 
@@ -529,11 +536,11 @@ class CandidateFrameCache:
         path = self._paths.get(index)
         if path is None:
             return None
-        image = image.convert("RGB")
+        rgb_image = image if image.mode == "RGB" else image.convert("RGB")
         try:
-            actual_digest = _rgb_digest(image)
-            header = _ppm_header(*image.size)
-            payload = image.tobytes()
+            payload = rgb_image.tobytes()
+            actual_digest = _rgb_bytes_digest(payload)
+            header = _ppm_header(*rgb_image.size)
             expected_size = self._sizes[index]
             if len(header) + len(payload) != expected_size:
                 raise FrameCacheError(f"candidate {index} changed dimensions between decode passes")
@@ -541,12 +548,12 @@ class CandidateFrameCache:
                 output.write(header)
                 output.write(payload)
                 output.flush()
-                os.fsync(output.fileno())
             return actual_digest
         except OSError as exc:
             raise FrameCacheError(f"could not write cached candidate {index}: {exc}") from exc
         finally:
-            image.close()
+            if rgb_image is not image:
+                rgb_image.close()
 
     def provider(self, expected_digests: Mapping[int, str]) -> CandidateImageProvider:
         missing = sorted(set(self._paths) - set(expected_digests))
@@ -604,7 +611,10 @@ def cache_candidate_frames(
                 height, width = frame.shape[:2]
                 _frame_bytes(int(width), int(height))
                 image = Image.fromarray(cv2.cvtColor(frame, cv2.COLOR_BGR2RGB))
-                digest = cache.write(sample_idx, image)
+                try:
+                    digest = cache.write(sample_idx, image)
+                finally:
+                    image.close()
                 if digest is not None:
                     cached_digests[sample_idx] = digest
             return cache.provider(cached_digests)
@@ -625,7 +635,10 @@ def cache_candidate_frames(
                     height, width = frame.shape[:2]
                     _frame_bytes(int(width), int(height))
                     image = Image.fromarray(cv2.cvtColor(frame, cv2.COLOR_BGR2RGB))
-                    digest = cache.write(sample_idx, image)
+                    try:
+                        digest = cache.write(sample_idx, image)
+                    finally:
+                        image.close()
                     if digest is not None:
                         cached_digests[sample_idx] = digest
                     remaining.remove(sample_idx)

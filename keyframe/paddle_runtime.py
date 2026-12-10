@@ -50,6 +50,8 @@ class NvidiaDevice:
     physical_id: str
     name: str
     capability: tuple[int, int]
+    uuid: str | None = None
+    driver_version: str | None = None
 
 
 @dataclass(frozen=True)
@@ -86,6 +88,7 @@ class PaddleRuntimeSelection:
     changed: bool = False
     gpu_failure: str | None = None
     pending_cpu_install: bool = False
+    runtime_fingerprint: dict[str, str] | None = None
     state_path: Path | None = field(default=None, compare=False, repr=False)
 
     @property
@@ -106,6 +109,8 @@ class PaddleRuntimeSelection:
         if include_internal:
             payload["gpu_failure"] = self.gpu_failure
             payload["pending_cpu_install"] = self.pending_cpu_install
+            if self.runtime_fingerprint is not None:
+                payload["runtime_fingerprint"] = dict(self.runtime_fingerprint)
         return payload
 
     def stored_dict(self) -> dict[str, Any]:
@@ -145,6 +150,69 @@ def cuda_flavor_for_version(version: tuple[int, int] | str | None) -> str | None
     return None
 
 
+_FINGERPRINT_KEYS = (
+    "distribution_version",
+    "python_executable",
+    "cuda_visible_devices",
+    "gpu_uuid",
+    "driver_version",
+    "cuda_flavor",
+)
+
+
+def _normalize_python_executable(executable: str) -> str:
+    raw = str(executable or "")
+    if not raw:
+        return ""
+    path = Path(raw)
+    if path.is_absolute() or path.exists() or path.is_symlink():
+        return str(path.parent.resolve() / path.name)
+    return raw
+
+
+def _normalize_cuda_visible_devices(environ: Mapping[str, str]) -> str:
+    if "CUDA_VISIBLE_DEVICES" not in environ:
+        return "<unset>"
+    tokens = _visible_tokens(environ)
+    if not tokens:
+        return "<none>"
+    return ",".join(tokens)
+
+
+def _build_runtime_fingerprint(
+    *,
+    distribution: str,
+    version: str,
+    python_executable: str,
+    environ: Mapping[str, str],
+    gpu_uuid: str | None,
+    driver_version: str | None,
+    cuda_flavor: str | None,
+) -> dict[str, str] | None:
+    if not gpu_uuid or not driver_version or not cuda_flavor:
+        return None
+    return {
+        "distribution_version": f"{distribution}=={version}",
+        "python_executable": _normalize_python_executable(python_executable),
+        "cuda_visible_devices": _normalize_cuda_visible_devices(environ),
+        "gpu_uuid": str(gpu_uuid),
+        "driver_version": str(driver_version),
+        "cuda_flavor": str(cuda_flavor),
+    }
+
+
+def _parse_runtime_fingerprint(raw: Any) -> dict[str, str] | None:
+    if not isinstance(raw, Mapping):
+        return None
+    parsed: dict[str, str] = {}
+    for key in _FINGERPRINT_KEYS:
+        value = raw.get(key)
+        if not isinstance(value, str) or not value:
+            return None
+        parsed[key] = value
+    return parsed
+
+
 def _visible_tokens(environ: Mapping[str, str]) -> tuple[str, ...] | None:
     if "CUDA_VISIBLE_DEVICES" not in environ:
         return None
@@ -157,8 +225,8 @@ def _visible_tokens(environ: Mapping[str, str]) -> tuple[str, ...] | None:
 
 def _match_visible_device(
     token: str,
-    rows: Sequence[tuple[str, str, str, tuple[int, int]]],
-) -> tuple[str, str, str, tuple[int, int]] | None:
+    rows: Sequence[tuple[str, str, str, tuple[int, int], str | None]],
+) -> tuple[str, str, str, tuple[int, int], str | None] | None:
     if token.isdigit():
         return next((row for row in rows if row[0] == token), None)
     token_lower = token.lower()
@@ -177,17 +245,21 @@ def parse_nvidia_smi_devices(
 ) -> tuple[NvidiaDevice, ...]:
     """Parse queried devices and apply CUDA visibility/remapping semantics."""
 
-    rows: list[tuple[str, str, str, tuple[int, int]]] = []
+    rows: list[tuple[str, str, str, tuple[int, int], str | None]] = []
     for raw_row in csv.reader(output.splitlines()):
-        if len(raw_row) != 4:
+        if len(raw_row) not in (4, 5):
             continue
-        physical_index, uuid, name, raw_capability = (
-            item.strip() for item in raw_row
-        )
+        physical_index = raw_row[0].strip()
+        uuid = raw_row[1].strip()
+        name = raw_row[2].strip()
+        raw_capability = raw_row[3].strip()
+        driver_version = raw_row[4].strip() if len(raw_row) == 5 else None
+        if driver_version == "":
+            driver_version = None
         capability = _parse_capability(raw_capability)
         if not physical_index.isdigit() or not uuid or not name or capability is None:
             continue
-        rows.append((physical_index, uuid, name, capability))
+        rows.append((physical_index, uuid, name, capability, driver_version))
 
     tokens = _visible_tokens(os.environ if environ is None else environ)
     if tokens is None:
@@ -204,6 +276,8 @@ def parse_nvidia_smi_devices(
             physical_id=row[0],
             name=row[2],
             capability=row[3],
+            uuid=row[1],
+            driver_version=row[4],
         )
         for logical_index, row in enumerate(visible_rows)
     )
@@ -252,6 +326,28 @@ def _run_probe(
         return None
 
 
+def _probe_nvidia_smi_lightweight(
+    *,
+    runner: Callable[..., subprocess.CompletedProcess],
+    environ: Mapping[str, str],
+    timeout: float = 5.0,
+) -> tuple[NvidiaDevice, ...]:
+    if _visible_tokens(environ) == ():
+        return ()
+    query = _run_probe(
+        runner,
+        (
+            "nvidia-smi",
+            "--query-gpu=index,uuid,name,compute_cap,driver_version",
+            "--format=csv,noheader,nounits",
+        ),
+        timeout=timeout,
+    )
+    if query is None or query.returncode != 0:
+        return ()
+    return parse_nvidia_smi_devices(query.stdout, environ=environ)
+
+
 def probe_nvidia(
     *,
     runner: Callable[..., subprocess.CompletedProcess] = _default_runner,
@@ -265,29 +361,14 @@ def probe_nvidia(
     if _visible_tokens(environ) == ():
         return NvidiaProbe(reason="CUDA_VISIBLE_DEVICES hides all NVIDIA devices")
 
-    query = _run_probe(
-        runner,
-        (
-            "nvidia-smi",
-            "--query-gpu=index,uuid,name,compute_cap",
-            "--format=csv,noheader,nounits",
-        ),
+    smi_devices = _probe_nvidia_smi_lightweight(
+        runner=runner,
+        environ=environ,
         timeout=timeout,
     )
-    smi_devices = (
-        parse_nvidia_smi_devices(query.stdout, environ=environ)
-        if query is not None and query.returncode == 0
-        else ()
-    )
-    summary = _run_probe(runner, ("nvidia-smi",), timeout=timeout)
-    smi_cuda = (
-        _parse_version(
-            re.search(r"CUDA\s+Version\s*:\s*([0-9.]+)", summary.stdout).group(1)
-        )
-        if summary is not None
-        and summary.returncode == 0
-        and re.search(r"CUDA\s+Version\s*:\s*([0-9.]+)", summary.stdout)
-        else None
+    smi_driver = next(
+        (device.driver_version for device in smi_devices if device.driver_version),
+        None,
     )
 
     torch_result = _run_probe(
@@ -309,6 +390,7 @@ def probe_nvidia(
             rocm=True,
         )
 
+    smi_by_logical = {device.logical_index: device for device in smi_devices}
     torch_devices: list[NvidiaDevice] = []
     if torch_payload.get("cuda_available"):
         raw_devices = torch_payload.get("devices")
@@ -325,17 +407,42 @@ def probe_nvidia(
                     or not all(type(part) is int for part in raw_capability)
                 ):
                     continue
+                name = str(item.get("name") or f"NVIDIA GPU {index}")
+                capability = (raw_capability[0], raw_capability[1])
+                smi_candidate = smi_by_logical.get(index)
+                smi_match = (
+                    smi_candidate
+                    if smi_candidate is not None
+                    and smi_candidate.name == name
+                    and smi_candidate.capability == capability
+                    else None
+                )
                 torch_devices.append(
                     NvidiaDevice(
                         logical_index=index,
-                        physical_id=str(index),
-                        name=str(item.get("name") or f"NVIDIA GPU {index}"),
-                        capability=(raw_capability[0], raw_capability[1]),
+                        physical_id=(
+                            smi_match.physical_id if smi_match is not None else str(index)
+                        ),
+                        name=name,
+                        capability=capability,
+                        uuid=smi_match.uuid if smi_match is not None else None,
+                        driver_version=(
+                            smi_match.driver_version
+                            if smi_match is not None
+                            else smi_driver
+                        ),
                     )
                 )
 
     devices = tuple(torch_devices) if torch_devices else smi_devices
     torch_cuda = _parse_version(torch_payload.get("cuda_version"))
+    smi_cuda: tuple[int, int] | None = None
+    if devices:
+        summary = _run_probe(runner, ("nvidia-smi",), timeout=timeout)
+        if summary is not None and summary.returncode == 0:
+            match = re.search(r"CUDA\s+Version\s*:\s*([0-9.]+)", summary.stdout)
+            if match is not None:
+                smi_cuda = _parse_version(match.group(1))
     versions = tuple(version for version in (smi_cuda, torch_cuda) if version is not None)
     cuda_version = min(versions) if versions else None
     if not devices:
@@ -420,6 +527,9 @@ def _load_state(path: Path) -> PaddleRuntimeSelection | None:
             else None
         ),
         pending_cpu_install=bool(payload.get("pending_cpu_install", False)),
+        runtime_fingerprint=_parse_runtime_fingerprint(
+            payload.get("runtime_fingerprint")
+        ),
         state_path=path,
     )
 
@@ -520,17 +630,83 @@ class PaddleRuntimeManager:
         gpu_probe: Callable[[], NvidiaProbe] | None = None,
         progress: Callable[[str], None] | None = None,
         python_executable: str = sys.executable,
+        environ: Mapping[str, str] | None = None,
     ) -> None:
-        self.state_path = state_path or state_file_path()
+        self.state_path = state_path or state_file_path(environ)
         self.system = system or platform.system()
         self.machine = (machine or platform.machine()).lower()
         self.runner = runner
         self.distribution_version = distribution_version
+        self._custom_gpu_probe = gpu_probe is not None
+        self._environ = environ
         self.gpu_probe = gpu_probe or (
-            lambda: probe_nvidia(runner=runner, python_executable=python_executable)
+            lambda: probe_nvidia(
+                runner=runner,
+                environ=self._current_environ(),
+                python_executable=python_executable,
+            )
         )
         self.progress = progress or (lambda _message: None)
         self.python_executable = python_executable
+
+    def _current_environ(self) -> Mapping[str, str]:
+        return os.environ if self._environ is None else self._environ
+
+    def _has_rocm_signal(self, environ: Mapping[str, str]) -> bool:
+        if environ.get("ROCR_VISIBLE_DEVICES") or environ.get("HIP_VISIBLE_DEVICES"):
+            return True
+        torch_version = self.distribution_version("torch")
+        if torch_version and "rocm" in torch_version.lower():
+            return True
+        return False
+
+    def _try_cached_gpu(
+        self,
+        previous: PaddleRuntimeSelection | None,
+    ) -> PaddleRuntimeSelection | None:
+        if (
+            previous is None
+            or previous.status != "gpu"
+            or previous.gpu_failure
+            or previous.distribution != "paddlepaddle-gpu"
+            or previous.version != PADDLE_VERSION
+            or not previous.ocr_device
+            or not previous.cuda_flavor
+            or not previous.runtime_fingerprint
+        ):
+            return None
+        if self._installed() != {"paddlepaddle-gpu": PADDLE_VERSION}:
+            return None
+        environ = self._current_environ()
+        if self._has_rocm_signal(environ):
+            return None
+
+        smi_devices = _probe_nvidia_smi_lightweight(
+            runner=self.runner,
+            environ=environ,
+        )
+        device = NvidiaProbe(devices=smi_devices).selected_device
+        if device is None:
+            return None
+        live_fingerprint = _build_runtime_fingerprint(
+            distribution="paddlepaddle-gpu",
+            version=PADDLE_VERSION,
+            python_executable=self.python_executable,
+            environ=environ,
+            gpu_uuid=device.uuid,
+            driver_version=device.driver_version,
+            cuda_flavor=previous.cuda_flavor,
+        )
+        if (
+            f"gpu:{device.logical_index}" == previous.ocr_device
+            and live_fingerprint is not None
+            and live_fingerprint == previous.runtime_fingerprint
+        ):
+            self.progress(
+                f"Using verified Paddle GPU runtime on {previous.ocr_device} ({previous.cuda_flavor})."
+            )
+            return replace(previous, changed=False, state_path=self.state_path)
+        return None
 
     def _installed(self) -> dict[str, str]:
         return {
@@ -726,6 +902,15 @@ class PaddleRuntimeManager:
         if device is None or flavor is None:
             return self._ensure_cpu(probe.reason, previous)
         ocr_device = f"gpu:{device.logical_index}"
+        runtime_fingerprint = _build_runtime_fingerprint(
+            distribution="paddlepaddle-gpu",
+            version=PADDLE_VERSION,
+            python_executable=self.python_executable,
+            environ=self._current_environ(),
+            gpu_uuid=device.uuid,
+            driver_version=device.driver_version,
+            cuda_flavor=flavor,
+        )
         desired = PaddleRuntimeSelection(
             schema_version=STATE_SCHEMA_VERSION,
             status="gpu",
@@ -737,6 +922,7 @@ class PaddleRuntimeManager:
                 f"selected {device.name} (compute capability "
                 f"{device.capability[0]}.{device.capability[1]}) with {flavor}"
             ),
+            runtime_fingerprint=runtime_fingerprint,
             state_path=self.state_path,
         )
         installed = self._installed()
@@ -797,7 +983,12 @@ class PaddleRuntimeManager:
         self.progress(f"Paddle GPU runtime is ready on {ocr_device} ({flavor}).")
         return self._persist(desired, previous, package_changed=package_changed)
 
-    def ensure(self, *, force: bool = False) -> PaddleRuntimeSelection:
+    def ensure(
+        self,
+        *,
+        force: bool = False,
+        verify_cached: bool = True,
+    ) -> PaddleRuntimeSelection:
         if (self.system, self.machine) == ("Darwin", "arm64"):
             return PaddleRuntimeSelection(
                 schema_version=STATE_SCHEMA_VERSION,
@@ -836,6 +1027,10 @@ class PaddleRuntimeManager:
                 )
             if previous is not None and previous.status == "cpu" and not force:
                 return self._ensure_cpu(previous.reason, previous)
+            if not force and not verify_cached and not self._custom_gpu_probe:
+                cached = self._try_cached_gpu(previous)
+                if cached is not None:
+                    return cached
             probe = self.gpu_probe()
             if probe.rocm or probe.selected_device is None or cuda_flavor_for_version(probe.cuda_version) is None:
                 return self._ensure_cpu(probe.reason, previous)
@@ -845,10 +1040,14 @@ class PaddleRuntimeManager:
 def ensure_paddle_runtime(
     *,
     force: bool = False,
+    verify_cached: bool = True,
     progress: Callable[[str], None] | None = None,
     state_path: Path | None = None,
 ) -> PaddleRuntimeSelection:
-    return PaddleRuntimeManager(state_path=state_path, progress=progress).ensure(force=force)
+    return PaddleRuntimeManager(state_path=state_path, progress=progress).ensure(
+        force=force,
+        verify_cached=verify_cached,
+    )
 
 
 def record_gpu_runtime_failure(

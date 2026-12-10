@@ -526,7 +526,8 @@ def cmd_setup_paddle(args) -> int:
     )
     try:
         result = PaddleRuntimeManager(progress=progress).ensure(
-            force=bool(getattr(args, "force", False))
+            force=bool(getattr(args, "force", False)),
+            verify_cached=True,
         )
         exit_code = 0
     except PaddleSetupError as exc:
