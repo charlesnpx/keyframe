@@ -37,9 +37,8 @@ from keyframe.pipeline.sampling import (
 from keyframe.visual import (
     FrameMetricTable,
     build_compact_frame_metric_table,
-    content_crop,
+    build_frame_metric_table,
     laplacian_sharpness_gray,
-    sobel_edges,
 )
 
 
@@ -111,71 +110,24 @@ def _frame_bytes(width: int, height: int) -> int:
     return value
 
 
-def _stream_metric_row_from_gray(gray_u8: np.ndarray) -> tuple[dict[str, float], np.ndarray]:
+def _stream_metric_row_from_gray(gray_image: Image.Image) -> tuple[dict[str, float], np.ndarray]:
     """Calculate low-resolution metrics and central content array from grayscale."""
-    gray_image = Image.fromarray(gray_u8, mode="L")
-    try:
-        full_gray = gray_image.resize((160, 90), Image.Resampling.LANCZOS)
-        try:
-            full_u8 = np.asarray(full_gray, dtype=np.uint8)
-        finally:
-            full_gray.close()
-        cropped = content_crop(gray_image)
-        try:
-            content_gray = cropped.resize((160, 90), Image.Resampling.BILINEAR)
-            try:
-                content = np.asarray(content_gray, dtype=np.float32)
-            finally:
-                content_gray.close()
-        finally:
-            cropped.close()
-    finally:
-        gray_image.close()
-
-    full_arr = full_u8.astype(np.float32)
-    edges = sobel_edges(full_arr).astype(np.float32, copy=False)
-    dark_ratio = float(np.mean(full_arr <= 24))
-    bright_ratio = float(np.mean(full_arr >= 232))
-    edge_score = float(np.mean(edges))
-
-    total = float(max(full_u8.size, 1))
-    counts_256 = np.bincount(full_u8.ravel(), minlength=256).astype(np.float32)
-    probs_256 = counts_256[counts_256 > 0] / total
-    entropy = float(-np.sum(probs_256 * np.log2(probs_256)))
-
-    threshold = max(float(np.percentile(edges, 75)), 12.0)
-    edge_mask = edges >= np.float32(threshold)
-    band_density = edge_mask.reshape(30, 3, 160).mean(axis=(1, 2))
-    textline_score = float((band_density >= 0.08).mean())
-
-    visual_stddev = float(np.std(full_arr))
-    horizontal = float(np.abs(full_arr[:, :-1] - full_arr[:, 1:]).sum())
-    vertical = float(np.abs(full_arr[:-1, :] - full_arr[1:, :]).sum())
-    visual_edge_score = float((horizontal + vertical) / max((90 * 159) + (89 * 160), 1))
-
-    bucket_ids = (full_u8.ravel() // 8).astype(np.int16)
-    counts_32 = np.bincount(bucket_ids, minlength=32).astype(np.float32)
-    nonzero_32 = counts_32[counts_32 > 0]
-    visual_unique_buckets = float(nonzero_32.size)
-    probs_32 = nonzero_32 / total
-    visual_entropy = float(-np.sum(probs_32 * np.log2(probs_32)))
-
-    sharpness = laplacian_sharpness_gray(full_u8)
+    table = build_frame_metric_table((gray_image,), (0.0,), (0,))
     row = {
-        "textline_score": textline_score,
-        "edge_score": edge_score,
-        "entropy": entropy,
-        "dark_ratio": dark_ratio,
-        "bright_ratio": bright_ratio,
-        "visual_stddev": visual_stddev,
-        "visual_edge_score": visual_edge_score,
-        "visual_dark_ratio": dark_ratio,
-        "visual_bright_ratio": bright_ratio,
-        "visual_entropy": visual_entropy,
-        "visual_unique_buckets": visual_unique_buckets,
-        "sharpness": sharpness,
+        "textline_score": float(table.textline_score[0]),
+        "edge_score": float(table.edge_score[0]),
+        "entropy": float(table.entropy[0]),
+        "dark_ratio": float(table.dark_ratio[0]),
+        "bright_ratio": float(table.bright_ratio[0]),
+        "visual_stddev": float(table.visual_stddev[0]),
+        "visual_edge_score": float(table.visual_edge_score[0]),
+        "visual_dark_ratio": float(table.visual_dark_ratio[0]),
+        "visual_bright_ratio": float(table.visual_bright_ratio[0]),
+        "visual_entropy": float(table.visual_entropy[0]),
+        "visual_unique_buckets": float(table.visual_unique_buckets[0]),
+        "sharpness": float(table.sharpness[0]),
     }
-    return row, content
+    return row, table.content_gray_stack[0]
 
 
 def stream_video_features(
@@ -321,17 +273,14 @@ def stream_video_features(
                 frame_indices.append(int(frame_idx))
                 consumed_targets.append(float(decision.consumed_target))
                 next_targets.append(float(decision.next_target))
-                side = min(int(width_now), int(height_now))
-                left = (int(width_now) - side) // 2
-                top = (int(height_now) - side) // 2
-                dhash_crop = Image.fromarray(gray_u8[top:top + side, left:left + side], mode="L")
+                gray_image = Image.fromarray(gray_u8, mode="L")
                 try:
-                    dhashes.append(int(compute_dhash(dhash_crop)))
+                    dhashes.append(int(compute_dhash(gray_image)))
+                    row, content = _stream_metric_row_from_gray(gray_image)
                 finally:
-                    dhash_crop.close()
+                    gray_image.close()
                 pixel_digests.append("")
                 frame_sizes.append((int(width_now), int(height_now)))
-                row, content = _stream_metric_row_from_gray(gray_u8)
                 metric_rows.append(row)
                 source_sharpness.append(float(laplacian_sharpness_gray(gray_u8)))
                 content_prev_delta.append(

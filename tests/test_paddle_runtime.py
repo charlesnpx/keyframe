@@ -547,17 +547,21 @@ class _LiveNvidiaEnvironment(FakePaddleEnvironment):
         installed=None,
         *,
         smi_rows="0, GPU-uuid-0, NVIDIA GeForce RTX 2080 Ti, 7.5, 570.124.06\n",
+        smi_cuda="12.8",
         torch_cuda="12.8",
         torch_hip=None,
         cuda_available=True,
         capability=(7, 5),
+        torch_devices=None,
     ):
         super().__init__(installed)
         self.smi_rows = smi_rows
+        self.smi_cuda = smi_cuda
         self.torch_cuda = torch_cuda
         self.torch_hip = torch_hip
         self.cuda_available = cuda_available
         self.capability = capability
+        self.torch_devices = torch_devices
 
     def __call__(self, command, **kwargs):
         command = tuple(command)
@@ -565,24 +569,27 @@ class _LiveNvidiaEnvironment(FakePaddleEnvironment):
             self.commands.append(command)
             if len(command) > 1 and command[1].startswith("--query-gpu="):
                 return subprocess.CompletedProcess(command, 0, self.smi_rows, "")
-            return subprocess.CompletedProcess(command, 0, "CUDA Version: 12.8\n", "")
+            return subprocess.CompletedProcess(command, 0, f"CUDA Version: {self.smi_cuda}\n", "")
         if len(command) > 2 and "torch.cuda.is_available" in command[2]:
             self.commands.append(command)
+            devices = (
+                list(self.torch_devices)
+                if self.torch_devices is not None
+                else [
+                    {
+                        "logical_index": 0,
+                        "name": "NVIDIA GeForce RTX 2080 Ti",
+                        "capability": list(self.capability),
+                    }
+                ]
+                if self.cuda_available
+                else []
+            )
             payload = {
                 "cuda_available": self.cuda_available,
                 "cuda_version": self.torch_cuda,
                 "hip": self.torch_hip,
-                "devices": (
-                    [
-                        {
-                            "logical_index": 0,
-                            "name": "NVIDIA GeForce RTX 2080 Ti",
-                            "capability": list(self.capability),
-                        }
-                    ]
-                    if self.cuda_available
-                    else []
-                ),
+                "devices": devices,
             }
             return subprocess.CompletedProcess(command, 0, json.dumps(payload), "")
         return super().__call__(command, **kwargs)
@@ -617,7 +624,7 @@ def test_cached_gpu_fingerprint_skips_verify_subprocess_on_extraction(tmp_path):
         "cuda_flavor": "cu126",
     }
     assert any(len(cmd) > 2 and "KEYFRAME_PADDLE_VERIFY" in cmd[2] for cmd in env.commands)
-    assert sum(1 for cmd in env.commands if cmd[0] == "nvidia-smi") == 1
+    assert sum(1 for cmd in env.commands if cmd[0] == "nvidia-smi") == 2
 
     env.commands.clear()
     progress_messages.clear()
@@ -656,37 +663,62 @@ def test_cached_gpu_fingerprint_skips_verify_subprocess_on_extraction(tmp_path):
 
 
 @pytest.mark.parametrize(
-    ("change_kind", "new_smi_rows", "new_environ"),
+    ("change_kind", "new_smi_rows", "new_environ", "switch_venv"),
     [
         (
             "driver_upgrade",
             "0, GPU-uuid-0, NVIDIA GeForce RTX 2080 Ti, 7.5, 575.51.02\n",
             {},
+            False,
         ),
         (
             "cuda_visible_devices",
             "0, GPU-uuid-0, NVIDIA GeForce RTX 2080 Ti, 7.5, 570.124.06\n",
             {"CUDA_VISIBLE_DEVICES": "0"},
+            False,
         ),
         (
             "gpu_uuid_change",
             "0, GPU-uuid-new, NVIDIA GeForce RTX 2080 Ti, 7.5, 570.124.06\n",
             {},
+            False,
+        ),
+        (
+            "symlinked_venv",
+            "0, GPU-uuid-0, NVIDIA GeForce RTX 2080 Ti, 7.5, 570.124.06\n",
+            {},
+            True,
         ),
     ],
 )
 def test_fingerprint_mismatch_triggers_reverification(
-    tmp_path, change_kind, new_smi_rows, new_environ
+    tmp_path, change_kind, new_smi_rows, new_environ, switch_venv
 ):
     env = _LiveNvidiaEnvironment({"paddlepaddle-gpu": PADDLE_VERSION})
     state_path = tmp_path / "state" / "paddle-runtime.json"
+    if switch_venv:
+        base_python = tmp_path / "base" / "python3.12"
+        base_python.parent.mkdir(parents=True)
+        base_python.write_text("", encoding="utf-8")
+        initial_python = tmp_path / "venv1" / "bin" / "python"
+        second_python = tmp_path / "venv2" / "bin" / "python"
+        initial_python.parent.mkdir(parents=True)
+        second_python.parent.mkdir(parents=True)
+        initial_python.symlink_to(base_python)
+        second_python.symlink_to(base_python)
+        initial_executable = str(initial_python)
+        second_executable = str(second_python)
+    else:
+        initial_executable = "python-test"
+        second_executable = "python-test"
+
     initial = PaddleRuntimeManager(
         state_path=state_path,
         system="Linux",
         machine="x86_64",
         runner=env,
         distribution_version=env.distribution_version,
-        python_executable="python-test",
+        python_executable=initial_executable,
         environ={},
     ).ensure(force=False, verify_cached=True)
     assert initial.status == "gpu"
@@ -700,7 +732,7 @@ def test_fingerprint_mismatch_triggers_reverification(
         machine="x86_64",
         runner=env,
         distribution_version=env.distribution_version,
-        python_executable="python-test",
+        python_executable=second_executable,
         environ=new_environ,
     ).ensure(force=False, verify_cached=False)
 
@@ -712,6 +744,73 @@ def test_fingerprint_mismatch_triggers_reverification(
         len(cmd) > 2 and "KEYFRAME_PADDLE_VERIFY" in cmd[2] for cmd in env.commands
     ), change_kind
     assert reverified.runtime_fingerprint != initial.runtime_fingerprint
+    if switch_venv:
+        assert (
+            reverified.runtime_fingerprint["python_executable"]
+            != initial.runtime_fingerprint["python_executable"]
+        )
+
+
+def test_probe_nvidia_caps_torch_cuda_by_driver_smi_cuda():
+    env = _LiveNvidiaEnvironment(
+        smi_rows="0, GPU-uuid-0, NVIDIA GeForce RTX 2080 Ti, 7.5, 550.54.14\n",
+        smi_cuda="12.4",
+        torch_cuda="12.8",
+    )
+
+    probe = probe_nvidia(runner=env, environ={}, python_executable="python-test")
+
+    assert probe.cuda_version == (12, 4)
+    assert cuda_flavor_for_version(probe.cuda_version) == "cu118"
+
+
+def test_probe_nvidia_omits_uuid_and_fails_closed_on_multigpu_order_mismatch(tmp_path):
+    env = _LiveNvidiaEnvironment(
+        {"paddlepaddle-gpu": PADDLE_VERSION},
+        smi_rows=(
+            "0, GPU-uuid-0, NVIDIA GeForce RTX 2080 Ti, 7.5, 570.124.06\n"
+            "1, GPU-uuid-1, NVIDIA GeForce RTX 4090, 8.9, 570.124.06\n"
+        ),
+        torch_devices=[
+            {
+                "logical_index": 0,
+                "name": "NVIDIA GeForce RTX 4090",
+                "capability": [8, 9],
+            },
+            {
+                "logical_index": 1,
+                "name": "NVIDIA GeForce RTX 2080 Ti",
+                "capability": [7, 5],
+            },
+        ],
+    )
+
+    probe = probe_nvidia(runner=env, environ={}, python_executable="python-test")
+
+    assert probe.selected_device is not None
+    assert probe.selected_device.logical_index == 0
+    assert probe.selected_device.name == "NVIDIA GeForce RTX 4090"
+    assert probe.selected_device.physical_id == "0"
+    assert probe.selected_device.uuid is None
+
+    state_path = tmp_path / "state" / "paddle-runtime.json"
+    manager = PaddleRuntimeManager(
+        state_path=state_path,
+        system="Linux",
+        machine="x86_64",
+        runner=env,
+        distribution_version=env.distribution_version,
+        python_executable="python-test",
+        environ={},
+    )
+    first = manager.ensure(force=False, verify_cached=True)
+    assert first.status == "gpu"
+    assert first.runtime_fingerprint is None
+
+    env.commands.clear()
+    second = manager.ensure(force=False, verify_cached=False)
+    assert second.status == "gpu"
+    assert any(len(cmd) > 2 and "KEYFRAME_PADDLE_VERIFY" in cmd[2] for cmd in env.commands)
 
 
 def test_rocm_never_uses_cached_gpu_fast_path(tmp_path):
@@ -729,7 +828,6 @@ def test_rocm_never_uses_cached_gpu_fast_path(tmp_path):
     assert initial.status == "gpu"
     assert initial.runtime_fingerprint is not None
 
-    # Case 1: ROCm signaled via installed torch distribution version + hip probe.
     env.commands.clear()
     env.installed["torch"] = "2.8.0+rocm6.2"
     env.torch_hip = "6.2"
@@ -746,49 +844,3 @@ def test_rocm_never_uses_cached_gpu_fast_path(tmp_path):
     assert rocm_result.status == "cpu"
     assert "ROCm" in rocm_result.reason
     assert any(len(cmd) > 2 and "torch.cuda.is_available" in cmd[2] for cmd in env.commands)
-
-    # Case 2: ROCm reported by an injected probe with a matching cached GPU state file.
-    state_path_2 = tmp_path / "state2" / "paddle-runtime.json"
-    env2 = FakePaddleEnvironment({"paddlepaddle-gpu": PADDLE_VERSION})
-    good_probe = NvidiaProbe(
-        devices=(
-            NvidiaDevice(
-                logical_index=0,
-                physical_id="0",
-                name="NVIDIA Test GPU",
-                capability=(8, 9),
-                uuid="GPU-uuid-0",
-                driver_version="570.124.06",
-            ),
-        ),
-        cuda_version=(12, 8),
-        reason="compatible NVIDIA CUDA device detected",
-        driver_version="570.124.06",
-    )
-    PaddleRuntimeManager(
-        state_path=state_path_2,
-        system="Linux",
-        machine="x86_64",
-        runner=env2,
-        distribution_version=env2.distribution_version,
-        gpu_probe=lambda: good_probe,
-        python_executable="python-test",
-        environ={},
-    ).ensure(force=False, verify_cached=True)
-
-    rocm_probe = NvidiaProbe(
-        reason="Torch reports a ROCm runtime; Paddle GPU selection supports NVIDIA CUDA only",
-        rocm=True,
-    )
-    rocm_result_2 = PaddleRuntimeManager(
-        state_path=state_path_2,
-        system="Linux",
-        machine="x86_64",
-        runner=env2,
-        distribution_version=env2.distribution_version,
-        gpu_probe=lambda: rocm_probe,
-        python_executable="python-test",
-        environ={},
-    ).ensure(force=False, verify_cached=False)
-    assert rocm_result_2.status == "cpu"
-    assert "ROCm" in rocm_result_2.reason
