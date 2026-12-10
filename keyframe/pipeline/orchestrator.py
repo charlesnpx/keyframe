@@ -265,6 +265,8 @@ class StreamingAnalysisStage:
                 ctx.config.sample_interval,
                 embed_images=timed_embed,
                 video_timing=ctx.config.video_timing,
+                scene_detect_max_fps=ctx.config.scene_detect_max_fps,
+                scene_threshold=ctx.config.scene_threshold,
             )
             stream_seconds = time.monotonic() - t_stream
         finally:
@@ -297,6 +299,7 @@ class StreamingAnalysisStage:
             pixel_digests=streamed.pixel_digests,
             frame_sizes=streamed.frame_sizes,
             sampling_timing=streamed.sampling_timing,
+            detected_scenes=streamed.detected_scenes,
         )
         print(f"  Embedded {len(streamed.timestamps)} frames -> {streamed.clip_embeddings.shape}")
         ctx.trace.exit("sampling", sampling)
@@ -346,7 +349,18 @@ class TemporalStage:
         timestamps = sampling.samples.timestamps
         dhashes = features.dhashes
         n_clusters = min(ctx.config.pass1_clusters, len(timestamps) // 2)
-        scenes = detect_scenes(str(video_path), timestamps)
+        if features.detected_scenes is not None:
+            scenes = list(features.detected_scenes)
+            print(
+                f"\n── Scene detection (inline Pass 1, {len(scenes)} "
+                f"{'scene' if len(scenes) == 1 else 'scenes'}) ──"
+            )
+        else:
+            scenes = detect_scenes(
+                str(video_path),
+                timestamps,
+                threshold=ctx.config.scene_threshold,
+            )
         scenes, scene_coalescence = coalesce_tiny_scenes(
             scenes, timestamps, dhashes, return_trace=True
         )
@@ -561,12 +575,23 @@ class RescueEvidenceStage:
     def __init__(self, preloader: Any):
         self.preloader = preloader
 
-    def run(self, proposal: ProposalOutput, sampling: SamplingOutput, ctx: RunContext) -> None:
+    def run(
+        self,
+        proposal: ProposalOutput,
+        sampling: SamplingOutput,
+        ctx: RunContext,
+        features: FeatureOutput | None = None,
+    ) -> None:
+        import numpy as np
+
+        from keyframe.dedupe import hamming
         from keyframe.frames import (
             _comparison_primary_sample_idxs,
             attach_rescue_ocr_metadata,
             ocr_candidates,
         )
+        from keyframe.scoring import assign_dwell_ids
+
         shortlist = proposal.rescue_shortlist
         frames = sampling.frame_store.frames
         if not shortlist:
@@ -594,8 +619,115 @@ class RescueEvidenceStage:
             for sample_idx in sorted(comparison_idxs)
             if sample_idx in candidate_by_idx
         ]
-        ocr_batch = shortlist + tuple(comparison_primaries)
-        rescue_ocr_texts, ocr_batch = ocr_candidates(ocr_batch, frames, preloaded_engine=self.preloader.get_ocr_engine())
+        ocr_engine = self.preloader.get_ocr_engine()
+        primary_ocr_texts: list[str] = []
+        ocrd_primaries: tuple[CandidateRecord, ...] = ()
+        if comparison_primaries:
+            primary_ocr_texts, ocrd_primaries = ocr_candidates(
+                tuple(comparison_primaries),
+                frames,
+                preloaded_engine=ocr_engine,
+            )
+
+        ocrd_primary_by_idx = {
+            int(cand.sample_idx): cand
+            for cand in proposal.candidates
+            if cand.evidence.ocr_text is not None
+        }
+        for cand in ocrd_primaries:
+            if cand.evidence.ocr_text is not None:
+                ocrd_primary_by_idx[int(cand.sample_idx)] = cand
+
+        dhashes = features.dhashes if features is not None else None
+        frame_metrics = proposal.frame_metrics
+        dwell_ids: list[int] = []
+        primaries_by_dwell: dict[int, list[CandidateRecord]] = {}
+        if dhashes and frame_metrics is not None and ocrd_primary_by_idx:
+            dwell_ids = assign_dwell_ids(dhashes)
+            for sample_idx in sorted(ocrd_primary_by_idx):
+                if 0 <= sample_idx < len(dwell_ids):
+                    primaries_by_dwell.setdefault(int(dwell_ids[sample_idx]), []).append(
+                        ocrd_primary_by_idx[sample_idx]
+                    )
+
+        owns_images = bool(getattr(frames, "is_disk_backed", False))
+        shortlist_for_ocr: list[CandidateRecord] = []
+        for cand in shortlist:
+            cand_idx = int(cand.sample_idx)
+            if (
+                cand.evidence.ocr_text is not None
+                or not primaries_by_dwell
+                or not (0 <= cand_idx < len(dwell_ids))
+            ):
+                shortlist_for_ocr.append(cand)
+                continue
+            same_dwell_primaries = primaries_by_dwell.get(int(dwell_ids[cand_idx]), ())
+            if not same_dwell_primaries:
+                shortlist_for_ocr.append(cand)
+                continue
+            cand_dhash = int(dhashes[cand_idx])
+            eligible_primaries = []
+            for prev in same_dwell_primaries:
+                prev_idx = int(prev.sample_idx)
+                if hamming(cand_dhash, int(dhashes[prev_idx])) != 0:
+                    continue
+                content_delta = frame_metrics.content_delta_between(cand_idx, prev_idx)
+                if content_delta is None or float(content_delta) >= 0.25:
+                    continue
+                eligible_primaries.append(prev)
+            if not eligible_primaries:
+                shortlist_for_ocr.append(cand)
+                continue
+
+            matched_primary = None
+            img_cand = frames[cand_idx]
+            try:
+                arr_cand = np.asarray(img_cand)
+                if arr_cand.size > 0:
+                    for prev in eligible_primaries:
+                        img_prev = frames[int(prev.sample_idx)]
+                        try:
+                            arr_prev = np.asarray(img_prev)
+                            if arr_prev.shape != arr_cand.shape:
+                                continue
+                            if (
+                                np.array_equal(arr_cand, arr_prev)
+                                or int(
+                                    np.max(
+                                        np.abs(
+                                            arr_cand.astype(np.int16)
+                                            - arr_prev.astype(np.int16)
+                                        )
+                                    )
+                                )
+                                <= 2
+                            ):
+                                matched_primary = prev
+                                break
+                        finally:
+                            if owns_images:
+                                img_prev.close()
+            finally:
+                if owns_images:
+                    img_cand.close()
+
+            if matched_primary is not None:
+                shortlist_for_ocr.append(
+                    cand.with_evidence(
+                        ocr_text=str(matched_primary.evidence.ocr_text),
+                        ocr_cache_source="exact_static_reuse",
+                    )
+                )
+            else:
+                shortlist_for_ocr.append(cand)
+
+        shortlist_ocr_texts, ocrd_shortlist = ocr_candidates(
+            tuple(shortlist_for_ocr),
+            frames,
+            preloaded_engine=ocr_engine,
+        )
+        ocr_batch = tuple(ocrd_primaries) + tuple(ocrd_shortlist)
+        rescue_ocr_texts = list(primary_ocr_texts) + list(shortlist_ocr_texts)
         ocr_batch = attach_rescue_ocr_metadata(ocr_batch, rescue_ocr_texts)
         updated_by_idx = {int(cand.sample_idx): cand for cand in ocr_batch}
         proposal.rescue_shortlist = tuple(updated_by_idx.get(int(row.sample_idx), row) for row in shortlist)
@@ -1075,7 +1207,7 @@ def extract_keyframes(
         stage_timings["candidate_cache"] = round(time.monotonic() - t_cache, 3)
 
         t_rescue_ocr = time.monotonic()
-        RescueEvidenceStage(preloader).run(proposal, sampling, ctx)
+        RescueEvidenceStage(preloader).run(proposal, sampling, ctx, features=features)
         stage_timings["rescue_ocr"] = round(time.monotonic() - t_rescue_ocr, 3)
         candidates = RescueSelectionStage().run(proposal, sampling, features, ctx)
         post_rescue_candidate_count = len(candidates)

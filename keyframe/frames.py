@@ -80,33 +80,26 @@ def sample_frames(video_path, interval_seconds=0.5):
 
 # ── Scene detection ──────────────────────────────────────────────────────
 
-def detect_scenes(video_path, timestamps, threshold=27.0):
+def detect_scenes(video_path, timestamps, threshold=27.0, frame_skip=0):
     """Run pySceneDetect ContentDetector and return scene boundaries as
     (start_idx, end_idx) tuples indexed into the timestamps/frames arrays."""
-    from scenedetect import open_video, SceneManager
-    from scenedetect.detectors import ContentDetector
-    import bisect
+    from keyframe.pipeline.streaming import scene_list_to_sample_ranges
+
+    with defer_optional_pyav_import():
+        from scenedetect import open_video, SceneManager
+        from scenedetect.detectors import ContentDetector
 
     print(f"\n── Scene detection (ContentDetector, threshold={threshold}) ──")
     video = open_video(video_path)
     sm = SceneManager()
     sm.add_detector(ContentDetector(threshold=threshold))
-    sm.detect_scenes(video, show_progress=True)
+    sm.detect_scenes(video, frame_skip=int(frame_skip), show_progress=True)
     scene_list = sm.get_scene_list()
+    scenes = scene_list_to_sample_ranges(scene_list, timestamps)
 
     if not scene_list:
-        print(f"  No scene cuts detected — treating entire video as one scene")
-        return [(0, len(timestamps) - 1)]
-
-    scenes = []
-    for start_tc, end_tc in scene_list:
-        start_sec = start_tc.get_seconds()
-        end_sec = end_tc.get_seconds()
-        s_idx = bisect.bisect_left(timestamps, start_sec)
-        e_idx = bisect.bisect_right(timestamps, end_sec) - 1
-        s_idx = max(0, min(s_idx, len(timestamps) - 1))
-        e_idx = max(s_idx, min(e_idx, len(timestamps) - 1))
-        scenes.append((s_idx, e_idx))
+        print("  No scene cuts detected — treating entire video as one scene")
+        return scenes
 
     print(f"  Detected {len(scenes)} scenes:")
     for i, (s, e) in enumerate(scenes):
@@ -155,16 +148,75 @@ class PaddleOCRRuntimeError(RuntimeError):
     """PaddleOCR failed on both the selected GPU and the CPU fallback."""
 
 
+_DEFAULT_PADDLE_CPU_THREADS = 2
+_DEFAULT_PADDLE_REC_BATCH_SIZE = 16
+_PADDLE_THREAD_ENV_VARS = (
+    "OMP_NUM_THREADS",
+    "OPENBLAS_NUM_THREADS",
+    "MKL_NUM_THREADS",
+)
+
+
+def _resolve_paddle_cpu_threads():
+    raw = os.environ.get("OMP_NUM_THREADS")
+    if raw is not None:
+        try:
+            parsed = int(raw)
+            if parsed >= 1:
+                return min(parsed, _DEFAULT_PADDLE_CPU_THREADS)
+        except ValueError:
+            pass
+    return _DEFAULT_PADDLE_CPU_THREADS
+
+
+def _cap_paddle_thread_env(cpu_threads):
+    limit = max(1, int(cpu_threads))
+    for var in _PADDLE_THREAD_ENV_VARS:
+        raw = os.environ.get(var)
+        try:
+            current = int(raw) if raw is not None else None
+        except ValueError:
+            current = None
+        if current is None or current < 1 or current > limit:
+            os.environ[var] = str(limit)
+
+
+def _unsupported_paddle_kwargs(exc, active_keys):
+    message = str(exc)
+    lowered = message.lower()
+    if (
+        "unexpected keyword argument" not in lowered
+        and "unknown argument" not in lowered
+    ):
+        return ()
+    return tuple(key for key in active_keys if key in message)
+
+
 def _paddle_ocr_constructor(device):
+    resolved_threads = _resolve_paddle_cpu_threads()
+    _cap_paddle_thread_env(resolved_threads)
     from paddleocr import PaddleOCR
 
-    return PaddleOCR(
-        lang='en',
-        device=device,
-        use_doc_orientation_classify=False,
-        use_doc_unwarping=False,
-        use_textline_orientation=False,
-    )
+    kwargs = {
+        "lang": "en",
+        "device": device,
+        "use_doc_orientation_classify": False,
+        "use_doc_unwarping": False,
+        "use_textline_orientation": False,
+        "cpu_threads": resolved_threads,
+        "text_recognition_batch_size": _DEFAULT_PADDLE_REC_BATCH_SIZE,
+    }
+    optional_keys = ["cpu_threads", "text_recognition_batch_size"]
+    while True:
+        try:
+            return PaddleOCR(**kwargs)
+        except (TypeError, ValueError) as exc:
+            unsupported = _unsupported_paddle_kwargs(exc, optional_keys)
+            if not unsupported:
+                raise
+            for key in unsupported:
+                kwargs.pop(key, None)
+                optional_keys.remove(key)
 
 
 class ManagedPaddleOCR:

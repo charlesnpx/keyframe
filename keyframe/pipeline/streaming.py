@@ -8,6 +8,7 @@ model and dedupe stages do not accidentally retain all sampled frames again.
 
 from __future__ import annotations
 
+import bisect
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 import hashlib
@@ -25,6 +26,7 @@ import cv2
 import numpy as np
 from PIL import Image
 
+from keyframe.import_safety import defer_optional_pyav_import
 from keyframe.media_preflight import VideoTimingMetadata
 from keyframe.pipeline.sampling import (
     DecoderTimestampNormalizer,
@@ -79,6 +81,29 @@ class StreamedFeatures:
     clip_embeddings: np.ndarray
     frame_metrics: FrameMetricTable
     sampling_timing: dict[str, Any]
+    detected_scenes: list[tuple[int, int]] | None = None
+
+
+def scene_list_to_sample_ranges(
+    scene_list: Sequence[tuple[Any, Any]],
+    timestamps: Sequence[float],
+) -> list[tuple[int, int]]:
+    """Map pySceneDetect (start_tc, end_tc) intervals onto sample indices."""
+    if not timestamps:
+        return []
+    if not scene_list:
+        return [(0, len(timestamps) - 1)]
+
+    scenes: list[tuple[int, int]] = []
+    for start_tc, end_tc in scene_list:
+        start_sec = float(start_tc.seconds) if hasattr(start_tc, "seconds") else float(start_tc.get_seconds())
+        end_sec = float(end_tc.seconds) if hasattr(end_tc, "seconds") else float(end_tc.get_seconds())
+        s_idx = bisect.bisect_left(timestamps, start_sec)
+        e_idx = bisect.bisect_right(timestamps, end_sec) - 1
+        s_idx = max(0, min(s_idx, len(timestamps) - 1))
+        e_idx = max(s_idx, min(e_idx, len(timestamps) - 1))
+        scenes.append((s_idx, e_idx))
+    return scenes
 
 
 def _rgb_bytes_digest(payload: bytes) -> str:
@@ -136,6 +161,8 @@ def stream_video_features(
     *,
     embed_images: Callable[[Sequence[Image.Image]], np.ndarray],
     video_timing: VideoTimingMetadata | None = None,
+    scene_detect_max_fps: float = 15.0,
+    scene_threshold: float = 27.0,
 ) -> StreamedFeatures:
     """Decode sampled frames once, retaining compact metadata only.
 
@@ -200,6 +227,41 @@ def stream_video_features(
         progress_last = progress_started
         progress_interval_seconds = 30.0
 
+        if timing_source == "nominal_source_index_cfr":
+            scene_fps = (
+                float(nominal_rate)
+                if nominal_rate is not None and nominal_rate > 0
+                else 0.0
+            )
+        elif fps > 0:
+            scene_fps = fps
+        elif (
+            video_timing is not None
+            and video_timing.nominal_frame_rate is not None
+            and video_timing.nominal_frame_rate > 0
+        ):
+            scene_fps = float(video_timing.nominal_frame_rate)
+        else:
+            scene_fps = 0.0
+        scene_stride: int | None = None
+        scene_min_interval: float | None = None
+        scene_detector: Any = None
+        scene_downscale: float | None = None
+        scene_cuts: list[Any] = []
+        last_scene_ts: float | None = None
+        if scene_fps > 0:
+            with defer_optional_pyav_import():
+                from scenedetect import FrameTimecode
+                from scenedetect.detectors import ContentDetector
+                from scenedetect.scene_manager import (
+                    compute_downscale_factor,
+                    get_scenes_from_cuts,
+                )
+
+            scene_stride = max(1, round(scene_fps / float(scene_detect_max_fps)))
+            scene_min_interval = 1.0 / float(scene_detect_max_fps)
+            scene_detector = ContentDetector(threshold=float(scene_threshold))
+
         def flush_batch() -> None:
             nonlocal batch, batch_bytes
             if not batch:
@@ -238,13 +300,46 @@ def stream_video_features(
                     timestamp = frame_idx / nominal_rate
 
                 decision = target_sampler.consider(timestamp)
-                if decision is None:
+                need_scene = (
+                    scene_detector is not None
+                    and scene_min_interval is not None
+                    and (
+                        last_scene_ts is None
+                        or (timestamp - last_scene_ts) >= scene_min_interval - 1e-9
+                    )
+                )
+                if decision is None and not need_scene:
                     frame_idx += 1
                     continue
 
                 ok, frame = cap.retrieve()
                 if not ok or frame is None:
                     break
+
+                if need_scene:
+                    scene_h, scene_w = frame.shape[:2]
+                    if scene_downscale is None:
+                        scene_downscale = float(
+                            compute_downscale_factor(max(int(scene_w), int(scene_h)))
+                        )
+                    if scene_downscale > 1.0:
+                        small_bgr = cv2.resize(
+                            frame,
+                            (
+                                max(1, round(int(scene_w) / scene_downscale)),
+                                max(1, round(int(scene_h) / scene_downscale)),
+                            ),
+                            interpolation=cv2.INTER_LINEAR,
+                        )
+                    else:
+                        small_bgr = frame
+                    scene_tc = FrameTimecode(float(timestamp), scene_fps)
+                    scene_cuts.extend(scene_detector.process_frame(scene_tc, small_bgr))
+                    last_scene_ts = float(timestamp)
+
+                if decision is None:
+                    frame_idx += 1
+                    continue
 
                 progress_now = time.monotonic()
                 if progress_now - progress_last >= progress_interval_seconds:
@@ -303,6 +398,28 @@ def stream_video_features(
                 image.close()
             cap.release()
 
+        detected_scenes: list[tuple[int, int]] | None = None
+        if scene_detector is not None:
+            if last_scene_ts is not None:
+                scene_cuts.extend(
+                    scene_detector.post_process(
+                        FrameTimecode(float(last_scene_ts), scene_fps)
+                    )
+                )
+            if timestamps:
+                end_sec = max(
+                    float(timestamps[-1]),
+                    float(last_scene_ts) if last_scene_ts is not None else 0.0,
+                )
+                scene_list = get_scenes_from_cuts(
+                    cut_list=scene_cuts,
+                    start_pos=FrameTimecode(0.0, scene_fps),
+                    end_pos=FrameTimecode(end_sec, scene_fps),
+                )
+                detected_scenes = scene_list_to_sample_ranges(scene_list, timestamps)
+            else:
+                detected_scenes = []
+
         if not embeddings:
             clip_embeddings = np.empty((0, 0), dtype=np.float32)
         else:
@@ -347,6 +464,8 @@ def stream_video_features(
             **probe_metadata,
             "source": timing_source,
             "decode_mode": "cv2_grab",
+            "scene_detect_mode": "inline_pass1" if detected_scenes is not None else None,
+            "scene_detect_stride": scene_stride,
             "interval_seconds": interval_seconds,
             "epsilon_seconds": PRESENTATION_TIME_EPSILON_SECONDS,
             "decoder_origin_seconds": decoder_timing.origin_seconds,
@@ -368,6 +487,7 @@ def stream_video_features(
             clip_embeddings=clip_embeddings,
             frame_metrics=metrics,
             sampling_timing=sampling_timing,
+            detected_scenes=detected_scenes,
         )
 
     try:
