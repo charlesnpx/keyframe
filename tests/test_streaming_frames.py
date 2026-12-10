@@ -887,3 +887,110 @@ def test_paddle_ocr_constructor_caps_omp_threads_and_falls_back_cleanly(monkeypa
     with pytest.raises(TypeError, match="internal paddle init failure"):
         frames_mod._paddle_ocr_constructor("cpu")
     assert unrelated_attempts == 1
+
+
+def test_decode_and_clip_embed_phases_parity_and_spill_to_disk(tmp_path, monkeypatch):
+    import keyframe.frames as frames_mod
+    from keyframe.pipeline.context import make_context
+    from keyframe.pipeline.orchestrator import ClipEmbedPhase, DecodeAndMetricsPhase
+    from keyframe.pipeline.streaming import (
+        CLIP_CROP_SIZE,
+        FrameDecodeCancelled,
+        decode_video_metrics,
+    )
+    from keyframe.pipeline.trace import NoOpTraceSink
+
+    video = _make_cfr_video(tmp_path / "parity.mp4", frames=20, fps=10.0)
+    cfg = KeyframeExtractionConfig(sample_interval=0.2, pass1_clusters=2, device="cpu")
+    seen_batch_sizes = []
+    seen_crop_sizes = set()
+
+    class _FakePreloader:
+        def get_clip(self):
+            return None
+
+        def release_clip(self):
+            pass
+
+    class _DeterministicCLIP:
+        def __init__(self, **_kwargs):
+            pass
+
+        def embed_images(self, batch, batch_size=32):
+            seen_batch_sizes.append(len(batch))
+            rows = []
+            for img in batch:
+                seen_crop_sizes.add(img.size)
+                arr = np.asarray(img, dtype=np.float32)
+                rows.append(
+                    np.array(
+                        [arr[:, :, 0].mean(), arr[:, :, 1].mean(), arr[:, :, 2].mean()],
+                        dtype=np.float32,
+                    )
+                )
+            return np.vstack(rows)
+
+        def cleanup(self):
+            pass
+
+    monkeypatch.setattr(frames_mod, "CLIPEncoder", _DeterministicCLIP)
+
+    # 1. In-memory path (default 512 MiB buffer).
+    ctx_mem = make_context(cfg, NoOpTraceSink())
+    decoded_mem = DecodeAndMetricsPhase().run(video, ctx_mem)
+    assert not decoded_mem.crop_buffer.spilled
+    assert decoded_mem.crop_buffer.memory_bytes > 0
+    sampling_mem, features_mem = ClipEmbedPhase(
+        _FakePreloader(), "cpu", batch_size=4
+    ).run(decoded_mem, ctx_mem)
+
+    # 2. Spill-to-disk path (small limit forces spill file inside staging dir).
+    spill_dir = tmp_path / "staging-spill"
+    ctx_spill = make_context(cfg, NoOpTraceSink())
+    decoded_spill = DecodeAndMetricsPhase(
+        max_clip_crop_buffer_mb=0.3,
+        spill_dir=spill_dir,
+    ).run(video, ctx_spill)
+    assert decoded_spill.crop_buffer.spilled is True
+    spill_path = decoded_spill.crop_buffer.spill_path
+    assert spill_path is not None
+    assert spill_path.parent == spill_dir
+    assert spill_path.exists()
+    assert decoded_spill.crop_buffer.memory_bytes == 0
+
+    sampling_spill, features_spill = ClipEmbedPhase(
+        _FakePreloader(), "cpu", batch_size=4
+    ).run(decoded_spill, ctx_spill)
+
+    # Spill file must be cleaned up after ClipEmbedPhase finishes.
+    assert not spill_path.exists()
+
+    # Verify exact parity between in-memory and spill-to-disk paths.
+    assert seen_crop_sizes == {(CLIP_CROP_SIZE, CLIP_CROP_SIZE)}
+    assert max(seen_batch_sizes) <= 4
+    assert sampling_spill.samples.timestamps == sampling_mem.samples.timestamps
+    assert sampling_spill.samples.frame_indices == sampling_mem.samples.frame_indices
+    assert features_spill.dhashes == features_mem.dhashes
+    assert features_spill.source_sharpness == pytest.approx(features_mem.source_sharpness)
+    assert features_spill.detected_scenes == features_mem.detected_scenes
+    assert np.array_equal(features_spill.clip_embeddings, features_mem.clip_embeddings)
+
+    # 3. Mid-decode cancellation cleans up any spill file immediately.
+    cancel_spill_dir = tmp_path / "cancel-spill"
+    checks = 0
+
+    def cancel_after_few_frames():
+        nonlocal checks
+        checks += 1
+        return checks > 6
+
+    with pytest.raises(FrameDecodeCancelled):
+        decode_video_metrics(
+            video,
+            0.2,
+            max_clip_crop_buffer_mb=0.1,
+            spill_dir=cancel_spill_dir,
+            cancel_check=cancel_after_few_frames,
+        )
+    if cancel_spill_dir.exists():
+        assert list(cancel_spill_dir.iterdir()) == []
