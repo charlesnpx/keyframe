@@ -166,8 +166,10 @@ through CTranslate2 on Linux NVIDIA CUDA without adding new package
 dependencies (`faster-whisper` and `ctranslate2` are already installed through
 `whisperx==3.8.6`).
 
-Status: adopted as the automatic Linux CUDA backend when `faster_whisper` is
-importable and an NVIDIA GPU is visible.
+Status: implemented and unit-tested as the automatic Linux CUDA backend when
+`faster_whisper` is importable and an NVIDIA GPU is visible. Hardware benchmark
+verification on a Linux CUDA host (RTX 2080 Ti against the Section 7.2
+thresholds below) is pending.
 
 ### Adopted runtime contract
 
@@ -204,8 +206,11 @@ importable and an NVIDIA GPU is visible.
 
 ### Promotion and quality thresholds (Linux CUDA)
 
-When benchmarking `faster-whisper` (`medium`, `float16`) against OpenAI Whisper
-(`medium`, CUDA) with `scripts/benchmark_transcription.py`:
+Hardware benchmark verification of `faster-whisper` (`medium`, `float16`)
+against OpenAI Whisper (`medium`, CUDA) on a Linux RTX 2080 Ti host is pending.
+`scripts/benchmark_transcription.py` currently targets macOS/MLX release
+validation and does not run Linux CUDA benchmarks. Target Section 7.2 thresholds
+for Linux CUDA hardware verification:
 
 - Normalized word agreement >= 99.0%.
 - No opening segment loss and no increase in excess duplicate five-grams versus

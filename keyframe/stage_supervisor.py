@@ -345,6 +345,7 @@ def transcription_worker_entry(
             request.model_name,
             request.requested_backend,
             runtime_platform,
+            resolved_backend=effective_backend,
         )
         segments, language = result.segments, result.language
         if cancellation_event.is_set():

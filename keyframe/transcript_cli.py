@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import importlib.metadata
 import io
 import os
 import stat
@@ -105,6 +106,15 @@ class _FinalOutputArtifact:
     had_public: bool
 
 
+def _torch_is_cpu_only_wheel() -> bool:
+    """Return whether installed torch metadata indicates a CPU-only wheel."""
+    try:
+        version = importlib.metadata.version("torch")
+    except importlib.metadata.PackageNotFoundError:
+        return False
+    return "+cpu" in version.lower()
+
+
 def preflight_transcript_run(
     config: TranscriptRunConfig,
     *,
@@ -118,14 +128,15 @@ def preflight_transcript_run(
 
     environment = os.environ if environment is None else environment
     runtime_platform = runtime_platform or transcript.current_runtime_platform()
-    cuda_probe = cuda_probe or transcript.probe_cuda_available
+    cuda_probe = cuda_probe or (
+        lambda: transcript.probe_cuda_available(environ=environment)
+    )
     mps_probe = mps_probe or transcript.mps_is_available
     faster_whisper_probe = (
         faster_whisper_probe or transcript.faster_whisper_is_available
     )
     cuda_available: bool | None = None
     mps_available: bool | None = None
-    faster_whisper_available: bool | None = None
 
     def has_cuda() -> bool:
         nonlocal cuda_available
@@ -147,23 +158,17 @@ def preflight_transcript_run(
             )
         return mps_available
 
-    def has_faster_whisper() -> bool:
-        nonlocal faster_whisper_available
-        if faster_whisper_available is None:
-            faster_whisper_available = bool(faster_whisper_probe())
-        return faster_whisper_available
-
     effective_backend = transcript.resolve_transcription_backend(
         config.transcription_backend,
         runtime_platform,
         cuda_probe=has_cuda,
-        faster_whisper_probe=has_faster_whisper,
+        faster_whisper_probe=faster_whisper_probe,
     )
 
     transcription_device = (
         "mlx"
         if effective_backend == "mlx"
-        else ("cuda" if effective_backend == "faster-whisper" or has_cuda() else "cpu")
+        else ("cuda" if has_cuda() else "cpu")
     )
     raw_token = environment.get("HF_TOKEN") or ""
     hf_token = raw_token.strip() or None
@@ -176,7 +181,7 @@ def preflight_transcript_run(
         else:
             effective_diarization_device = transcript.resolve_diarization_device(
                 requested_device,
-                cuda_available=has_cuda(),
+                cuda_available=has_cuda() and not _torch_is_cpu_only_wheel(),
                 mps_available=has_mps(),
                 runtime_platform=runtime_platform,
             )

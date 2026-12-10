@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import importlib.metadata
 import json
+import sys
 from itertools import count
 from pathlib import Path
 from types import SimpleNamespace
@@ -376,6 +378,23 @@ def test_frame_device_resolution_matches_the_platform_execution_backend(
     expected,
 ):
     assert resolve_frame_device(preflight) == expected
+
+
+def test_frame_device_resolution_avoids_cuda_with_cpu_only_torch_wheel(monkeypatch):
+    monkeypatch.setitem(sys.modules, "torch", None)
+    monkeypatch.setattr(
+        importlib.metadata,
+        "version",
+        lambda name: "2.8.0+cpu" if name == "torch" else "1.0.0",
+    )
+    preflight = _preflight(
+        runtime=LINUX,
+        backend="faster-whisper",
+        transcription_device="cuda",
+        diarization_device="cpu",
+    )
+
+    assert resolve_frame_device(preflight) == "cpu"
 
 
 @pytest.mark.parametrize(
@@ -1072,6 +1091,40 @@ def test_mlx_fallback_finishes_in_a_fresh_worker_before_frames_start(tmp_path):
     )
     assert result.transcript.fallback_used
     assert result.transcript.effective_backend == "whisper"
+
+
+def test_faster_whisper_fallback_reports_faster_whisper_worker(tmp_path, capsys):
+    events = []
+    output = tmp_path / "out"
+    preflight = _preflight(
+        runtime=LINUX,
+        backend="faster-whisper",
+        requested_backend="auto",
+        transcription_device="cuda",
+        diarization_device="cpu",
+    )
+    supervisor = _FakeSupervisor(
+        output,
+        events,
+        effective_backend="faster-whisper",
+        fail_first_mlx=True,
+    )
+
+    result = run_supervised_full_pipeline(
+        tmp_path / "recording.mp4",
+        output,
+        preflight,
+        supervisor=supervisor,
+        frame_device="cuda",
+        frame_runner=_frame_runner(supervisor, output, events),
+        scheduler=_scheduler(),
+    )
+
+    captured = capsys.readouterr().out
+    assert result.transcript.fallback_used
+    assert result.transcript.effective_backend == "whisper"
+    assert "faster-whisper fallback selected a fresh Whisper worker" in captured
+    assert "MLX fallback" not in captured
 
 
 def test_serialized_mlx_fallback_does_not_double_count_diarization_in_path(

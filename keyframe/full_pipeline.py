@@ -30,6 +30,7 @@ from keyframe.transcript_cli import (
     _print_preflight,
     _print_schedule,
     _print_transcript_result,
+    _torch_is_cpu_only_wheel,
     _write_final_outputs,
 )
 
@@ -205,7 +206,10 @@ def resolve_frame_device(preflight: TranscriptPreflight) -> str:
         preflight.transcription_device,
         preflight.effective_diarization_device or "",
     )
-    if any(device == "cuda" or device.startswith("cuda:") for device in devices):
+    if (
+        any(device == "cuda" or device.startswith("cuda:") for device in devices)
+        and not _torch_is_cpu_only_wheel()
+    ):
         return "cuda"
     return "cpu"
 
@@ -670,7 +674,10 @@ def run_supervised_full_pipeline(
     if "diarization" in settled_active_stages:
         diarization_observed_end = settled_active_stages["diarization"][0]
     if execution.fallback_schedule is not None:
-        print("MLX fallback selected a fresh CPU Whisper worker")
+        if preflight.effective_backend == "faster-whisper":
+            print("faster-whisper fallback selected a fresh Whisper worker")
+        else:
+            print("MLX fallback selected a fresh CPU Whisper worker")
         _print_schedule(execution.fallback_schedule)
 
     segments = tuple(execution.completion.records)

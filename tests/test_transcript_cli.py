@@ -1,5 +1,8 @@
 import errno
+import importlib.metadata
 import json
+import subprocess
+import sys
 from types import SimpleNamespace
 
 import pytest
@@ -215,6 +218,57 @@ def test_preflight_selects_faster_whisper_on_linux_cuda_when_available():
     assert result.effective_backend == "faster-whisper"
     assert result.transcription_device == "cuda"
     assert result.effective_diarization_device == "cuda"
+
+
+def test_preflight_respects_cuda_visible_devices_environment(monkeypatch):
+    monkeypatch.setattr(
+        subprocess,
+        "run",
+        lambda *_args, **_kwargs: pytest.fail(
+            "nvidia-smi must not run when CUDA_VISIBLE_DEVICES hides all GPUs"
+        ),
+    )
+
+    result = preflight_transcript_run(
+        _config(),
+        environment={"CUDA_VISIBLE_DEVICES": "", "HF_TOKEN": "hf_test"},
+        runtime_platform=LINUX,
+        faster_whisper_probe=lambda: True,
+    )
+
+    assert result.effective_backend == "whisper"
+    assert result.transcription_device == "cpu"
+    assert result.effective_diarization_device == "cpu"
+
+
+def test_preflight_avoids_cuda_diarization_with_cpu_only_torch_wheel(monkeypatch):
+    monkeypatch.setitem(sys.modules, "torch", None)
+    monkeypatch.setattr(
+        importlib.metadata,
+        "version",
+        lambda name: "2.8.0+cpu" if name == "torch" else "1.0.0",
+    )
+
+    result = preflight_transcript_run(
+        _config(),
+        environment={"HF_TOKEN": "hf_test"},
+        runtime_platform=LINUX,
+        cuda_probe=lambda: True,
+        faster_whisper_probe=lambda: True,
+    )
+
+    assert result.effective_backend == "faster-whisper"
+    assert result.transcription_device == "cuda"
+    assert result.effective_diarization_device == "cpu"
+
+    with pytest.raises(transcript.UnsupportedDiarizationDeviceError):
+        preflight_transcript_run(
+            _config(diarization_device="cuda"),
+            environment={"HF_TOKEN": "hf_test"},
+            runtime_platform=LINUX,
+            cuda_probe=lambda: True,
+            faster_whisper_probe=lambda: True,
+        )
 
 
 def test_preflight_rejects_explicit_faster_whisper_when_unavailable():

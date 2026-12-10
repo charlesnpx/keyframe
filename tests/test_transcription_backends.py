@@ -11,17 +11,6 @@ from packaging.requirements import Requirement
 from packaging.utils import canonicalize_name
 
 from keyframe import transcript
-from keyframe.stage_scheduler import (
-    GIB,
-    ActiveStage,
-    RuntimeResources,
-    StageScheduler,
-    complete_transcription_with_auto_fallback,
-    diarization_demand,
-    frame_demand,
-    transcription_demand,
-)
-from keyframe.stage_supervisor import StageProtocolError, StageWorkerError
 
 
 ROOT = Path(__file__).parents[1]
@@ -54,7 +43,7 @@ def test_runtime_platform_limits_mlx_to_supported_apple_silicon(
         transcript.resolve_transcription_backend(
             "auto",
             runtime_platform,
-            cuda_available=False,
+            cuda_probe=lambda: False,
         )
         == ("mlx" if supported else "whisper")
     )
@@ -717,15 +706,6 @@ def test_benchmark_baseline_tracks_revisions_timings_quality_and_thresholds():
     assert baseline["quality_thresholds"]["require_no_long_form_collapse"] is True
 
 
-def test_transcription_backends_expose_faster_whisper():
-    assert transcript.TRANSCRIPTION_BACKENDS == (
-        "auto",
-        "mlx",
-        "faster-whisper",
-        "whisper",
-    )
-
-
 @pytest.mark.parametrize(
     ("runtime_platform", "cuda_available", "faster_whisper_available", "expected"),
     [
@@ -748,8 +728,8 @@ def test_auto_backend_resolution_selects_mlx_faster_whisper_or_whisper(
     resolved = transcript.resolve_transcription_backend(
         "auto",
         runtime_platform,
-        cuda_available=cuda_available,
-        faster_whisper_available=faster_whisper_available,
+        cuda_probe=lambda: cuda_available,
+        faster_whisper_probe=lambda: faster_whisper_available,
     )
     assert resolved == expected
 
@@ -813,8 +793,8 @@ def test_explicit_faster_whisper_rejects_missing_package_or_missing_cuda():
         transcript.resolve_transcription_backend(
             "faster-whisper",
             LINUX,
-            cuda_available=True,
-            faster_whisper_available=False,
+            cuda_probe=lambda: True,
+            faster_whisper_probe=lambda: False,
         )
 
     with pytest.raises(
@@ -824,14 +804,15 @@ def test_explicit_faster_whisper_rejects_missing_package_or_missing_cuda():
         transcript.resolve_transcription_backend(
             "faster-whisper",
             LINUX,
-            cuda_available=False,
-            faster_whisper_available=True,
+            cuda_probe=lambda: False,
+            faster_whisper_probe=lambda: True,
         )
 
 
 def test_faster_whisper_uses_fp16_accuracy_parameters_and_checkpoint_schema_parity(
     monkeypatch,
     tmp_path,
+    capsys,
 ):
     init_calls = []
     transcribe_calls = []
@@ -850,6 +831,8 @@ def test_faster_whisper_uses_fp16_accuracy_parameters_and_checkpoint_schema_pari
 
             return _segments(), SimpleNamespace(language="en")
 
+    monkeypatch.setattr(transcript, "probe_cuda_available", lambda: True)
+    monkeypatch.setattr(transcript, "faster_whisper_is_available", lambda: True)
     monkeypatch.setattr(
         transcript,
         "_load_faster_whisper_model_class",
@@ -857,18 +840,16 @@ def test_faster_whisper_uses_fp16_accuracy_parameters_and_checkpoint_schema_pari
     )
 
     video = tmp_path / "recording.mp4"
-    result = transcript._extract_with_faster_whisper(
+    result = transcript._extract_with_transcription_backend(
         video,
         "medium",
+        "auto",
         LINUX,
-        cuda_available=True,
-        faster_whisper_available=True,
     )
 
     assert init_calls == [
         ("medium", {"device": "cuda", "compute_type": "float16"}),
     ]
-    assert init_calls[0][1]["compute_type"] != "int8"
     assert transcribe_calls == [
         (
             str(video),
@@ -887,6 +868,7 @@ def test_faster_whisper_uses_fp16_accuracy_parameters_and_checkpoint_schema_pari
         transcript.TranscriptSegment(0.0, 2.0, "Hello world"),
         transcript.TranscriptSegment(2.0, 3.5, "second line"),
     )
+    assert "requested=auto, effective=faster-whisper" in capsys.readouterr().out
 
     checkpoint = tmp_path / "transcript.raw.json"
     transcript.write_raw_transcript_checkpoint(result.segments, checkpoint)
@@ -898,62 +880,34 @@ def test_faster_whisper_uses_fp16_accuracy_parameters_and_checkpoint_schema_pari
     assert transcript.read_raw_transcript_checkpoint(checkpoint) == result.segments
 
 
-def test_faster_whisper_dispatch_from_extract_with_transcription_backend(
-    monkeypatch,
-    tmp_path,
-    capsys,
-):
-    calls = []
-    monkeypatch.setattr(transcript, "probe_cuda_available", lambda: True)
-    monkeypatch.setattr(transcript, "faster_whisper_is_available", lambda: True)
-    monkeypatch.setattr(
-        transcript,
-        "_extract_with_faster_whisper",
-        lambda video, model, platform, **_kwargs: calls.append((video, model, platform))
-        or transcript.TranscriptionResult(
-            (transcript.TranscriptSegment(0.0, 1.0, "ok"),),
-            "en",
-            {"device": "cuda", "compute_type": "float16"},
-        ),
-    )
-
-    video = tmp_path / "recording.mp4"
-    result = transcript._extract_with_transcription_backend(
-        video,
-        "medium",
-        "auto",
-        LINUX,
-    )
-
-    assert calls == [(video, "medium", LINUX)]
-    assert result.language == "en"
-    output = capsys.readouterr().out
-    assert "requested=auto, effective=faster-whisper" in output
-
-
 @pytest.mark.parametrize(
-    ("failing_stage", "expected_error"),
+    ("failing_stage", "expected_message"),
     [
-        ("import", transcript.FasterWhisperImportError),
-        ("acquire", transcript.FasterWhisperModelAcquisitionError),
-        ("load", transcript.FasterWhisperModelLoadError),
-        ("infer", transcript.FasterWhisperInferenceError),
-        ("stream", transcript.FasterWhisperInferenceError),
-        ("malformed", transcript.FasterWhisperInferenceError),
-        ("repetition", transcript.FasterWhisperTranscriptValidationError),
+        ("import", "could not be imported"),
+        ("acquire", "failed to load"),
+        ("load", "failed to load"),
+        ("infer", "inference failed"),
+        ("stream", "inference failed"),
+        ("malformed", "inference failed"),
+        ("malformed-segments", "inference failed"),
+        ("repetition", "failed validation"),
     ],
 )
 def test_faster_whisper_failures_are_typed_and_auto_fallback_eligible(
     monkeypatch,
     tmp_path,
     failing_stage,
-    expected_error,
+    expected_message,
 ):
     if failing_stage == "import":
         monkeypatch.setattr(
             transcript,
             "_load_faster_whisper_model_class",
-            lambda: (_ for _ in ()).throw(transcript.FasterWhisperImportError("missing")),
+            lambda: (_ for _ in ()).throw(
+                transcript.FasterWhisperBackendError(
+                    "the faster-whisper runtime could not be imported"
+                )
+            ),
         )
     else:
         class FakeWhisperModel:
@@ -973,6 +927,8 @@ def test_faster_whisper_failures_are_typed_and_auto_fallback_eligible(
                     return _boom(), SimpleNamespace(language="en")
                 if failing_stage == "malformed":
                     return "not-a-pair"
+                if failing_stage == "malformed-segments":
+                    return {"start": 0.0}, SimpleNamespace(language="en")
                 if failing_stage == "repetition":
                     segs = [
                         SimpleNamespace(
@@ -991,13 +947,14 @@ def test_faster_whisper_failures_are_typed_and_auto_fallback_eligible(
             lambda: FakeWhisperModel,
         )
 
-    with pytest.raises(expected_error) as raised:
+    with pytest.raises(
+        transcript.FasterWhisperBackendError,
+        match=expected_message,
+    ) as raised:
         transcript._extract_with_faster_whisper(
             tmp_path / "recording.mp4",
             "tiny",
             LINUX,
-            cuda_available=True,
-            faster_whisper_available=True,
         )
 
     assert transcript.is_auto_fallback_eligible(raised.value)
@@ -1027,130 +984,7 @@ def test_faster_whisper_cancellation_is_not_auto_fallback_eligible(
             tmp_path / "recording.mp4",
             "tiny",
             LINUX,
-            cuda_available=True,
-            faster_whisper_available=True,
         )
 
     assert raised.value is cancelled
     assert not transcript.is_auto_fallback_eligible(raised.value)
-
-
-def test_faster_whisper_stage_scheduler_demand_and_device_pairings():
-    demand = transcription_demand("medium", backend="faster-whisper")
-    assert demand.device == "cuda"
-    assert demand.accelerator == "cuda:0"
-    assert demand.memory_bytes == 6 * GIB
-
-    with pytest.raises(ValueError, match="cuda"):
-        transcription_demand("medium", backend="faster-whisper", device="cpu")
-
-    scheduler = StageScheduler(
-        "auto",
-        resource_probe=lambda: RuntimeResources(8, 64 * GIB),
-    )
-    assert scheduler.decide((demand, diarization_demand("cpu"))).mode == "parallel"
-    assert scheduler.decide((demand, diarization_demand("cuda"))).mode == "serial"
-    assert scheduler.decide((demand, frame_demand("cuda"))).mode == "serial"
-
-
-def test_auto_faster_whisper_failure_falls_back_to_fresh_whisper_worker():
-    class _FakeProcess:
-        def __init__(self, *, alive=False, exitcode=1):
-            self.pid = 4242
-            self._alive = alive
-            self.exitcode = exitcode
-
-        def is_alive(self):
-            return self._alive
-
-    class _FakeHandle:
-        def __init__(self, *, alive=False, exitcode=1):
-            self.process = _FakeProcess(alive=alive, exitcode=exitcode)
-            self.waited = False
-
-        def wait(self):
-            self.waited = True
-            self.process._alive = False
-            self.process.exitcode = 0
-
-    class _FakeSupervisor:
-        def __init__(self, initial, error):
-            self.initial = initial
-            self.error = error
-            self.started = []
-            self.fallback_handle = _FakeHandle(alive=False, exitcode=0)
-
-        def complete(self, handle):
-            if handle is self.initial:
-                raise self.error
-            return SimpleNamespace(
-                records=(transcript.TranscriptSegment(0.0, 1.5, "fallback"),),
-                metadata={"language": "en", "effective_backend": "whisper"},
-            )
-
-        def start_transcription(self, video_path, **kwargs):
-            self.started.append((video_path, kwargs))
-            return self.fallback_handle
-
-    scheduler = StageScheduler(
-        "auto",
-        resource_probe=lambda: RuntimeResources(8, 64 * GIB),
-    )
-    eligible_error = StageWorkerError(
-        "transcription",
-        "CUDA load error",
-        exitcode=1,
-        error_type="FasterWhisperModelLoadError",
-        fallback_eligible=True,
-    )
-
-    initial = _FakeHandle(alive=False, exitcode=1)
-    companion_cuda = _FakeHandle(alive=True, exitcode=None)
-    supervisor = _FakeSupervisor(initial, eligible_error)
-
-    result = complete_transcription_with_auto_fallback(
-        supervisor,
-        initial,
-        scheduler=scheduler,
-        video_path="recording.mp4",
-        model_name="medium",
-        requested_backend="auto",
-        effective_backend="faster-whisper",
-        active_stages=(ActiveStage(diarization_demand("cuda"), companion_cuda),),
-        clock=lambda: 9.0,
-    )
-
-    assert result.fallback_used is True
-    assert result.handle is supervisor.fallback_handle
-    assert companion_cuda.waited is True
-    assert result.waited_for_active_stages is True
-    assert supervisor.started[0][1]["requested_backend"] == "whisper"
-
-    # Explicit faster-whisper must never fall back.
-    explicit_supervisor = _FakeSupervisor(initial, eligible_error)
-    with pytest.raises(StageWorkerError) as raised:
-        complete_transcription_with_auto_fallback(
-            explicit_supervisor,
-            initial,
-            scheduler=scheduler,
-            video_path="recording.mp4",
-            model_name="medium",
-            requested_backend="faster-whisper",
-            effective_backend="faster-whisper",
-        )
-    assert raised.value is eligible_error
-    assert explicit_supervisor.started == []
-
-    # Worker that has not exited violates the fallback protocol.
-    still_alive = _FakeHandle(alive=True, exitcode=None)
-    alive_supervisor = _FakeSupervisor(still_alive, eligible_error)
-    with pytest.raises(StageProtocolError, match="faster-whisper worker must exit"):
-        complete_transcription_with_auto_fallback(
-            alive_supervisor,
-            still_alive,
-            scheduler=scheduler,
-            video_path="recording.mp4",
-            model_name="medium",
-            requested_backend="auto",
-            effective_backend="faster-whisper",
-        )
