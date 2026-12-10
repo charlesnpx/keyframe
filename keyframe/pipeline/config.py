@@ -55,6 +55,8 @@ class KeyframeExtractionConfig:
     verbose_trace: bool = False
     debug_qa_targets_path: Path | None = None
     video_timing: Any | None = None
+    scene_detect_max_fps: float = 15.0
+    scene_threshold: float = 27.0
 
     def __post_init__(self) -> None:
         object.__setattr__(
@@ -101,6 +103,16 @@ class KeyframeExtractionConfig:
         _positive_integer("max_frame_cache_mb", self.max_frame_cache_mb)
         if self.frame_cache_dir is not None:
             object.__setattr__(self, "frame_cache_dir", Path(self.frame_cache_dir))
+        object.__setattr__(
+            self,
+            "scene_detect_max_fps",
+            _finite_float("scene_detect_max_fps", self.scene_detect_max_fps, positive=True),
+        )
+        object.__setattr__(
+            self,
+            "scene_threshold",
+            _finite_float("scene_threshold", self.scene_threshold, positive=True),
+        )
 
 
 @dataclass

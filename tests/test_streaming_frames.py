@@ -478,3 +478,289 @@ def test_extract_keyframes_emits_stage_timings_in_manifest_and_stdout(
     assert len(summary_lines) == 1
     for phase in expected_phases:
         assert f"{phase}=" in summary_lines[0]
+
+
+def _make_cuts_and_scroll_video(path: Path, *, fps: float = 30.0) -> Path:
+    width, height = 320, 240
+    writer = cv2.VideoWriter(
+        str(path), cv2.VideoWriter_fourcc(*"mp4v"), fps, (width, height)
+    )
+    assert writer.isOpened()
+    try:
+        # Scene 0 (frames 0..59, 0.0s-2.0s): bright light slide with dark header bar.
+        slide_a = np.full((height, width, 3), (240, 240, 240), dtype=np.uint8)
+        cv2.rectangle(slide_a, (0, 0), (width, 40), (30, 30, 30), -1)
+        for _ in range(60):
+            writer.write(slide_a)
+
+        # Scene 1 (frames 60..140, 2.0s-4.7s): abrupt hard cut to a dark screen
+        # that then gradually scrolls without any hard cut.
+        y_coords = np.arange(height, dtype=np.float32)[:, None]
+        for step in range(81):
+            offset = 0.0 if step < 30 else (step - 30) * 1.5
+            wave = 35.0 + 18.0 * np.sin((y_coords + offset) / 18.0)
+            frame = np.repeat(wave.astype(np.uint8), width, axis=1)
+            bgr = np.stack(
+                [frame, frame, np.clip(frame + 10, 0, 255).astype(np.uint8)],
+                axis=-1,
+            )
+            writer.write(bgr)
+
+        # Scene 2 (frames 141..179, 4.7s-6.0s): abrupt hard cut (on an odd frame)
+        # to a bright saturated cyan/white slide.
+        slide_c = np.full((height, width, 3), (235, 245, 20), dtype=np.uint8)
+        cv2.rectangle(slide_c, (20, 20), (300, 220), (245, 245, 245), 6)
+        for _ in range(39):
+            writer.write(slide_c)
+    finally:
+        writer.release()
+    return path
+
+
+def test_inline_scene_detection_matches_standalone_cuts_on_hard_cuts_and_scrolls(
+    tmp_path, monkeypatch
+):
+    import keyframe.frames as frames_mod
+    from keyframe.pipeline.context import make_context
+    from keyframe.pipeline.contracts import (
+        FeatureOutput,
+        FrameStore,
+        SampleTable,
+        SamplingOutput,
+    )
+    from keyframe.pipeline.orchestrator import TemporalStage
+    from keyframe.pipeline.trace import NoOpTraceSink
+
+    video = _make_cuts_and_scroll_video(tmp_path / "cuts_and_scroll.mp4", fps=30.0)
+    streamed = stream_video_features(
+        video,
+        0.5,
+        embed_images=lambda images: np.ones((len(images), 3), dtype=np.float32),
+        scene_detect_max_fps=15.0,
+        scene_threshold=27.0,
+    )
+
+    assert streamed.sampling_timing["scene_detect_mode"] == "inline_pass1"
+    assert streamed.sampling_timing["scene_detect_stride"] == 2
+    assert streamed.detected_scenes is not None
+
+    standalone_strided = frames_mod.detect_scenes(
+        str(video), streamed.timestamps, threshold=27.0, frame_skip=1
+    )
+    standalone_full = frames_mod.detect_scenes(
+        str(video), streamed.timestamps, threshold=27.0, frame_skip=0
+    )
+
+    assert len(streamed.detected_scenes) == 3
+    assert streamed.detected_scenes == standalone_strided
+    assert streamed.detected_scenes == standalone_full
+
+    monkeypatch.setattr(
+        frames_mod,
+        "detect_scenes",
+        lambda *_args, **_kwargs: (_ for _ in ()).throw(
+            AssertionError("TemporalStage should reuse inline detected_scenes")
+        ),
+    )
+    sampling = SamplingOutput(
+        frame_store=FrameStore(frames=[]),
+        samples=SampleTable(
+            timestamps=streamed.timestamps,
+            frame_indices=streamed.frame_indices,
+        ),
+    )
+    features = FeatureOutput(
+        dhashes=streamed.dhashes,
+        clip_embeddings=streamed.clip_embeddings,
+        frame_metrics=streamed.frame_metrics,
+        source_sharpness=streamed.source_sharpness,
+        pixel_digests=streamed.pixel_digests,
+        frame_sizes=streamed.frame_sizes,
+        sampling_timing=streamed.sampling_timing,
+        detected_scenes=streamed.detected_scenes,
+    )
+    ctx = make_context(
+        KeyframeExtractionConfig(sample_interval=0.5, pass1_clusters=4),
+        NoOpTraceSink(),
+    )
+    temporal = TemporalStage().run(video, sampling, features, ctx)
+    assert temporal.scenes
+
+
+def test_exact_static_ocr_reuse_never_skips_small_text_badge_change(monkeypatch):
+    import keyframe.frames as frames_mod
+    from keyframe.dedupe import compute_dhash, hamming
+    from keyframe.pipeline.context import make_context
+    from keyframe.pipeline.contracts import (
+        CandidateRecord,
+        FeatureOutput,
+        FrameStore,
+        ProposalOutput,
+        SampleTable,
+        SamplingOutput,
+    )
+    from keyframe.pipeline.orchestrator import RescueEvidenceStage
+    from keyframe.pipeline.trace import NoOpTraceSink
+    from keyframe.visual import build_frame_metric_table
+
+    # Build a 1080p UI-like frame with a gentle horizontal luminance slope so
+    # dHash bin comparisons have margin and a tiny 20x10px badge leaves dHash=0.
+    x_grad = np.linspace(180, 245, 1920, dtype=np.uint8)[None, :, None]
+    base_arr = np.repeat(np.repeat(x_grad, 1080, axis=0), 3, axis=2)
+    base_arr[:80, :, :] = (32, 42, 64)
+    base_arr[80:, :260, :] = (232, 236, 242)
+    for row in range(160, 960, 90):
+        base_arr[row : row + 2, 300:1820, :] = (170, 175, 185)
+
+    badge_arr = base_arr.copy()
+    # Plant a small 20x10px red validation badge inside the content area.
+    badge_arr[300:310, 600:620, :] = (220, 30, 30)
+
+    identical_arr = base_arr.copy()
+
+    frames = [
+        Image.fromarray(base_arr, mode="RGB"),
+        Image.fromarray(badge_arr, mode="RGB"),
+        Image.fromarray(identical_arr, mode="RGB"),
+    ]
+    dhashes = [compute_dhash(img) for img in frames]
+    metrics = build_frame_metric_table(frames, [0.0, 0.5, 1.0], [0, 15, 30])
+
+    # Confirm the 20x10px badge fools both dHash and low-res content_delta,
+    # proving the full-frame pixel diff check is what prevents a recall miss.
+    assert hamming(dhashes[1], dhashes[0]) == 0
+    assert metrics.content_delta_between(1, 0) < 0.25
+    assert hamming(dhashes[2], dhashes[0]) == 0
+    assert metrics.content_delta_between(2, 0) < 0.25
+
+    ocr_calls: list[int] = []
+
+    def fake_ocr(img):
+        arr = np.asarray(img)
+        if np.array_equal(arr[300:310, 600:620, :], badge_arr[300:310, 600:620, :]):
+            ocr_calls.append(1)
+            return ["Account form", "Invalid email"]
+        ocr_calls.append(0)
+        return ["Account form"]
+
+    monkeypatch.setattr(frames_mod, "_is_macos", lambda: True)
+    monkeypatch.setattr(frames_mod, "_ocr_apple_vision", fake_ocr)
+
+    primary = (
+        CandidateRecord(sample_idx=0, frame_idx=0, timestamp=0.0)
+        .with_visual(clip_cluster=0, dhash=dhashes[0])
+        .with_temporal(scene_id=0)
+    )
+    rescue_badge = (
+        CandidateRecord(sample_idx=1, frame_idx=15, timestamp=0.5, origin="rescue")
+        .with_visual(clip_cluster=0, dhash=dhashes[1])
+        .with_temporal(scene_id=0)
+    )
+    rescue_identical = (
+        CandidateRecord(sample_idx=2, frame_idx=30, timestamp=1.0, origin="rescue")
+        .with_visual(clip_cluster=0, dhash=dhashes[2])
+        .with_temporal(scene_id=0)
+    )
+
+    proposal = ProposalOutput(
+        candidates=(primary,),
+        rescue_shortlist=(rescue_badge, rescue_identical),
+        proxy_rows=metrics.to_proxy_rows(),
+        frame_metrics=metrics,
+        rescue_budget=2,
+        rescue_ocr_cap=4,
+        temporal_window_count=1,
+        scene_count=1,
+    )
+    sampling = SamplingOutput(
+        frame_store=FrameStore(frames=frames),
+        samples=SampleTable(timestamps=[0.0, 0.5, 1.0], frame_indices=[0, 15, 30]),
+    )
+    features = FeatureOutput(
+        dhashes=dhashes,
+        clip_embeddings=np.ones((3, 4), dtype=np.float32),
+        frame_metrics=metrics,
+    )
+
+    class _StubPreloader:
+        def get_ocr_engine(self):
+            return None
+
+    ctx = make_context(KeyframeExtractionConfig(), NoOpTraceSink())
+    RescueEvidenceStage(_StubPreloader()).run(proposal, sampling, ctx, features=features)
+
+    # OCR must run on both the primary (0) and the 20x10px badge frame (1),
+    # and must NOT run on the truly identical static frame (2).
+    assert ocr_calls == [0, 1]
+    by_idx = {cand.sample_idx: cand for cand in proposal.rescue_shortlist}
+    assert by_idx[1].evidence.ocr_text == "Account form Invalid email"
+    assert by_idx[1].evidence.ocr_cache_source == "rescue"
+    assert by_idx[2].evidence.ocr_text == "Account form"
+    assert by_idx[2].evidence.ocr_cache_source == "exact_static_reuse"
+
+
+def test_paddle_ocr_constructor_caps_omp_threads_and_falls_back_cleanly(monkeypatch):
+    import sys
+    from types import ModuleType
+    import keyframe.frames as frames_mod
+
+    monkeypatch.setenv("OMP_NUM_THREADS", "16")
+    monkeypatch.setenv("OPENBLAS_NUM_THREADS", "16")
+    monkeypatch.setenv("MKL_NUM_THREADS", "16")
+
+    seen_modern = []
+
+    class _ModernPaddleOCR:
+        def __init__(
+            self,
+            *,
+            lang="en",
+            device="cpu",
+            use_doc_orientation_classify=False,
+            use_doc_unwarping=False,
+            use_textline_orientation=False,
+            cpu_threads=1,
+            text_recognition_batch_size=1,
+        ):
+            seen_modern.append(
+                {
+                    "device": device,
+                    "cpu_threads": cpu_threads,
+                    "text_recognition_batch_size": text_recognition_batch_size,
+                    "omp": os.environ.get("OMP_NUM_THREADS"),
+                }
+            )
+
+    fake_mod = ModuleType("paddleocr")
+    fake_mod.PaddleOCR = _ModernPaddleOCR
+    monkeypatch.setitem(sys.modules, "paddleocr", fake_mod)
+
+    frames_mod._paddle_ocr_constructor("gpu:0")
+    assert seen_modern == [
+        {
+            "device": "gpu:0",
+            "cpu_threads": 2,
+            "text_recognition_batch_size": 16,
+            "omp": "2",
+        }
+    ]
+    assert os.environ["OPENBLAS_NUM_THREADS"] == "2"
+    assert os.environ["MKL_NUM_THREADS"] == "2"
+
+    seen_legacy = []
+
+    class _LegacyPaddleOCR:
+        def __init__(
+            self,
+            *,
+            lang="en",
+            device="cpu",
+            use_doc_orientation_classify=False,
+            use_doc_unwarping=False,
+            use_textline_orientation=False,
+        ):
+            seen_legacy.append({"device": device, "lang": lang})
+
+    fake_mod.PaddleOCR = _LegacyPaddleOCR
+    frames_mod._paddle_ocr_constructor("cpu")
+    assert seen_legacy == [{"device": "cpu", "lang": "en"}]

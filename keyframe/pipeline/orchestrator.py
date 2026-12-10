@@ -265,6 +265,8 @@ class StreamingAnalysisStage:
                 ctx.config.sample_interval,
                 embed_images=timed_embed,
                 video_timing=ctx.config.video_timing,
+                scene_detect_max_fps=ctx.config.scene_detect_max_fps,
+                scene_threshold=ctx.config.scene_threshold,
             )
             stream_seconds = time.monotonic() - t_stream
         finally:
@@ -297,6 +299,7 @@ class StreamingAnalysisStage:
             pixel_digests=streamed.pixel_digests,
             frame_sizes=streamed.frame_sizes,
             sampling_timing=streamed.sampling_timing,
+            detected_scenes=streamed.detected_scenes,
         )
         print(f"  Embedded {len(streamed.timestamps)} frames -> {streamed.clip_embeddings.shape}")
         ctx.trace.exit("sampling", sampling)
@@ -346,7 +349,20 @@ class TemporalStage:
         timestamps = sampling.samples.timestamps
         dhashes = features.dhashes
         n_clusters = min(ctx.config.pass1_clusters, len(timestamps) // 2)
-        scenes = detect_scenes(str(video_path), timestamps)
+        if features.detected_scenes is not None:
+            scenes = list(features.detected_scenes)
+            print(
+                f"\n── Scene detection (inline Pass 1, {len(scenes)} "
+                f"{'scene' if len(scenes) == 1 else 'scenes'}) ──"
+            )
+        elif ctx.config.scene_threshold != 27.0:
+            scenes = detect_scenes(
+                str(video_path),
+                timestamps,
+                threshold=ctx.config.scene_threshold,
+            )
+        else:
+            scenes = detect_scenes(str(video_path), timestamps)
         scenes, scene_coalescence = coalesce_tiny_scenes(
             scenes, timestamps, dhashes, return_trace=True
         )
@@ -561,12 +577,20 @@ class RescueEvidenceStage:
     def __init__(self, preloader: Any):
         self.preloader = preloader
 
-    def run(self, proposal: ProposalOutput, sampling: SamplingOutput, ctx: RunContext) -> None:
+    def run(
+        self,
+        proposal: ProposalOutput,
+        sampling: SamplingOutput,
+        ctx: RunContext,
+        features: FeatureOutput | None = None,
+    ) -> None:
         from keyframe.frames import (
             _comparison_primary_sample_idxs,
             attach_rescue_ocr_metadata,
             ocr_candidates,
         )
+        from keyframe.scoring import assign_dwell_ids
+
         shortlist = proposal.rescue_shortlist
         frames = sampling.frame_store.frames
         if not shortlist:
@@ -594,8 +618,23 @@ class RescueEvidenceStage:
             for sample_idx in sorted(comparison_idxs)
             if sample_idx in candidate_by_idx
         ]
-        ocr_batch = shortlist + tuple(comparison_primaries)
-        rescue_ocr_texts, ocr_batch = ocr_candidates(ocr_batch, frames, preloaded_engine=self.preloader.get_ocr_engine())
+        dhashes = features.dhashes if features is not None else None
+        dwell_ids = assign_dwell_ids(dhashes) if dhashes else None
+        primary_idxs = {int(cand.sample_idx) for cand in proposal.candidates}
+        already_ocrd_primaries = [
+            cand for cand in proposal.candidates if cand.evidence.ocr_text is not None
+        ]
+        ocr_batch = tuple(comparison_primaries) + shortlist
+        rescue_ocr_texts, ocr_batch = ocr_candidates(
+            ocr_batch,
+            frames,
+            preloaded_engine=self.preloader.get_ocr_engine(),
+            frame_metrics=proposal.frame_metrics,
+            dwell_ids=dwell_ids,
+            dhashes=dhashes,
+            static_reuse_primary_idxs=primary_idxs,
+            static_reuse_primaries=already_ocrd_primaries or None,
+        )
         ocr_batch = attach_rescue_ocr_metadata(ocr_batch, rescue_ocr_texts)
         updated_by_idx = {int(cand.sample_idx): cand for cand in ocr_batch}
         proposal.rescue_shortlist = tuple(updated_by_idx.get(int(row.sample_idx), row) for row in shortlist)
@@ -1075,7 +1114,7 @@ def extract_keyframes(
         stage_timings["candidate_cache"] = round(time.monotonic() - t_cache, 3)
 
         t_rescue_ocr = time.monotonic()
-        RescueEvidenceStage(preloader).run(proposal, sampling, ctx)
+        RescueEvidenceStage(preloader).run(proposal, sampling, ctx, features=features)
         stage_timings["rescue_ocr"] = round(time.monotonic() - t_rescue_ocr, 3)
         candidates = RescueSelectionStage().run(proposal, sampling, features, ctx)
         post_rescue_candidate_count = len(candidates)
