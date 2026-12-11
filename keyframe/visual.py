@@ -7,22 +7,27 @@ from collections.abc import Sequence
 import math
 from typing import Any
 
+import cv2
 import numpy as np
 from PIL import Image, ImageStat
 
 
+def laplacian_sharpness_gray(gray: np.ndarray) -> float:
+    """Score frame sharpness from a 2D grayscale array via OpenCV Laplacian variance."""
+    arr = np.asarray(gray)
+    if arr.size == 0:
+        return 0.0
+    if arr.dtype not in (np.uint8, np.float32):
+        arr = arr.astype(np.float32, copy=False)
+    lap = cv2.Laplacian(arr, cv2.CV_32F, ksize=1, borderType=cv2.BORDER_REPLICATE)
+    _, stddev = cv2.meanStdDev(lap)
+    return float(stddev[0, 0] ** 2)
+
+
 def laplacian_sharpness(pil_img: Image.Image) -> float:
-    """Score frame sharpness via a small Laplacian variance implementation."""
-    gray = np.asarray(pil_img.convert("L"), dtype=np.float32)
-    padded = np.pad(gray, 1, mode="edge")
-    lap = (
-        -4.0 * padded[1:-1, 1:-1]
-        + padded[:-2, 1:-1]
-        + padded[2:, 1:-1]
-        + padded[1:-1, :-2]
-        + padded[1:-1, 2:]
-    )
-    return float(lap.var())
+    """Score frame sharpness via OpenCV Laplacian variance."""
+    gray = np.asarray(pil_img.convert("L"), dtype=np.uint8)
+    return laplacian_sharpness_gray(gray)
 
 
 def sobel_edges(gray_array: np.ndarray) -> np.ndarray:

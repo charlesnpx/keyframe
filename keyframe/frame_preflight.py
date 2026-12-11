@@ -61,6 +61,8 @@ def preflight_frame_runtime(
         try:
             setup = paddle_setup or ensure_paddle_runtime
             selection = setup(
+                force=False,
+                verify_cached=False,
                 progress=lambda message: print(f"Paddle setup: {message}", flush=True),
             )
         except PaddleSetupError as exc:

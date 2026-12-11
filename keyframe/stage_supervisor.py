@@ -345,6 +345,7 @@ def transcription_worker_entry(
             request.model_name,
             request.requested_backend,
             runtime_platform,
+            resolved_backend=effective_backend,
         )
         segments, language = result.segments, result.language
         if cancellation_event.is_set():
@@ -761,6 +762,141 @@ class StageHandle:
         self._close_ipc()
 
 
+class CancellableStageHandle:
+    """Lifecycle handle for a cancellable CPU background phase (e.g., frame decode)."""
+
+    def __init__(
+        self,
+        *,
+        stage: str,
+        operation: Callable[[threading.Event], Any],
+        cleanup: Callable[[Any | None], None] | None = None,
+        progress_callback: Callable[[StageProgress], None] | None = None,
+        clock: Callable[[], float] = time.monotonic,
+    ) -> None:
+        self.stage = stage
+        self._operation = operation
+        self._cleanup = cleanup
+        self._progress_callback = progress_callback
+        self._clock = clock
+        self.cancellation_event = threading.Event()
+        self._done = threading.Event()
+        self._lock = threading.Lock()
+        self._result: Any = None
+        self._failure: BaseException | None = None
+        self._ended_at: float | None = None
+        self._cancelled = False
+        self._cleaned = False
+        self._thread = threading.Thread(
+            target=self._run,
+            name=f"keyframe-{stage}",
+            daemon=True,
+        )
+
+    def _notify(self, event: str, message: str = "") -> None:
+        if self._progress_callback is None:
+            return
+        try:
+            self._progress_callback(StageProgress(self.stage, event, message))
+        except Exception:
+            pass
+
+    def _cleanup_payload(self, payload: Any | None) -> None:
+        if self._cleanup is not None:
+            try:
+                self._cleanup(payload)
+            except Exception:
+                pass
+        if payload is not None:
+            cleanup_fn = getattr(payload, "cleanup", None)
+            if callable(cleanup_fn):
+                try:
+                    cleanup_fn()
+                except Exception:
+                    pass
+
+    def start(self) -> None:
+        self._thread.start()
+
+    def _run(self) -> None:
+        self._notify("started")
+        try:
+            if self.cancellation_event.is_set():
+                raise RuntimeError(f"{self.stage} cancelled before start")
+            result = self._operation(self.cancellation_event)
+            discard = False
+            with self._lock:
+                if self._cancelled or self.cancellation_event.is_set():
+                    discard = True
+                    if self._failure is None:
+                        self._failure = RuntimeError(f"{self.stage} cancelled")
+                else:
+                    self._result = result
+            if discard:
+                self._cleanup_payload(result)
+                with self._lock:
+                    self._cleaned = True
+            else:
+                self._notify("completed")
+        except BaseException as exc:
+            with self._lock:
+                if self._failure is None:
+                    self._failure = exc
+            self._cleanup_payload(None)
+            with self._lock:
+                self._cleaned = True
+        finally:
+            with self._lock:
+                if self._ended_at is None:
+                    self._ended_at = float(self._clock())
+            self._done.set()
+
+    def is_running(self) -> bool:
+        return self._thread.is_alive() and not self._done.is_set()
+
+    @property
+    def ended_at(self) -> float | None:
+        with self._lock:
+            return self._ended_at
+
+    def wait(self, timeout: float | None = None) -> Any:
+        if not self._done.wait(timeout):
+            raise StageWaitTimeout(
+                f"{self.stage} worker did not exit within {float(timeout):.1f}s"
+            )
+        if self._thread.ident is not None:
+            self._thread.join()
+        with self._lock:
+            failure = self._failure
+            result = self._result
+        if failure is not None:
+            raise failure
+        return result
+
+    def cancel(self, grace_seconds: float = 1.0) -> None:
+        del grace_seconds
+        with self._lock:
+            self._cancelled = True
+        self.cancellation_event.set()
+        if (
+            self._thread.ident is not None
+            and threading.current_thread() is not self._thread
+        ):
+            self._thread.join()
+        payload = None
+        should_cleanup = False
+        with self._lock:
+            if self._ended_at is None:
+                self._ended_at = float(self._clock())
+            if not self._cleaned:
+                payload = self._result
+                self._result = None
+                self._cleaned = True
+                should_cleanup = True
+        if should_cleanup:
+            self._cleanup_payload(payload)
+
+
 class StageSupervisor:
     """Own the output lock, run directory, spawned workers, and promotions."""
 
@@ -782,7 +918,7 @@ class StageSupervisor:
         self.lock: OutputDirectoryLock | None = None
         self.staging: RunStagingPaths | None = None
         self.public: TranscriptCheckpointPaths | None = None
-        self._handles: list[StageHandle] = []
+        self._handles: list[StageHandle | CancellableStageHandle] = []
         self._entered = False
         self._previous_sigterm_handler: Any = None
 
@@ -967,6 +1103,31 @@ class StageSupervisor:
             ),
         )
 
+    def start_frame_decode(
+        self,
+        operation: Callable[[threading.Event], Any],
+        *,
+        cleanup: Callable[[Any | None], None] | None = None,
+        stage: str = "frames.decode_and_metrics",
+        clock: Callable[[], float] = time.monotonic,
+    ) -> CancellableStageHandle:
+        self._require_entered()
+        handle = CancellableStageHandle(
+            stage=stage,
+            operation=operation,
+            cleanup=cleanup,
+            progress_callback=self.progress_callback,
+            clock=clock,
+        )
+        self._handles.append(handle)
+        try:
+            handle.start()
+        except BaseException:
+            self._handles[:] = [owned for owned in self._handles if owned is not handle]
+            handle.cancel(self.cancellation_grace_seconds)
+            raise
+        return handle
+
     def complete(self, handle: StageHandle) -> StageCompletion:
         staging, public = self._require_entered()
         if not any(owned is handle for owned in self._handles):
@@ -1034,7 +1195,7 @@ class StageSupervisor:
         handle._promotion_attempt = None
         return promoted
 
-    def cancel(self, handle: StageHandle) -> None:
+    def cancel(self, handle: StageHandle | CancellableStageHandle) -> None:
         if not any(owned is handle for owned in self._handles):
             raise StageProtocolError("stage handle does not belong to this supervisor")
         handle.cancel(self.cancellation_grace_seconds)
@@ -1044,7 +1205,7 @@ class StageSupervisor:
 
         peaks: dict[str, int] = {}
         for handle in self._handles:
-            completion = handle._completion
+            completion = getattr(handle, "_completion", None)
             if completion is None:
                 continue
             value = completion.metadata.get("process_tree_peak_rss_bytes")
@@ -1061,7 +1222,7 @@ class StageSupervisor:
 
         snapshots = []
         for handle in self._handles:
-            completion = handle._completion
+            completion = getattr(handle, "_completion", None)
             if handle.stage != stage or completion is None:
                 continue
             snapshots.append(MappingProxyType(dict(completion.metadata)))

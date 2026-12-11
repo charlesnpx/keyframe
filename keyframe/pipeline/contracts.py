@@ -46,6 +46,7 @@ class FeatureOutput:
     pixel_digests: list[str] = field(default_factory=list)
     frame_sizes: list[tuple[int, int]] = field(default_factory=list)
     sampling_timing: dict[str, Any] = field(default_factory=dict)
+    detected_scenes: list[tuple[int, int]] | None = None
 
 
 @dataclass

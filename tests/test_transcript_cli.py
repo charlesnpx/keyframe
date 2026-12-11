@@ -1,5 +1,8 @@
 import errno
+import importlib.metadata
 import json
+import subprocess
+import sys
 from types import SimpleNamespace
 
 import pytest
@@ -195,11 +198,227 @@ def test_preflight_selects_cuda_for_whisper_and_diarization_when_available():
         environment={"HF_TOKEN": "hf_test"},
         runtime_platform=LINUX,
         cuda_probe=lambda: True,
+        faster_whisper_probe=lambda: False,
     )
 
     assert result.effective_backend == "whisper"
     assert result.transcription_device == "cuda"
     assert result.effective_diarization_device == "cuda"
+
+
+def test_preflight_selects_faster_whisper_on_linux_cuda_when_available():
+    result = preflight_transcript_run(
+        _config(),
+        environment={"HF_TOKEN": "hf_test"},
+        runtime_platform=LINUX,
+        cuda_probe=lambda: True,
+        faster_whisper_probe=lambda: True,
+    )
+
+    assert result.effective_backend == "faster-whisper"
+    assert result.transcription_device == "cuda"
+    assert result.effective_diarization_device == "cuda"
+
+
+def test_preflight_respects_cuda_visible_devices_environment(monkeypatch):
+    monkeypatch.setattr(
+        subprocess,
+        "run",
+        lambda *_args, **_kwargs: pytest.fail(
+            "nvidia-smi must not run when CUDA_VISIBLE_DEVICES hides all GPUs"
+        ),
+    )
+
+    result = preflight_transcript_run(
+        _config(),
+        environment={"CUDA_VISIBLE_DEVICES": "", "HF_TOKEN": "hf_test"},
+        runtime_platform=LINUX,
+        faster_whisper_probe=lambda: True,
+    )
+
+    assert result.effective_backend == "whisper"
+    assert result.transcription_device == "cpu"
+    assert result.effective_diarization_device == "cpu"
+
+
+def test_preflight_avoids_cuda_diarization_with_cpu_only_torch_wheel(monkeypatch):
+    monkeypatch.setitem(sys.modules, "torch", None)
+    monkeypatch.setattr(
+        importlib.metadata,
+        "version",
+        lambda name: "2.8.0+cpu" if name == "torch" else "1.0.0",
+    )
+    monkeypatch.setattr(
+        transcript,
+        "probe_cuda_available",
+        lambda *, environ=None: True,
+    )
+
+    result = preflight_transcript_run(
+        _config(),
+        environment={"HF_TOKEN": "hf_test"},
+        runtime_platform=LINUX,
+        faster_whisper_probe=lambda: True,
+    )
+
+    assert result.effective_backend == "faster-whisper"
+    assert result.transcription_device == "cuda"
+    assert result.effective_diarization_device == "cpu"
+    assert result.torch_cuda_available is False
+
+    with pytest.raises(transcript.UnsupportedDiarizationDeviceError):
+        preflight_transcript_run(
+            _config(diarization_device="cuda"),
+            environment={"HF_TOKEN": "hf_test"},
+            runtime_platform=LINUX,
+            faster_whisper_probe=lambda: True,
+        )
+
+
+def test_preflight_and_fallback_classify_openai_whisper_as_cpu_with_cpu_only_torch_wheel(
+    tmp_path,
+    monkeypatch,
+):
+    from keyframe.stage_scheduler import (
+        ActiveStage,
+        RuntimeResources,
+        StageScheduler,
+        complete_transcription_with_auto_fallback,
+        diarization_demand,
+    )
+
+    monkeypatch.setitem(sys.modules, "torch", None)
+    monkeypatch.setattr(
+        importlib.metadata,
+        "version",
+        lambda name: "2.8.0+cpu" if name == "torch" else "1.0.0",
+    )
+    monkeypatch.setattr(
+        transcript,
+        "probe_cuda_available",
+        lambda *, environ=None: True,
+    )
+
+    whisper_preflight = preflight_transcript_run(
+        _config(),
+        environment={"HF_TOKEN": "hf_test"},
+        runtime_platform=LINUX,
+        faster_whisper_probe=lambda: False,
+    )
+    assert whisper_preflight.effective_backend == "whisper"
+    assert whisper_preflight.transcription_device == "cpu"
+    assert whisper_preflight.effective_diarization_device == "cpu"
+    assert whisper_preflight.torch_cuda_available is False
+
+    explicit_whisper_preflight = preflight_transcript_run(
+        _config(transcription_backend="whisper"),
+        environment={"HF_TOKEN": "hf_test"},
+        runtime_platform=LINUX,
+        faster_whisper_probe=lambda: True,
+    )
+    assert explicit_whisper_preflight.effective_backend == "whisper"
+    assert explicit_whisper_preflight.transcription_device == "cpu"
+    assert explicit_whisper_preflight.torch_cuda_available is False
+
+    events: list[str] = []
+
+    class _FakeProc:
+        def __init__(self, *, alive: bool = False, exitcode: int | None = 0) -> None:
+            self.pid = 1234
+            self._alive = alive
+            self.exitcode = exitcode
+
+        def is_alive(self) -> bool:
+            return self._alive
+
+    class _FakeHandle:
+        def __init__(self, stage: str, proc: _FakeProc, attempt: int = 1) -> None:
+            self.stage = stage
+            self.process = proc
+            self.attempt = attempt
+            self.ended_at = 2.0
+
+        def wait(self):
+            events.append(f"wait-{self.stage}")
+            self.process._alive = False
+            self.process.exitcode = 0
+            return StageCompletion(self.stage, tmp_path / "diarization.json", {}, ())
+
+    class _FallbackSupervisor:
+        def start_transcription(self, *_args, **_kwargs):
+            events.append("start-fallback-whisper")
+            return _FakeHandle("transcription", _FakeProc(alive=False, exitcode=0), attempt=2)
+
+        def complete(self, handle):
+            if handle.attempt == 1:
+                handle.process._alive = False
+                handle.process.exitcode = 1
+                raise StageWorkerError(
+                    "transcription",
+                    "ctranslate2 load failure",
+                    exitcode=1,
+                    error_type="RuntimeError",
+                    fallback_eligible=True,
+                )
+            return StageCompletion(
+                "transcription",
+                tmp_path / "transcript.raw.json",
+                {"effective_backend": "whisper", "language": "en"},
+                (transcript.TranscriptSegment(0.0, 1.0, "ok"),),
+            )
+
+    diarization_handle = _FakeHandle(
+        "diarization",
+        _FakeProc(alive=True, exitcode=None),
+    )
+    initial_handle = _FakeHandle(
+        "transcription",
+        _FakeProc(alive=True, exitcode=None),
+        attempt=1,
+    )
+    # 2 CPUs: CPU Whisper + CPU diarization cannot overlap, whereas CUDA Whisper + CPU diarization would.
+    scheduler = StageScheduler(
+        "auto",
+        resource_probe=lambda: RuntimeResources(2, 64 * 1024**3),
+    )
+
+    execution = complete_transcription_with_auto_fallback(
+        _FallbackSupervisor(),
+        initial_handle,
+        scheduler=scheduler,
+        video_path=tmp_path / "video.mp4",
+        model_name="medium",
+        requested_backend="auto",
+        effective_backend="faster-whisper",
+        active_stages=(ActiveStage(diarization_demand("cpu"), diarization_handle),),
+        torch_cuda_available=False,
+    )
+
+    assert execution.fallback_used is True
+    assert execution.fallback_schedule is not None
+    assert execution.fallback_schedule.stages[0].device == "cpu"
+    assert execution.fallback_schedule.parallel is False
+    assert execution.waited_for_active_stages is True
+    assert events == ["wait-diarization", "start-fallback-whisper"]
+
+
+def test_preflight_rejects_explicit_faster_whisper_when_unavailable():
+    with pytest.raises(transcript.UnsupportedTranscriptionBackendError):
+        preflight_transcript_run(
+            _config(transcription_backend="faster-whisper"),
+            environment={},
+            runtime_platform=LINUX,
+            cuda_probe=lambda: False,
+            faster_whisper_probe=lambda: True,
+        )
+
+    with pytest.raises(transcript.UnsupportedTranscriptionBackendError):
+        preflight_transcript_run(
+            _config(transcription_backend="faster-whisper"),
+            environment={},
+            runtime_platform=SUPPORTED_MAC,
+            cuda_probe=lambda: pytest.fail("macOS must not probe CUDA"),
+        )
 
 
 def test_preflight_honors_forced_cpu_diarization_with_cuda_transcription():
@@ -320,7 +539,7 @@ def test_cli_version_reports_project_version(capsys):
         cli._parse_extract_args(["--version"])
 
     assert raised.value.code == 0
-    assert capsys.readouterr().out == "keyframe 0.6.7\n"
+    assert capsys.readouterr().out == "keyframe 0.7.0\n"
 
 
 def test_new_cli_options_default_to_auto():
@@ -336,6 +555,7 @@ def test_new_cli_options_default_to_auto():
     [
         ("--transcription-backend", "auto"),
         ("--transcription-backend", "mlx"),
+        ("--transcription-backend", "faster-whisper"),
         ("--transcription-backend", "whisper"),
         ("--diarization-device", "auto"),
         ("--diarization-device", "cpu"),

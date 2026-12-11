@@ -185,25 +185,91 @@ def compare_transcript_quality(
     )
 
 
-CRITICAL_PATH_EXPRESSIONS = frozenset(
-    {
-        "T + F + M + E",
-        "max(T + F, D) + M + E",
-        "max(T, D) + F + M + E",
-        "T + max(D, F) + M + E",
-        "T + D + F + M + E",
-        "T + R + F + M + E",
-        "T + R + max(D, F) + M + E",
-        "T + R + D + F + M + E",
-        "max(T, R) + F + M + E",
-        "max(T, R) + max(D, F) + M + E",
-        "max(T, R) + D + F + M + E",
-        "T + max(R, F) + M + E",
-        "T + max(R, F) + D + M + E",
-        "max(T + F, R) + M + E",
-        "max(T + F, R) + D + M + E",
-    }
-)
+def _build_critical_path_expressions() -> frozenset[str]:
+    expressions: set[str] = set()
+    for frame_expr in ("F", "F_cpu + F_gpu", "F_cpu", "F_gpu"):
+        expressions.update(
+            {
+                f"T + {frame_expr} + M + E",
+                f"max(T + {frame_expr}, D) + M + E",
+                f"max(T, D) + {frame_expr} + M + E",
+                f"T + max(D, {frame_expr}) + M + E",
+                f"T + D + {frame_expr} + M + E",
+                f"T + R + {frame_expr} + M + E",
+                f"T + R + max(D, {frame_expr}) + M + E",
+                f"T + R + D + {frame_expr} + M + E",
+                f"max(T, R) + {frame_expr} + M + E",
+                f"max(T, R) + max(D, {frame_expr}) + M + E",
+                f"max(T, R) + D + {frame_expr} + M + E",
+                f"T + max(R, {frame_expr}) + M + E",
+                f"T + max(R, {frame_expr}) + D + M + E",
+                f"max(T + {frame_expr}, R) + M + E",
+                f"max(T + {frame_expr}, R) + D + M + E",
+            }
+        )
+    expressions.update(
+        {
+            "max(T, F_cpu) + M + E",
+            "max(T, D, F_cpu) + M + E",
+            "max(T + D, F_cpu) + M + E",
+            "max(T, F_cpu) + D + M + E",
+            "max(T, R, F_cpu) + M + E",
+            "max(T, R, F_cpu) + D + M + E",
+            "max(T, F_cpu) + R + M + E",
+            "max(T, F_cpu) + R + D + M + E",
+            "max(T, F_cpu) + F_gpu + M + E",
+            "max(max(T, F_cpu) + F_gpu, D) + M + E",
+            "max(T, D, F_cpu) + F_gpu + M + E",
+            "max(T, F_cpu) + max(D, F_gpu) + M + E",
+            "max(T + D, F_cpu) + F_gpu + M + E",
+            "max(T, F_cpu) + D + F_gpu + M + E",
+            "max(max(T, F_cpu) + F_gpu, R) + M + E",
+            "max(max(T, F_cpu) + F_gpu, R) + D + M + E",
+            "max(T, F_cpu) + max(R, F_gpu) + M + E",
+            "max(T, F_cpu) + max(R, F_gpu) + D + M + E",
+            "max(T, R, F_cpu) + F_gpu + M + E",
+            "max(T, R, F_cpu) + max(D, F_gpu) + M + E",
+            "max(T, R, F_cpu) + D + F_gpu + M + E",
+            "max(T, F_cpu) + R + F_gpu + M + E",
+            "max(T, F_cpu) + R + max(D, F_gpu) + M + E",
+            "max(T, F_cpu) + R + D + F_gpu + M + E",
+        }
+    )
+    return frozenset(expressions)
+
+
+CRITICAL_PATH_EXPRESSIONS = _build_critical_path_expressions()
+
+_CRITICAL_PATH_TOKEN_PATTERN = re.compile(r"max|F_cpu|F_gpu|[TRDFME]|[,+()]")
+_TIMING_KEYS: Mapping[str, tuple[str, ...]] = {
+    "T": ("transcription", "transcription_seconds"),
+    "R": ("diarization_retry", "diarization_retry_seconds"),
+    "D": ("diarization", "diarization_seconds"),
+    "F": ("frames", "frames_seconds"),
+    "F_cpu": ("frames_cpu", "frames_cpu_seconds"),
+    "F_gpu": ("frames_gpu", "frames_gpu_seconds"),
+    "M": ("merge", "merge_seconds"),
+    "E": ("manifest", "manifest_seconds"),
+}
+
+
+def _resolve_timing_value(
+    timings: Mapping[str, float],
+    symbol: str,
+) -> float:
+    for key in _TIMING_KEYS[symbol]:
+        if key in timings:
+            raw = timings[key]
+            if isinstance(raw, bool):
+                raise ValueError("critical-path timings are incomplete or invalid")
+            try:
+                value = float(raw)
+            except (TypeError, ValueError) as exc:
+                raise ValueError("critical-path timings are incomplete or invalid") from exc
+            if not math.isfinite(value) or value < 0:
+                raise ValueError("critical-path timings must be finite and non-negative")
+            return value
+    raise ValueError("critical-path timings are incomplete or invalid")
 
 
 def expected_critical_path_seconds(
@@ -214,79 +280,46 @@ def expected_critical_path_seconds(
 
     if expression not in CRITICAL_PATH_EXPRESSIONS:
         raise ValueError(f"unsupported critical-path expression: {expression!r}")
-    try:
-        transcription = float(timings["transcription"])
-        frames = float(timings["frames"])
-        merge = float(timings["merge"])
-        enrichment = float(timings["manifest"])
-    except (KeyError, TypeError, ValueError) as exc:
-        raise ValueError("critical-path timings are incomplete or invalid") from exc
-    diarization = None
-    if "D" in expression:
-        try:
-            diarization = float(timings["diarization"])
-        except (KeyError, TypeError, ValueError) as exc:
-            raise ValueError("critical-path timings are incomplete or invalid") from exc
-    retry = None
-    if "R" in expression:
-        try:
-            retry = float(timings["diarization_retry"])
-        except (KeyError, TypeError, ValueError) as exc:
-            raise ValueError("critical-path timings are incomplete or invalid") from exc
-    values = tuple(
-        value
-        for value in (
-            transcription,
-            retry,
-            diarization,
-            frames,
-            merge,
-            enrichment,
-        )
-        if value is not None
-    )
-    if any(not math.isfinite(value) or value < 0 for value in values):
-        raise ValueError("critical-path timings must be finite and non-negative")
 
-    if expression == "T + F + M + E":
-        return transcription + frames + merge + enrichment
-    if expression == "max(T + F, D) + M + E":
-        assert diarization is not None
-        return max(transcription + frames, diarization) + merge + enrichment
-    if expression == "max(T, D) + F + M + E":
-        assert diarization is not None
-        return max(transcription, diarization) + frames + merge + enrichment
-    if expression == "T + max(D, F) + M + E":
-        assert diarization is not None
-        return transcription + max(diarization, frames) + merge + enrichment
-    if expression == "T + D + F + M + E":
-        assert diarization is not None
-        return transcription + diarization + frames + merge + enrichment
-    assert retry is not None
-    if expression.startswith("T + max(R, F)"):
-        value = transcription + max(retry, frames)
-        if " D " in expression:
-            assert diarization is not None
-            value += diarization
-        return value + merge + enrichment
-    if expression.startswith("max(T + F, R)"):
-        value = max(transcription + frames, retry)
-        if " D " in expression:
-            assert diarization is not None
-            value += diarization
-        return value + merge + enrichment
-    prefix = (
-        max(transcription, retry)
-        if expression.startswith("max(T, R)")
-        else transcription + retry
-    )
-    if "max(D, F)" in expression:
-        assert diarization is not None
-        return prefix + max(diarization, frames) + merge + enrichment
-    if " D " in expression:
-        assert diarization is not None
-        return prefix + diarization + frames + merge + enrichment
-    return prefix + frames + merge + enrichment
+    tokens = _CRITICAL_PATH_TOKEN_PATTERN.findall(expression)
+    values = {
+        token: _resolve_timing_value(timings, token)
+        for token in dict.fromkeys(tokens)
+        if token in _TIMING_KEYS
+    }
+    position = 0
+
+    def parse_sum() -> float:
+        nonlocal position
+        total = parse_term()
+        while position < len(tokens) and tokens[position] == "+":
+            position += 1
+            total += parse_term()
+        return total
+
+    def parse_term() -> float:
+        nonlocal position
+        token = tokens[position]
+        if token == "max":
+            position += 1
+            if position >= len(tokens) or tokens[position] != "(":
+                raise ValueError(f"unsupported critical-path expression: {expression!r}")
+            position += 1
+            args = [parse_sum()]
+            while position < len(tokens) and tokens[position] == ",":
+                position += 1
+                args.append(parse_sum())
+            if position >= len(tokens) or tokens[position] != ")":
+                raise ValueError(f"unsupported critical-path expression: {expression!r}")
+            position += 1
+            return max(args)
+        position += 1
+        return values[token]
+
+    result = parse_sum()
+    if position != len(tokens):
+        raise ValueError(f"unsupported critical-path expression: {expression!r}")
+    return result
 
 
 def _comparison_row(value: DiarizationRow | Mapping[str, Any]) -> DiarizationRow:

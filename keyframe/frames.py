@@ -37,6 +37,7 @@ from keyframe.dedupe import (
 from keyframe.evidence import field_section_signatures, normalized_ocr_line_signatures
 from keyframe.merge import build_ocr_token_sets
 from keyframe.scoring import score_candidate_for_rep
+from keyframe.stage_scheduler import normalize_device_accelerator
 from keyframe.pipeline.contracts import CandidateRecord, candidate_records, candidate_to_caption_log_row
 from keyframe.visual import laplacian_sharpness
 
@@ -80,33 +81,26 @@ def sample_frames(video_path, interval_seconds=0.5):
 
 # ── Scene detection ──────────────────────────────────────────────────────
 
-def detect_scenes(video_path, timestamps, threshold=27.0):
+def detect_scenes(video_path, timestamps, threshold=27.0, frame_skip=0):
     """Run pySceneDetect ContentDetector and return scene boundaries as
     (start_idx, end_idx) tuples indexed into the timestamps/frames arrays."""
-    from scenedetect import open_video, SceneManager
-    from scenedetect.detectors import ContentDetector
-    import bisect
+    from keyframe.pipeline.streaming import scene_list_to_sample_ranges
+
+    with defer_optional_pyav_import():
+        from scenedetect import open_video, SceneManager
+        from scenedetect.detectors import ContentDetector
 
     print(f"\n── Scene detection (ContentDetector, threshold={threshold}) ──")
     video = open_video(video_path)
     sm = SceneManager()
     sm.add_detector(ContentDetector(threshold=threshold))
-    sm.detect_scenes(video, show_progress=True)
+    sm.detect_scenes(video, frame_skip=int(frame_skip), show_progress=True)
     scene_list = sm.get_scene_list()
+    scenes = scene_list_to_sample_ranges(scene_list, timestamps)
 
     if not scene_list:
-        print(f"  No scene cuts detected — treating entire video as one scene")
-        return [(0, len(timestamps) - 1)]
-
-    scenes = []
-    for start_tc, end_tc in scene_list:
-        start_sec = start_tc.get_seconds()
-        end_sec = end_tc.get_seconds()
-        s_idx = bisect.bisect_left(timestamps, start_sec)
-        e_idx = bisect.bisect_right(timestamps, end_sec) - 1
-        s_idx = max(0, min(s_idx, len(timestamps) - 1))
-        e_idx = max(s_idx, min(e_idx, len(timestamps) - 1))
-        scenes.append((s_idx, e_idx))
+        print("  No scene cuts detected — treating entire video as one scene")
+        return scenes
 
     print(f"  Detected {len(scenes)} scenes:")
     for i, (s, e) in enumerate(scenes):
@@ -155,31 +149,103 @@ class PaddleOCRRuntimeError(RuntimeError):
     """PaddleOCR failed on both the selected GPU and the CPU fallback."""
 
 
+_DEFAULT_PADDLE_CPU_THREADS = 2
+_DEFAULT_PADDLE_REC_BATCH_SIZE = 16
+_PADDLE_THREAD_ENV_VARS = (
+    "OMP_NUM_THREADS",
+    "OPENBLAS_NUM_THREADS",
+    "MKL_NUM_THREADS",
+)
+
+
+def _resolve_paddle_cpu_threads():
+    raw = os.environ.get("OMP_NUM_THREADS")
+    if raw is not None:
+        try:
+            parsed = int(raw)
+            if parsed >= 1:
+                return min(parsed, _DEFAULT_PADDLE_CPU_THREADS)
+        except ValueError:
+            pass
+    return _DEFAULT_PADDLE_CPU_THREADS
+
+
+def _cap_paddle_thread_env(cpu_threads):
+    limit = max(1, int(cpu_threads))
+    for var in _PADDLE_THREAD_ENV_VARS:
+        raw = os.environ.get(var)
+        try:
+            current = int(raw) if raw is not None else None
+        except ValueError:
+            current = None
+        if current is None or current < 1 or current > limit:
+            os.environ[var] = str(limit)
+
+
+def _unsupported_paddle_kwargs(exc, active_keys):
+    message = str(exc)
+    lowered = message.lower()
+    if (
+        "unexpected keyword argument" not in lowered
+        and "unknown argument" not in lowered
+    ):
+        return ()
+    return tuple(key for key in active_keys if key in message)
+
+
 def _paddle_ocr_constructor(device):
+    resolved_threads = _resolve_paddle_cpu_threads()
+    _cap_paddle_thread_env(resolved_threads)
     from paddleocr import PaddleOCR
 
-    return PaddleOCR(
-        lang='en',
-        device=device,
-        use_doc_orientation_classify=False,
-        use_doc_unwarping=False,
-        use_textline_orientation=False,
-    )
+    kwargs = {
+        "lang": "en",
+        "device": device,
+        "use_doc_orientation_classify": False,
+        "use_doc_unwarping": False,
+        "use_textline_orientation": False,
+        "cpu_threads": resolved_threads,
+        "text_recognition_batch_size": _DEFAULT_PADDLE_REC_BATCH_SIZE,
+    }
+    optional_keys = ["cpu_threads", "text_recognition_batch_size"]
+    while True:
+        try:
+            return PaddleOCR(**kwargs)
+        except (TypeError, ValueError) as exc:
+            unsupported = _unsupported_paddle_kwargs(exc, optional_keys)
+            if not unsupported:
+                raise
+            for key in unsupported:
+                kwargs.pop(key, None)
+                optional_keys.remove(key)
 
 
 class ManagedPaddleOCR:
     """Own one explicit PaddleOCR device and one first-use GPU fallback."""
 
-    def __init__(self, device="cpu", runtime_selection=None, constructor=None):
+    def __init__(
+        self,
+        device="cpu",
+        runtime_selection=None,
+        constructor=None,
+        *,
+        propagate_cuda_oom=False,
+    ):
         self.device = str(device or "cpu")
         self.runtime_selection = runtime_selection
         self._constructor = constructor or _paddle_ocr_constructor
+        self.propagate_cuda_oom = bool(propagate_cuda_oom)
         self._prediction_count = 0
         try:
             self._engine = self._constructor(self.device)
         except Exception as gpu_error:
             if not self.device.startswith("gpu:"):
                 raise
+            if self.propagate_cuda_oom:
+                from keyframe.stage_scheduler import is_cuda_oom_error
+
+                if is_cuda_oom_error(gpu_error):
+                    raise
             try:
                 cpu_engine = self._constructor("cpu")
             except Exception as cpu_error:
@@ -231,6 +297,11 @@ class ManagedPaddleOCR:
         except Exception as gpu_error:
             if not self.device.startswith("gpu:") or self._prediction_count != 0:
                 raise
+            if self.propagate_cuda_oom:
+                from keyframe.stage_scheduler import is_cuda_oom_error
+
+                if is_cuda_oom_error(gpu_error):
+                    raise
             try:
                 cpu_engine = self._constructor("cpu")
                 result = cpu_engine.predict(image)
@@ -247,31 +318,50 @@ class ManagedPaddleOCR:
         return result
 
 
-def _load_ocr_engine(ocr_device="cpu", paddle_runtime=None):
+def _load_ocr_engine(ocr_device="cpu", paddle_runtime=None, *, propagate_cuda_oom=False):
     """Load PaddleOCR engine for non-macOS (called in background thread)."""
     os.environ["FLAGS_use_mkldnn"] = "0"
     os.environ.setdefault("PADDLE_PDX_DISABLE_MODEL_SOURCE_CHECK", "True")
     return ManagedPaddleOCR(
         device=ocr_device,
         runtime_selection=paddle_runtime,
+        propagate_cuda_oom=propagate_cuda_oom,
     )
 
 
 def _empty_device_cache(device):
     dev = str(device)
     if dev == "mps":
-        torch.mps.empty_cache()
+        if (
+            hasattr(torch, "mps")
+            and hasattr(torch.backends, "mps")
+            and torch.backends.mps.is_available()
+        ):
+            torch.mps.empty_cache()
     elif dev.startswith("cuda"):
-        torch.cuda.empty_cache()
+        is_initialized = getattr(torch.cuda, "is_initialized", None)
+        if is_initialized is None or is_initialized():
+            torch.cuda.empty_cache()
+
+
+_WARM_IDLE_VRAM_RESERVE_BYTES = 6 * 1024**3
+
+
+def _move_torch_module(model, target_device):
+    moved = model.to(target_device)
+    return model if moved is None else moved
 
 
 class ModelPreloader:
-    """Lazily loads each model on first access and releases it on demand.
+    """Lazily loads each model on first access and releases or offloads on demand.
 
-    Each `get_*` loads its model synchronously the first time and caches it.
-    Each `release_*` drops the cached model, runs a GC pass, and frees device
-    memory. This keeps peak RAM low because callers can free CLIP before
-    Florence loads, and Florence before OCR loads.
+    With ``keep_warm=False`` (default), each ``release_*`` drops the cached
+    model, runs a GC pass, and frees device memory.
+
+    With ``keep_warm=True`` (used by ``keyframe batch``), PyTorch models stay
+    resident on GPU when VRAM headroom accommodates them or offload to CPU via
+    ``.to("cpu")`` when VRAM headroom is tight so subsequent videos reactivate
+    them without reloading weights from disk.
     """
 
     def __init__(
@@ -281,40 +371,171 @@ class ModelPreloader:
         need_ocr=True,
         ocr_device="cpu",
         paddle_runtime=None,
+        *,
+        keep_warm=False,
+        vram_probe=None,
     ):
         self._device = device
         self._need_florence = need_florence
         self._need_ocr = need_ocr and not _is_macos()
         self._ocr_device = str(ocr_device or "cpu")
         self._paddle_runtime = paddle_runtime
+        self._keep_warm = bool(keep_warm)
+        self._vram_probe = vram_probe
 
         self._clip = None
         self._florence = None
         self._ocr = None
+        self._clip_resident_device = None
+        self._florence_resident_device = None
+
+    @property
+    def clip_device(self):
+        return self._clip_resident_device
+
+    @property
+    def florence_device(self):
+        return self._florence_resident_device
+
+    def _usable_vram_bytes(self, accelerator):
+        if not accelerator or not accelerator.startswith("cuda:"):
+            return None
+        from keyframe.stage_scheduler import (
+            gpu_vram_safety_margin_bytes,
+            probe_gpu_vram_resources,
+        )
+
+        probe = self._vram_probe or probe_gpu_vram_resources
+        try:
+            devices = probe()
+        except Exception:
+            return None
+        for gpu in devices or ():
+            if getattr(gpu, "accelerator", None) == accelerator:
+                return int(gpu.free_vram_bytes) - gpu_vram_safety_margin_bytes(
+                    int(gpu.total_vram_bytes)
+                )
+        return None
+
+    def _can_retain_on_gpu(self, reserve_bytes, *, accelerator=None):
+        target_accel = accelerator or normalize_device_accelerator(str(self._device or ""))
+        if target_accel is None:
+            return True
+        if not target_accel.startswith("cuda:"):
+            return False
+        usable = self._usable_vram_bytes(target_accel)
+        if usable is None:
+            return False
+        return usable >= int(reserve_bytes)
+
+    def _move_torch_bundle(self, slot, target_device):
+        bundle = getattr(self, f"_{slot}")
+        if bundle is None:
+            return
+        model, *rest = bundle
+        model = _move_torch_module(model, target_device)
+        setattr(self, f"_{slot}", (model, *rest))
+        setattr(self, f"_{slot}_resident_device", str(target_device))
+
+    def _offload_torch_model(self, slot):
+        if getattr(self, f"_{slot}") is None:
+            return False
+        if str(self._device) == "cpu" or getattr(self, f"_{slot}_resident_device") == "cpu":
+            return False
+        self._move_torch_bundle(slot, "cpu")
+        gc.collect()
+        _empty_device_cache(self._device)
+        return True
+
+    def _get_torch_model(self, slot, *, other_slot, phase_key, label, loader):
+        if self._keep_warm:
+            from keyframe.stage_scheduler import MIB, PHASE_VRAM_MIB
+
+            phase_bytes = PHASE_VRAM_MIB[phase_key] * MIB
+            if (
+                getattr(self, f"_{other_slot}") is not None
+                and getattr(self, f"_{other_slot}_resident_device") not in (None, "cpu")
+                and not self._can_retain_on_gpu(phase_bytes)
+            ):
+                self._offload_torch_model(other_slot)
+            if self._ocr is not None and self.ocr_device.startswith("gpu:"):
+                frame_accel = normalize_device_accelerator(str(self._device or ""))
+                ocr_accel = normalize_device_accelerator(self.ocr_device)
+                if (
+                    frame_accel is not None
+                    and frame_accel == ocr_accel
+                    and not self._can_retain_on_gpu(
+                        phase_bytes * 2,
+                        accelerator=ocr_accel,
+                    )
+                ):
+                    self.release_ocr_engine(force=True)
+
+        if getattr(self, f"_{slot}") is None:
+            print(f"  Loading {label}...")
+            setattr(self, f"_{slot}", loader(self._device))
+            setattr(self, f"_{slot}_resident_device", str(self._device))
+        elif getattr(self, f"_{slot}_resident_device") != str(self._device):
+            self._move_torch_bundle(slot, self._device)
+        return getattr(self, f"_{slot}")
+
+    def _release_torch_model(self, slot, *, force=False):
+        if getattr(self, f"_{slot}") is None:
+            return
+        if self._keep_warm and not force:
+            if str(self._device) == "cpu":
+                return
+            if self._can_retain_on_gpu(_WARM_IDLE_VRAM_RESERVE_BYTES):
+                return
+            self._offload_torch_model(slot)
+            return
+        setattr(self, f"_{slot}", None)
+        setattr(self, f"_{slot}_resident_device", None)
+        gc.collect()
+        _empty_device_cache(self._device)
 
     def get_clip(self):
-        if self._clip is None:
-            print("  Loading CLIP...")
-            self._clip = _load_clip(self._device)
-        return self._clip
+        return self._get_torch_model(
+            "clip",
+            other_slot="florence",
+            phase_key="frames.clip_embed",
+            label="CLIP",
+            loader=_load_clip,
+        )
 
     def get_florence(self):
         if not self._need_florence:
             raise RuntimeError("Florence-2 was not requested")
-        if self._florence is None:
-            print("  Loading Florence-2...")
-            self._florence = _load_florence(self._device)
-        return self._florence
+        return self._get_torch_model(
+            "florence",
+            other_slot="clip",
+            phase_key="frames.florence_caption",
+            label="Florence-2",
+            loader=_load_florence,
+        )
 
-    def get_ocr_engine(self):
+    def get_ocr_engine(self, *, propagate_cuda_oom=False):
         if not self._need_ocr:
             return None
+        if self._keep_warm and self.ocr_device.startswith("gpu:"):
+            from keyframe.stage_scheduler import MIB, PHASE_VRAM_MIB
+
+            ocr_accel = normalize_device_accelerator(self.ocr_device)
+            if not self._can_retain_on_gpu(
+                PHASE_VRAM_MIB["frames.rescue_ocr"] * MIB * 2,
+                accelerator=ocr_accel,
+            ):
+                self._offload_torch_model("clip")
+                self._offload_torch_model("florence")
         if self._ocr is None:
             print(f"  Loading PaddleOCR on {self._ocr_device}...")
             self._ocr = _load_ocr_engine(
                 self._ocr_device,
                 self._paddle_runtime,
+                propagate_cuda_oom=propagate_cuda_oom,
             )
+        elif hasattr(self._ocr, "propagate_cuda_oom"):
+            self._ocr.propagate_cuda_oom = bool(propagate_cuda_oom)
         return self._ocr
 
     @property
@@ -329,33 +550,56 @@ class ModelPreloader:
             return getattr(self._ocr, "runtime_selection", self._paddle_runtime)
         return self._paddle_runtime
 
-    def release_clip(self):
-        if self._clip is not None:
-            self._clip = None
-            gc.collect()
-            _empty_device_cache(self._device)
+    def release_clip(self, *, force=False):
+        self._release_torch_model("clip", force=force)
 
-    def release_florence(self):
-        if self._florence is not None:
-            self._florence = None
-            gc.collect()
-            _empty_device_cache(self._device)
+    def release_florence(self, *, force=False):
+        self._release_torch_model("florence", force=force)
 
-    def release_ocr_engine(self):
-        if self._ocr is not None:
-            self._ocr_device = str(getattr(self._ocr, "device", self._ocr_device))
-            self._paddle_runtime = getattr(
-                self._ocr,
-                "runtime_selection",
-                self._paddle_runtime,
-            )
-            self._ocr = None
+    def release_ocr_engine(self, *, force=False):
+        if self._ocr is None:
+            return
+        self._ocr_device = str(getattr(self._ocr, "device", self._ocr_device))
+        self._paddle_runtime = getattr(
+            self._ocr,
+            "runtime_selection",
+            self._paddle_runtime,
+        )
+        if self._keep_warm and not force:
+            if not self._ocr_device.startswith("gpu:"):
+                return
+            ocr_accel = normalize_device_accelerator(self._ocr_device)
+            if self._can_retain_on_gpu(
+                _WARM_IDLE_VRAM_RESERVE_BYTES,
+                accelerator=ocr_accel,
+            ):
+                return
+        self._ocr = None
+        gc.collect()
+
+    def prepare_for_external_gpu_work(self):
+        if not self._keep_warm:
+            return
+        moved_torch = False
+        for slot in ("clip", "florence"):
+            bundle = getattr(self, f"_{slot}")
+            resident = getattr(self, f"_{slot}_resident_device")
+            if bundle is not None and resident not in (None, "cpu"):
+                self._move_torch_bundle(slot, "cpu")
+                moved_torch = True
+        released_ocr = False
+        if self._ocr is not None and self.ocr_device.startswith("gpu:"):
+            self.release_ocr_engine(force=True)
+            released_ocr = True
+        if moved_torch:
             gc.collect()
+        if (moved_torch or released_ocr) and str(self._device).startswith("cuda"):
+            _empty_device_cache(self._device)
 
     def shutdown(self):
-        self.release_clip()
-        self.release_florence()
-        self.release_ocr_engine()
+        self.release_clip(force=True)
+        self.release_florence(force=True)
+        self.release_ocr_engine(force=True)
 
 
 # ── CLIP model (shared across passes) ──────────────────────────────────────

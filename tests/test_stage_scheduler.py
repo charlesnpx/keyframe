@@ -23,6 +23,7 @@ from keyframe.stage_scheduler import (
 )
 from keyframe.stage_supervisor import (
     StageCheckpointError,
+    StageProtocolError,
     StageSupervisor,
     StageWorkerError,
     TranscriptionWorkerRequest,
@@ -95,6 +96,21 @@ def test_auto_schedule_covers_device_pairings(first, second, expected_mode):
     decision = _scheduler().decide((first, second))
 
     assert decision.mode == expected_mode
+
+
+def test_faster_whisper_stage_scheduler_demand_and_device_pairings():
+    demand = transcription_demand("medium", backend="faster-whisper")
+    assert demand.device == "cuda"
+    assert demand.accelerator == "cuda:0"
+    assert demand.memory_bytes == 6 * GIB
+
+    with pytest.raises(ValueError, match="cuda"):
+        transcription_demand("medium", backend="faster-whisper", device="cpu")
+
+    scheduler = _scheduler()
+    assert scheduler.decide((demand, diarization_demand("cpu"))).mode == "parallel"
+    assert scheduler.decide((demand, diarization_demand("cuda"))).mode == "serial"
+    assert scheduler.decide((demand, frame_demand("cuda"))).mode == "serial"
 
 
 @pytest.mark.parametrize("cpus", [1, 2, 3])
@@ -628,6 +644,65 @@ def test_cancellation_and_checkpoint_write_failures_are_not_worker_fallbacks(
     assert not terminal.messages[0].fallback_eligible
 
 
+def test_transcription_worker_resolves_backend_once_and_matches_executed_backend(
+    tmp_path,
+    monkeypatch,
+):
+    terminal = _TerminalCapture()
+    probe_calls = 0
+    executed = []
+
+    def flaky_cuda_probe():
+        nonlocal probe_calls
+        probe_calls += 1
+        return probe_calls == 1
+
+    monkeypatch.setattr(
+        transcript,
+        "current_runtime_platform",
+        lambda: transcript.RuntimePlatform("Linux", "x86_64", None, 6),
+    )
+    monkeypatch.setattr(transcript, "faster_whisper_is_available", lambda: True)
+    monkeypatch.setattr(transcript, "probe_cuda_available", flaky_cuda_probe)
+    monkeypatch.setattr(
+        transcript,
+        "_extract_with_faster_whisper",
+        lambda video, model, _platform: executed.append(("faster-whisper", video, model))
+        or transcript.TranscriptionResult(
+            (transcript.TranscriptSegment(0.0, 1.0, "ok"),),
+            "en",
+            {"device": "cuda", "compute_type": "float16"},
+        ),
+    )
+    monkeypatch.setattr(
+        transcript,
+        "_extract_with_whisper",
+        lambda *_args, **_kwargs: pytest.fail("whisper must not run after faster-whisper resolved"),
+    )
+    monkeypatch.setattr(
+        "keyframe.stage_supervisor.configure_worker_thread_budget",
+        lambda *_args, **_kwargs: None,
+    )
+    request = TranscriptionWorkerRequest(
+        video_path=str(tmp_path / "recording.mp4"),
+        model_name="tiny",
+        requested_backend="auto",
+        checkpoint_path=str(tmp_path / "transcript.raw.json"),
+    )
+
+    transcription_worker_entry(
+        request,
+        terminal,
+        _ProgressCapture(),
+        _UnsetCancellation(),
+    )
+
+    assert probe_calls == 1
+    assert executed == [("faster-whisper", tmp_path / "recording.mp4", "tiny")]
+    assert len(terminal.messages) == 1
+    assert terminal.messages[0].metadata["effective_backend"] == "faster-whisper"
+
+
 class _FakeProcess:
     _next_pid = 1000
 
@@ -810,6 +885,66 @@ def test_checkpoint_failure_never_falls_back():
     assert supervisor.started == []
 
 
+def test_auto_faster_whisper_failure_falls_back_to_fresh_whisper_worker():
+    scheduler = _scheduler()
+    eligible_error = StageWorkerError(
+        "transcription",
+        "CUDA load error",
+        exitcode=1,
+        error_type="FasterWhisperBackendError",
+        fallback_eligible=True,
+    )
+
+    initial = _FakeHandle()
+    companion_cuda = _FakeHandle(alive=True)
+    supervisor = _FakeSupervisor(initial, eligible_error)
+
+    result = complete_transcription_with_auto_fallback(
+        supervisor,
+        initial,
+        scheduler=scheduler,
+        video_path="recording.mp4",
+        model_name="medium",
+        requested_backend="auto",
+        effective_backend="faster-whisper",
+        active_stages=(ActiveStage(diarization_demand("cuda"), companion_cuda),),
+        clock=lambda: 9.0,
+    )
+
+    assert result.fallback_used is True
+    assert result.handle is supervisor.started[0][2]
+    assert companion_cuda.waited is True
+    assert result.waited_for_active_stages is True
+    assert supervisor.started[0][1]["requested_backend"] == "whisper"
+
+    explicit_supervisor = _FakeSupervisor(initial, eligible_error)
+    with pytest.raises(StageWorkerError) as raised:
+        complete_transcription_with_auto_fallback(
+            explicit_supervisor,
+            initial,
+            scheduler=scheduler,
+            video_path="recording.mp4",
+            model_name="medium",
+            requested_backend="faster-whisper",
+            effective_backend="faster-whisper",
+        )
+    assert raised.value is eligible_error
+    assert explicit_supervisor.started == []
+
+    still_alive = _FakeHandle(alive=True)
+    alive_supervisor = _FakeSupervisor(still_alive, eligible_error)
+    with pytest.raises(StageProtocolError, match="faster-whisper worker must exit"):
+        complete_transcription_with_auto_fallback(
+            alive_supervisor,
+            still_alive,
+            scheduler=scheduler,
+            video_path="recording.mp4",
+            model_name="medium",
+            requested_backend="auto",
+            effective_backend="faster-whisper",
+        )
+
+
 def _spawned_mlx_failure(request, terminal_send, progress_queue, cancellation_event):
     def fail_after_allocation():
         Path(request.video_path).write_text(str(os.getpid()), encoding="ascii")
@@ -914,3 +1049,615 @@ def test_eligible_mlx_failure_exits_before_fresh_spawned_whisper_worker(tmp_path
         assert int(mlx_pid_path.read_text(encoding="ascii")) == initial.process.pid
         assert int(whisper_pid_path.read_text(encoding="ascii")) == result.handle.process.pid
         assert initial.process.pid != result.handle.process.pid
+
+
+def test_gpu_vram_probe_parses_nvidia_smi_without_importing_torch(monkeypatch):
+    import builtins
+    import sys
+
+    real_import = builtins.__import__
+
+    def guard_torch_import(name, *args, **kwargs):
+        if name == "torch" or name.startswith("torch."):
+            pytest.fail("probe_runtime_resources must never import torch")
+        return real_import(name, *args, **kwargs)
+
+    calls = []
+
+    def fake_run(cmd, **kwargs):
+        calls.append((cmd, kwargs))
+        return SimpleNamespace(stdout="0, 9216, 11264\n1, 20480, 24576\n")
+
+    monkeypatch.setattr(builtins, "__import__", guard_torch_import)
+    monkeypatch.delitem(sys.modules, "torch", raising=False)
+    monkeypatch.setattr(scheduler_module.sys, "platform", "linux")
+    monkeypatch.setattr(scheduler_module, "_linux_available_memory", lambda: 32 * GIB)
+    monkeypatch.setattr(scheduler_module.subprocess, "run", fake_run)
+    monkeypatch.delenv("CUDA_VISIBLE_DEVICES", raising=False)
+
+    resources = scheduler_module.probe_runtime_resources()
+
+    assert "torch" not in sys.modules
+    assert len(calls) == 1
+    assert calls[0][0] == [
+        "nvidia-smi",
+        "--query-gpu=index,uuid,memory.free,memory.total",
+        "--format=csv,noheader,nounits",
+    ]
+    assert calls[0][1]["timeout"] == 2.0
+    assert calls[0][1]["check"] is True
+    assert resources.gpu_devices == (
+        scheduler_module.GpuDeviceResources(
+            "cuda:0", 11264 * scheduler_module.MIB, 9216 * scheduler_module.MIB, "nvidia-smi"
+        ),
+        scheduler_module.GpuDeviceResources(
+            "cuda:1", 24576 * scheduler_module.MIB, 20480 * scheduler_module.MIB, "nvidia-smi"
+        ),
+    )
+
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "1,0")
+    remapped = scheduler_module.probe_runtime_resources()
+    assert [gpu.accelerator for gpu in remapped.gpu_devices] == ["cuda:0", "cuda:1"]
+    assert remapped.gpu_devices[0].total_vram_bytes == 24576 * scheduler_module.MIB
+    assert remapped.gpu_devices[1].total_vram_bytes == 11264 * scheduler_module.MIB
+
+    for hidden_value in ("", "-1"):
+        monkeypatch.setenv("CUDA_VISIBLE_DEVICES", hidden_value)
+        hidden = scheduler_module.probe_runtime_resources()
+        assert hidden.gpu_devices == ()
+
+    monkeypatch.delenv("CUDA_VISIBLE_DEVICES", raising=False)
+    monkeypatch.setattr(
+        scheduler_module.subprocess,
+        "run",
+        lambda *_a, **_kw: (_ for _ in ()).throw(FileNotFoundError("nvidia-smi")),
+    )
+    fallback = scheduler_module.probe_runtime_resources()
+    assert fallback.gpu_devices == ()
+
+
+def test_gpu_coschedule_admits_whisper_and_clip_on_11gb_with_headroom():
+    gpu_11gb = scheduler_module.GpuDeviceResources(
+        accelerator="cuda:0",
+        total_vram_bytes=11 * GIB,
+        free_vram_bytes=7 * GIB,
+        source="injected",
+    )
+    resources = RuntimeResources(16, 64 * GIB, gpu_devices=(gpu_11gb,))
+    gpu_scheduler = scheduler_module.GpuScheduler(resource_probe=lambda: resources)
+
+    whisper = scheduler_module.transcription_phase_demand(
+        "medium", backend="whisper", device="cuda:0"
+    )
+    clip = scheduler_module.frame_phase_demand("frames.clip_embed", device="cuda:0")
+
+    admitted, _reason = gpu_scheduler.can_admit(clip, active=(whisper,), resources=resources)
+    assert admitted is True
+
+    # Live lease startup reserve accounts for unallocated VRAM before weights load,
+    # then drops as live free_vram_bytes reflects allocation.
+    live_free = [10 * GIB]
+    live_scheduler = scheduler_module.GpuScheduler(
+        resource_probe=lambda: RuntimeResources(
+            16,
+            64 * GIB,
+            gpu_devices=(
+                scheduler_module.GpuDeviceResources(
+                    "cuda:0", 11 * GIB, live_free[0], "injected"
+                ),
+            ),
+        )
+    )
+    whisper_lease = live_scheduler.acquire_lease(whisper)
+    try:
+        # At launch free=10 GiB (usable=8.35 GiB), whisper(3.5) + clip(1.0) = 4.5 <= 8.35
+        clip_lease = live_scheduler.acquire_lease(clip, timeout=1.0)
+        try:
+            assert clip_lease.coscheduled_at_launch is True
+            assert clip_lease.concurrent_gpu_leases_at_launch == 1
+        finally:
+            live_scheduler.release_lease(clip_lease)
+    finally:
+        live_scheduler.release_lease(whisper_lease)
+
+    tight_gpu = scheduler_module.GpuDeviceResources(
+        accelerator="cuda:0",
+        total_vram_bytes=11 * GIB,
+        free_vram_bytes=2 * GIB,
+        source="injected",
+    )
+    tight_resources = RuntimeResources(16, 64 * GIB, gpu_devices=(tight_gpu,))
+    admitted_tight, reason_tight = gpu_scheduler.can_admit(
+        clip, active=(whisper,), resources=tight_resources
+    )
+    assert admitted_tight is False
+    assert "VRAM headroom" in reason_tight
+
+
+def test_gpu_coschedule_blocks_paddle_torch_mix_without_2x_slack():
+    whisper_torch = scheduler_module.transcription_phase_demand(
+        "medium", backend="whisper", device="cuda:0"
+    )
+    paddle_ocr = scheduler_module.frame_phase_demand("frames.rescue_ocr", device="cuda:0")
+    assert paddle_ocr.framework == "paddle"
+    assert whisper_torch.framework == "torch"
+
+    # 11 GiB card with 5.0 GiB free -> safety_margin = 1.65 GiB -> usable = 3.35 GiB.
+    # Paddle needs 2.0 GiB: 2.0 <= 3.35 (normal headroom passes), but 2 * 2.0 = 4.0 > 3.35!
+    res_11gb = RuntimeResources(
+        16,
+        64 * GIB,
+        gpu_devices=(
+            scheduler_module.GpuDeviceResources("cuda:0", 11 * GIB, 5 * GIB, "injected"),
+        ),
+    )
+    gpu_scheduler = scheduler_module.GpuScheduler(resource_probe=lambda: res_11gb)
+    admitted_11gb, reason_11gb = gpu_scheduler.can_admit(
+        paddle_ocr, active=(whisper_torch,), resources=res_11gb
+    )
+    assert admitted_11gb is False
+    assert "cross-framework" in reason_11gb
+
+    # Symmetric check: paddle active, torch candidate without 2x slack.
+    florence_torch = scheduler_module.frame_phase_demand(
+        "frames.florence_caption", device="cuda:0"
+    )
+    admitted_rev, reason_rev = gpu_scheduler.can_admit(
+        florence_torch, active=(paddle_ocr,), resources=res_11gb
+    )
+    assert admitted_rev is False
+    assert "cross-framework" in reason_rev
+
+    # 24 GiB card with 18 GiB free -> safety_margin = 3.6 GiB -> usable = 14.4 GiB.
+    # 2 * 2.0 = 4.0 <= 14.4 -> admitted safely.
+    res_24gb = RuntimeResources(
+        16,
+        64 * GIB,
+        gpu_devices=(
+            scheduler_module.GpuDeviceResources("cuda:0", 24 * GIB, 18 * GIB, "injected"),
+        ),
+    )
+    admitted_24gb, _ = gpu_scheduler.can_admit(
+        paddle_ocr, active=(whisper_torch,), resources=res_24gb
+    )
+    assert admitted_24gb is True
+
+
+def test_gpu_coschedule_caps_at_two_and_serializes_8gb_or_smaller_cards():
+    whisper = scheduler_module.transcription_phase_demand(
+        "medium", backend="faster-whisper", device="cuda:0"
+    )
+    clip = scheduler_module.frame_phase_demand("frames.clip_embed", device="cuda:0")
+    florence = scheduler_module.frame_phase_demand(
+        "frames.florence_caption", device="cuda:0"
+    )
+
+    # 8 GiB card must strictly serialize GPU phases even with ample free VRAM.
+    res_8gb = RuntimeResources(
+        16,
+        64 * GIB,
+        gpu_devices=(
+            scheduler_module.GpuDeviceResources("cuda:0", 8 * GIB, 7 * GIB, "injected"),
+        ),
+    )
+    sched_8gb = scheduler_module.GpuScheduler(resource_probe=lambda: res_8gb)
+    admitted_8gb, reason_8gb = sched_8gb.can_admit(
+        clip, active=(whisper,), resources=res_8gb
+    )
+    assert admitted_8gb is False
+    assert "<= 8 GiB" in reason_8gb
+
+    # Missing GPU probe (nvidia-smi unavailable) falls back to exclusive locking.
+    res_no_gpu = RuntimeResources(16, 64 * GIB, gpu_devices=())
+    admitted_no_gpu, reason_no_gpu = sched_8gb.can_admit(
+        clip, active=(whisper,), resources=res_no_gpu
+    )
+    assert admitted_no_gpu is False
+    assert "exclusive GPU lock" in reason_no_gpu
+
+    # 24 GiB card allows 2 concurrent GPU phases, but blocks a 3rd.
+    res_24gb = RuntimeResources(
+        16,
+        64 * GIB,
+        gpu_devices=(
+            scheduler_module.GpuDeviceResources("cuda:0", 24 * GIB, 20 * GIB, "injected"),
+        ),
+    )
+    sched_24gb = scheduler_module.GpuScheduler(resource_probe=lambda: res_24gb)
+    admitted_second, _ = sched_24gb.can_admit(
+        clip, active=(whisper,), resources=res_24gb
+    )
+    assert admitted_second is True
+    admitted_third, reason_third = sched_24gb.can_admit(
+        florence, active=(whisper, clip), resources=res_24gb
+    )
+    assert admitted_third is False
+    assert "maximum concurrent GPU phases" in reason_third
+
+    # policy="serial" allows at most 1 phase total (even CPU + GPU).
+    serial_sched = scheduler_module.GpuScheduler("serial", resource_probe=lambda: res_24gb)
+    cpu_decode = scheduler_module.frame_phase_demand("frames.decode_and_metrics")
+    admitted_serial, _ = serial_sched.can_admit(
+        cpu_decode, active=(whisper,), resources=res_24gb
+    )
+    assert admitted_serial is False
+
+
+def test_apple_accelerator_remains_strictly_exclusive():
+    mlx_transcription = scheduler_module.transcription_phase_demand(
+        "medium", backend="mlx"
+    )
+    mps_clip = scheduler_module.frame_phase_demand("frames.clip_embed", device="mps")
+    mps_diarization = scheduler_module.diarization_phase_demand("mps")
+    resources = RuntimeResources(16, 64 * GIB)
+
+    for policy in ("auto", "parallel"):
+        gpu_scheduler = scheduler_module.GpuScheduler(
+            policy, resource_probe=lambda: resources
+        )
+        admitted_mlx_mps, reason = gpu_scheduler.can_admit(
+            mps_clip, active=(mlx_transcription,), resources=resources
+        )
+        assert admitted_mlx_mps is False
+        assert "apple:0" in reason
+
+        admitted_mps_mps, _ = gpu_scheduler.can_admit(
+            mps_clip, active=(mps_diarization,), resources=resources
+        )
+        assert admitted_mps_mps is False
+
+
+def test_gpu_oom_during_coschedule_drains_and_retries_serially_once(caplog):
+    import threading
+
+    caplog.set_level(logging.WARNING)
+    resources = RuntimeResources(
+        16,
+        64 * GIB,
+        gpu_devices=(
+            scheduler_module.GpuDeviceResources("cuda:0", 11 * GIB, 9 * GIB, "injected"),
+        ),
+    )
+    gpu_scheduler = scheduler_module.GpuScheduler(resource_probe=lambda: resources)
+    whisper = scheduler_module.transcription_phase_demand(
+        "medium", backend="faster-whisper", device="cuda:0"
+    )
+    clip = scheduler_module.frame_phase_demand("frames.clip_embed", device="cuda:0")
+
+    class FakeCudaOutOfMemoryError(RuntimeError):
+        pass
+
+    assert scheduler_module.is_cuda_oom_error(RuntimeError("CUDA out of memory"))
+    assert scheduler_module.is_cuda_oom_error(RuntimeError("Out of memory error on GPU 0"))
+    assert scheduler_module.is_cuda_oom_error(
+        type("OutOfMemoryError", (RuntimeError,), {})("alloc failed")
+    )
+    assert not scheduler_module.is_cuda_oom_error(ValueError("bad input"))
+
+    whisper_lease = gpu_scheduler.acquire_lease(whisper)
+    oom_triggered = threading.Event()
+    whisper_released = threading.Event()
+    events = []
+
+    def release_whisper_after_oom():
+        assert oom_triggered.wait(timeout=5.0)
+        events.append("whisper-releasing")
+        gpu_scheduler.release_lease(whisper_lease)
+        whisper_released.set()
+
+    releaser = threading.Thread(target=release_whisper_after_oom, daemon=True)
+    releaser.start()
+
+    attempts = 0
+
+    def run_clip(lease):
+        nonlocal attempts
+        attempts += 1
+        events.append(("clip-attempt", attempts, lease.coscheduled_at_launch, lease.exclusive))
+        if attempts == 1:
+            assert lease.coscheduled_at_launch is True
+            oom_triggered.set()
+            raise RuntimeError("CUDA out of memory while encoding CLIP batch")
+        assert whisper_released.is_set()
+        assert lease.coscheduled_at_launch is False
+        assert lease.exclusive is True
+        return "embedded-ok"
+
+    result = gpu_scheduler.run_phase(
+        clip,
+        run_clip,
+        cleanup_on_oom=lambda: events.append("cleanup-on-oom"),
+    )
+    releaser.join(timeout=5.0)
+
+    assert result == "embedded-ok"
+    assert attempts == 2
+    assert gpu_scheduler.gpu_oom_serial_retry is True
+    assert gpu_scheduler.oom_retry_count == 1
+    assert "cleanup-on-oom" in events
+    assert events.index("whisper-releasing") < events.index(
+        ("clip-attempt", 2, False, True)
+    )
+    assert "retrying once serially" in caplog.text
+
+    # Solo OOM must propagate immediately with no retry loop.
+    solo_scheduler = scheduler_module.GpuScheduler(resource_probe=lambda: resources)
+    solo_attempts = 0
+
+    def always_oom(_lease):
+        nonlocal solo_attempts
+        solo_attempts += 1
+        raise FakeCudaOutOfMemoryError("CUDA out of memory")
+
+    with pytest.raises(FakeCudaOutOfMemoryError, match="CUDA out of memory"):
+        solo_scheduler.run_phase(clip, always_oom)
+    assert solo_attempts == 1
+    assert solo_scheduler.gpu_oom_serial_retry is False
+
+
+def test_stage_scheduler_decide_never_spawns_nvidia_smi(monkeypatch):
+    monkeypatch.setattr(scheduler_module.sys, "platform", "linux")
+    monkeypatch.setattr(scheduler_module, "_linux_available_memory", lambda: 64 * GIB)
+    monkeypatch.setattr(
+        scheduler_module,
+        "probe_gpu_vram_resources",
+        lambda **_kw: pytest.fail("StageScheduler.decide must not probe nvidia-smi"),
+    )
+
+    decision = StageScheduler("auto").decide(
+        (
+            transcription_demand("medium", backend="faster-whisper", device="cuda"),
+            diarization_demand("cuda"),
+        )
+    )
+
+    assert not decision.parallel
+    assert decision.resources.gpu_devices == ()
+
+
+def test_gpu_scheduler_acquire_lease_respects_exclusive_waiter_registered_during_probe():
+    import threading
+
+    resources = RuntimeResources(
+        16,
+        64 * GIB,
+        gpu_devices=(
+            scheduler_module.GpuDeviceResources("cuda:0", 24 * GIB, 20 * GIB, "injected"),
+        ),
+    )
+    whisper = scheduler_module.transcription_phase_demand(
+        "medium", backend="faster-whisper", device="cuda:0"
+    )
+    clip = scheduler_module.frame_phase_demand("frames.clip_embed", device="cuda:0")
+    florence = scheduler_module.frame_phase_demand(
+        "frames.florence_caption", device="cuda:0"
+    )
+
+    clip_in_probe = threading.Event()
+    exclusive_registered = threading.Event()
+    order: list[str] = []
+
+    def synchronized_probe():
+        if threading.current_thread().name == "clip-waiter" and not exclusive_registered.is_set():
+            clip_in_probe.set()
+            assert exclusive_registered.wait(timeout=5.0)
+        return resources
+
+    gpu_scheduler = scheduler_module.GpuScheduler(resource_probe=synchronized_probe)
+    whisper_lease = gpu_scheduler.acquire_lease(whisper)
+
+    def run_clip_waiter():
+        lease = gpu_scheduler.acquire_lease(clip, timeout=5.0)
+        order.append("clip-acquired")
+        gpu_scheduler.release_lease(lease)
+
+    def run_exclusive_waiter():
+        assert clip_in_probe.wait(timeout=5.0)
+        # Wait briefly until exclusive waiter registers under _condition, then release clip probe
+        # and drain whisper_lease so exclusive waiter must win before clip.
+        def notify_after_register():
+            while gpu_scheduler._exclusive_waiters.get("cuda:0", 0) == 0:
+                threading.Event().wait(0.005)
+            exclusive_registered.set()
+            threading.Event().wait(0.03)
+            gpu_scheduler.release_lease(whisper_lease)
+
+        notifier = threading.Thread(target=notify_after_register, daemon=True)
+        notifier.start()
+        lease = gpu_scheduler.acquire_lease(florence, exclusive=True, timeout=5.0)
+        order.append("exclusive-acquired")
+        gpu_scheduler.release_lease(lease)
+        notifier.join(timeout=5.0)
+
+    t_clip = threading.Thread(target=run_clip_waiter, name="clip-waiter", daemon=True)
+    t_excl = threading.Thread(target=run_exclusive_waiter, name="excl-waiter", daemon=True)
+    t_clip.start()
+    t_excl.start()
+    t_clip.join(timeout=5.0)
+    t_excl.join(timeout=5.0)
+
+    assert order == ["exclusive-acquired", "clip-acquired"]
+
+
+def test_managed_paddle_ocr_coscheduled_oom_propagates_without_persisting_failure(tmp_path):
+    import threading
+    from keyframe.frames import ManagedPaddleOCR
+    from keyframe.paddle_runtime import PaddleRuntimeSelection, load_paddle_runtime_state
+
+    state_path = tmp_path / "paddle-runtime.json"
+    selection = PaddleRuntimeSelection(
+        schema_version=1,
+        status="gpu",
+        distribution="paddlepaddle-gpu",
+        version="3.3.1",
+        ocr_device="gpu:0",
+        cuda_flavor="cu126",
+        reason="ready",
+        state_path=state_path,
+    )
+    resources = RuntimeResources(
+        16,
+        64 * GIB,
+        gpu_devices=(
+            scheduler_module.GpuDeviceResources("cuda:0", 24 * GIB, 20 * GIB, "injected"),
+        ),
+    )
+    gpu_scheduler = scheduler_module.GpuScheduler(resource_probe=lambda: resources)
+    whisper = scheduler_module.transcription_phase_demand(
+        "medium", backend="faster-whisper", device="cuda:0"
+    )
+    ocr_demand = scheduler_module.frame_phase_demand("frames.rescue_ocr", device="gpu:0")
+
+    whisper_lease = gpu_scheduler.acquire_lease(whisper)
+    oom_seen = threading.Event()
+    calls = []
+
+    def release_whisper():
+        assert oom_seen.wait(timeout=5.0)
+        gpu_scheduler.release_lease(whisper_lease)
+
+    releaser = threading.Thread(target=release_whisper, daemon=True)
+    releaser.start()
+
+    class _Engine:
+        def __init__(self, fail_oom):
+            self.fail_oom = fail_oom
+
+        def predict(self, _img):
+            if self.fail_oom:
+                oom_seen.set()
+                raise RuntimeError("CUDA out of memory in PaddleOCR")
+            return [{"rec_texts": ["ok"], "rec_scores": [0.99]}]
+
+    def run_ocr(lease):
+        coscheduled = lease.coscheduled_at_launch
+        calls.append(("attempt", coscheduled, lease.exclusive))
+        managed = ManagedPaddleOCR(
+            "gpu:0",
+            selection,
+            constructor=lambda dev: _Engine(fail_oom=coscheduled and dev == "gpu:0"),
+            propagate_cuda_oom=coscheduled,
+        )
+        return managed.predict(object()), managed.device
+
+    output, final_device = gpu_scheduler.run_phase(ocr_demand, run_ocr)
+    releaser.join(timeout=5.0)
+
+    assert output == [{"rec_texts": ["ok"], "rec_scores": [0.99]}]
+    assert final_device == "gpu:0"
+    assert calls == [("attempt", True, False), ("attempt", False, True)]
+    assert gpu_scheduler.gpu_oom_serial_retry is True
+    assert not state_path.exists()
+
+    # Co-scheduled init CUDA OOM also propagates without writing paddle-runtime.json.
+    with pytest.raises(RuntimeError, match="CUDA out of memory"):
+        ManagedPaddleOCR(
+            "gpu:0",
+            selection,
+            constructor=lambda _dev: (_ for _ in ()).throw(
+                RuntimeError("CUDA out of memory during Paddle init")
+            ),
+            propagate_cuda_oom=True,
+        )
+    assert not state_path.exists()
+
+    # Solo/exclusive CUDA OOM still falls back to CPU and persists gpu_failure.
+    solo_managed = ManagedPaddleOCR(
+        "gpu:0",
+        selection,
+        constructor=lambda dev: _Engine(fail_oom=(dev == "gpu:0")),
+        propagate_cuda_oom=False,
+    )
+    assert solo_managed.predict(object()) == [{"rec_texts": ["ok"], "rec_scores": [0.99]}]
+    assert solo_managed.device == "cpu"
+    recorded = load_paddle_runtime_state(state_path)
+    assert recorded is not None
+    assert recorded.status == "cpu"
+    assert "CUDA out of memory" in (recorded.gpu_failure or "")
+
+
+def test_gpu_vram_probe_supports_uuid_cuda_visible_devices(monkeypatch):
+    output = "\n".join(
+        (
+            "0, GPU-11111111-aaaa-bbbb-cccc-000000000000, 9216, 11264",
+            "1, GPU-22222222-dddd-eeee-ffff-111111111111, 20480, 24576",
+        )
+    )
+
+    def fake_run(cmd, **kwargs):
+        assert cmd == [
+            "nvidia-smi",
+            "--query-gpu=index,uuid,memory.free,memory.total",
+            "--format=csv,noheader,nounits",
+        ]
+        assert kwargs["check"] is True
+        return SimpleNamespace(stdout=output)
+
+    by_uuid = scheduler_module.probe_gpu_vram_resources(
+        environ={"CUDA_VISIBLE_DEVICES": "GPU-22222222-dddd-eeee-ffff-111111111111"},
+        runner=fake_run,
+    )
+    assert by_uuid == (
+        scheduler_module.GpuDeviceResources(
+            "cuda:0",
+            24576 * scheduler_module.MIB,
+            20480 * scheduler_module.MIB,
+            "nvidia-smi",
+        ),
+    )
+
+    by_prefix_and_index = scheduler_module.parse_nvidia_smi_vram_devices(
+        output,
+        environ={"CUDA_VISIBLE_DEVICES": "gpu-2222,0"},
+    )
+    assert [(gpu.accelerator, gpu.total_vram_bytes) for gpu in by_prefix_and_index] == [
+        ("cuda:0", 24576 * scheduler_module.MIB),
+        ("cuda:1", 11264 * scheduler_module.MIB),
+    ]
+
+    # Legacy 3-column CSV without UUIDs still rejects non-numeric tokens conservatively.
+    legacy_csv = "0, 9216, 11264\n1, 20480, 24576\n"
+    assert (
+        scheduler_module.parse_nvidia_smi_vram_devices(
+            legacy_csv,
+            environ={"CUDA_VISIBLE_DEVICES": "GPU-2222"},
+        )
+        == ()
+    )
+
+
+def test_gpu_scheduler_solo_acquire_lease_skips_nvidia_smi_probe(monkeypatch):
+    vram_probe_calls = 0
+
+    def fake_vram_probe(**_kwargs):
+        nonlocal vram_probe_calls
+        vram_probe_calls += 1
+        return (
+            scheduler_module.GpuDeviceResources(
+                "cuda:0", 24 * GIB, 20 * GIB, "nvidia-smi"
+            ),
+        )
+
+    monkeypatch.setattr(scheduler_module.sys, "platform", "linux")
+    monkeypatch.setattr(scheduler_module, "_linux_available_memory", lambda: 64 * GIB)
+    monkeypatch.setattr(scheduler_module, "probe_gpu_vram_resources", fake_vram_probe)
+
+    gpu_scheduler = scheduler_module.GpuScheduler("auto")
+    clip = scheduler_module.frame_phase_demand("frames.clip_embed", device="cuda:0")
+    florence = scheduler_module.frame_phase_demand("frames.florence_caption", device="cuda:0")
+
+    solo_lease = gpu_scheduler.acquire_lease(clip)
+    try:
+        assert vram_probe_calls == 0
+        assert solo_lease.coscheduled_at_launch is False
+        assert solo_lease.free_vram_at_launch is None
+
+        second_lease = gpu_scheduler.acquire_lease(florence, timeout=1.0)
+        try:
+            assert vram_probe_calls == 1
+            assert second_lease.coscheduled_at_launch is True
+            assert second_lease.free_vram_at_launch == 20 * GIB
+        finally:
+            gpu_scheduler.release_lease(second_lease)
+    finally:
+        gpu_scheduler.release_lease(solo_lease)

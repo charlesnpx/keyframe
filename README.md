@@ -59,7 +59,7 @@ export SSL_CERT_FILE=/path/to/corporate-ca-bundle.crt
 These download automatically on first use and are cached:
 - **CLIP ViT-B-32** (~350MB) — image/text embeddings
 - **Florence-2-base** (~450MB) — frame captioning
-- **Whisper medium** (~1.4GB) — MLX-Whisper on supported Apple Silicon Macs, OpenAI Whisper elsewhere
+- **Whisper medium** (~1.4GB) -- MLX-Whisper on supported Apple Silicon Macs, `faster-whisper` (`float16`, CUDA) on Linux CUDA when available, OpenAI Whisper elsewhere
 - **pyannote speaker diarization** — segment-level speaker labels when `HF_TOKEN` is configured
 - **Paddle 3.3.1 runtime** — one official CPU or NVIDIA wheel selected on the
   first Linux frame extraction; PaddleOCR itself is installed with Keyframe
@@ -124,8 +124,11 @@ keyframe recording.m4a --transcript-only --no-speaker-detection
 ### Backend and concurrency controls
 
 ```bash
-# Automatic: MLX on a supported Mac, OpenAI Whisper elsewhere
+# Automatic: MLX on a supported Mac, faster-whisper on Linux CUDA, OpenAI Whisper elsewhere
 keyframe recording.m4a --transcript-only --transcription-backend auto
+
+# Force faster-whisper (CUDA float16 on Linux)
+keyframe recording.m4a --transcript-only --transcription-backend faster-whisper
 
 # Force the portable OpenAI Whisper backend
 keyframe recording.m4a --transcript-only --transcription-backend whisper
@@ -137,16 +140,32 @@ keyframe recording.m4a --transcript-only --diarization-device cpu
 keyframe recording.m4a --transcript-only --stage-concurrency serial
 ```
 
-Explicit `--transcription-backend mlx` fails during preflight on unsupported
-machines, before importing MLX or acquiring a model. `auto` can recover from an
-eligible MLX import, acquisition, load, or inference failure by exiting that
-worker and starting a fresh OpenAI Whisper CPU worker. Explicit
+`--transcription-backend` accepts `auto|mlx|faster-whisper|whisper`. Explicit
+`--transcription-backend mlx` or `--transcription-backend faster-whisper` fails
+during preflight on unsupported or unprepared machines, before importing the
+backend or acquiring a model. `auto` can recover from an eligible MLX or
+`faster-whisper` import, acquisition, load, or inference failure by exiting that
+worker and starting a fresh OpenAI Whisper worker. Explicit
 `--diarization-device mps` likewise fails during preflight when MPS is
 unavailable. Automatic MPS diarization retries once on CPU only for a typed MPS
 model-initialization or inference compute failure; explicit MPS is strict, and
 authentication, acquisition, decoding, and checkpoint failures do not trigger
 that fallback. MPS workers force PyTorch's implicit CPU fallback off so every
 CPU retry is admitted and reported by Keyframe.
+
+### Batch / queue mode
+
+Process multiple recordings in one persistent process to avoid per-file Python startup and model reloads. A bounded depth-1 CPU prefetch worker probes and decodes the next video while the current video runs on GPU:
+
+```bash
+# Process explicit files (outputs go next to each file, or under -o as <stem>_extracted/)
+keyframe batch video1.mp4 video2.mp4 -o ./outputs
+
+# Stream newline-delimited paths from stdin and emit per-file JSON-lines status on stdout
+printf '%s\n' video1.mp4 video2.mp4 | keyframe batch --from-stdin -o ./outputs
+```
+
+In `--from-stdin` mode, human logs are routed to `stderr` so `stdout` contains one JSON status object per processed file (`status: "ok" | "error" | "cancelled"`). A failure on one file is isolated and reported while remaining files continue; the process exits non-zero if any file failed or was interrupted.
 
 ### As a Claude Code skill
 
@@ -166,6 +185,8 @@ $keyframe ~/Downloads/meeting-recording.mp4
 |---------|-------------|
 | `keyframe <file>` | Extract frames + transcript |
 | `keyframe extract <file>` | Same as above (explicit subcommand) |
+| `keyframe batch <file ...>` | Process multiple files with warm models and depth-1 prefetch |
+| `keyframe batch --from-stdin` | Read newline-delimited paths from stdin and emit JSON-lines status |
 | `keyframe setup-paddle [--force] [--json]` | Report, install, or repair the Linux Paddle runtime |
 | `keyframe install-skills` | Install Claude Code and Codex skills |
 
@@ -184,7 +205,7 @@ $keyframe ~/Downloads/meeting-recording.mp4
 | `-t, --similarity-threshold` | `0.85` | Deprecated no-op; deterministic merge vetoes are used |
 | `-w, --whisper-model` | `medium` | Whisper model: tiny/base/small/medium/large |
 | `--transcript-format` | `txt` | Output format: txt/srt/vtt/json |
-| `--transcription-backend` | `auto` | Transcription backend: auto/mlx/whisper |
+| `--transcription-backend` | `auto` | Transcription backend: auto/mlx/faster-whisper/whisper |
 | `--diarization-device` | `auto` | Speaker-detection device: auto/cpu/mps/cuda |
 | `--stage-concurrency` | `auto` | Transcript-stage policy: auto/serial/parallel |
 | `--no-speaker-detection` | | Skip pyannote speaker detection |
@@ -195,15 +216,17 @@ $keyframe ~/Downloads/meeting-recording.mp4
 
 1. **Pass 1 (streaming CLIP + dHash):** Sample frames at 0.5s intervals, compute compact dHash/metric metadata and CLIP vectors in bounded batches, allocate more clusters to visually novel scenes, and pick scored representatives. Source-resolution frames are released immediately.
 
-2. **Pass 2 (candidate cache + Florence-2 + OCR):** Re-decode only the finite candidate union into a private, lossless cache under the OS temporary directory (or `--frame-cache-dir`), verify it against the first-pass SHA-256 metadata, then caption and OCR in bounded batches before deterministic dedupe. Linux passes the selected `gpu:N` or `cpu` device explicitly to PaddleOCR. If GPU initialization or its first prediction fails and the same operation succeeds on CPU, that frame is retried once and the run continues on CPU.
+2. **Pass 2 (candidate cache + Florence-2 + OCR):** Re-decode only the finite candidate union into a private, lossless cache under the OS temporary directory (or `--frame-cache-dir`), verify it against the first-pass blake2b metadata, then caption and OCR in bounded batches before deterministic dedupe. Linux passes the selected `gpu:N` or `cpu` device explicitly to PaddleOCR. If GPU initialization or its first prediction fails and the same operation succeeds on CPU, that frame is retried once and the run continues on CPU.
 
 Scrolling a data table (visually different but semantically identical) gets collapsed, while a dropdown opening (visually similar but semantically distinct) gets preserved.
 
 ### Transcript extraction
 
 Whisper always provides the transcript text and segment boundaries. `auto`
-selects pinned MLX-Whisper weights on Apple Silicon running macOS 14 or newer;
-other machines use OpenAI Whisper on CUDA when available and CPU otherwise.
+selects pinned MLX-Whisper weights on Apple Silicon running macOS 14 or newer,
+`faster-whisper` (`float16`, CUDA) on Linux when `faster_whisper` is importable
+and a CUDA GPU is visible, and OpenAI Whisper elsewhere (on CUDA when available
+and CPU otherwise).
 PyTorch MPS is not used for transcription because it was only marginally faster
 and materially changed the tested transcript.
 

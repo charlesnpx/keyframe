@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import importlib.metadata
 import io
 import os
 import stat
@@ -65,6 +66,7 @@ class TranscriptPreflight:
     hf_token: str | None
     effective_diarization_device: str | None
     missing_hf_token: bool
+    torch_cuda_available: bool | None = None
 
     @property
     def diarization_enabled(self) -> bool:
@@ -105,6 +107,15 @@ class _FinalOutputArtifact:
     had_public: bool
 
 
+def _torch_is_cpu_only_wheel() -> bool:
+    """Return whether installed torch metadata indicates a CPU-only wheel."""
+    try:
+        version = importlib.metadata.version("torch")
+    except importlib.metadata.PackageNotFoundError:
+        return False
+    return "+cpu" in version.lower()
+
+
 def preflight_transcript_run(
     config: TranscriptRunConfig,
     *,
@@ -112,25 +123,28 @@ def preflight_transcript_run(
     runtime_platform: transcript.RuntimePlatform | None = None,
     cuda_probe: Callable[[], bool] | None = None,
     mps_probe: Callable[[], bool] | None = None,
+    faster_whisper_probe: Callable[[], bool] | None = None,
 ) -> TranscriptPreflight:
     """Resolve backend and devices before creating outputs or loading models."""
 
     environment = os.environ if environment is None else environment
     runtime_platform = runtime_platform or transcript.current_runtime_platform()
-    effective_backend = transcript.resolve_transcription_backend(
-        config.transcription_backend,
-        runtime_platform,
+    use_default_cuda_probe = cuda_probe is None
+    cuda_probe = cuda_probe or (
+        lambda: transcript.probe_cuda_available(environ=environment)
     )
-    cuda_probe = cuda_probe or transcript.cuda_is_available
     mps_probe = mps_probe or transcript.mps_is_available
+    faster_whisper_probe = (
+        faster_whisper_probe or transcript.faster_whisper_is_available
+    )
     cuda_available: bool | None = None
     mps_available: bool | None = None
 
     def has_cuda() -> bool:
         nonlocal cuda_available
         if cuda_available is None:
-            # PyTorch does not provide CUDA on macOS. Avoid importing the model
-            # stack in the CLI parent for the common MLX + CPU diarization path.
+            # CUDA is unavailable on macOS. Avoid probing CUDA in the CLI parent
+            # for the common MLX + CPU diarization path.
             cuda_available = (
                 False if runtime_platform.system == "Darwin" else bool(cuda_probe())
             )
@@ -146,10 +160,30 @@ def preflight_transcript_run(
             )
         return mps_available
 
+    effective_backend = transcript.resolve_transcription_backend(
+        config.transcription_backend,
+        runtime_platform,
+        cuda_probe=has_cuda,
+        faster_whisper_probe=faster_whisper_probe,
+    )
+
+    torch_cuda_available = (
+        has_cuda() and not _torch_is_cpu_only_wheel()
+        if use_default_cuda_probe
+        else has_cuda()
+    )
     transcription_device = (
         "mlx"
         if effective_backend == "mlx"
-        else ("cuda" if has_cuda() else "cpu")
+        else (
+            "cuda"
+            if (
+                has_cuda()
+                if effective_backend == "faster-whisper"
+                else torch_cuda_available
+            )
+            else "cpu"
+        )
     )
     raw_token = environment.get("HF_TOKEN") or ""
     hf_token = raw_token.strip() or None
@@ -162,7 +196,7 @@ def preflight_transcript_run(
         else:
             effective_diarization_device = transcript.resolve_diarization_device(
                 requested_device,
-                cuda_available=has_cuda(),
+                cuda_available=torch_cuda_available,
                 mps_available=has_mps(),
                 runtime_platform=runtime_platform,
             )
@@ -175,6 +209,7 @@ def preflight_transcript_run(
         hf_token=hf_token,
         effective_diarization_device=effective_diarization_device,
         missing_hf_token=missing_hf_token,
+        torch_cuda_available=torch_cuda_available,
     )
 
 
@@ -199,6 +234,11 @@ def _print_preflight(preflight: TranscriptPreflight) -> None:
     if preflight.effective_backend == "mlx":
         model_spec = transcript.MLX_MODEL_SPECS[config.model_name]
         print(f"MLX model: {model_spec.repository}@{model_spec.revision}")
+    elif preflight.effective_backend == "faster-whisper":
+        print(
+            f"faster-whisper model: {config.model_name} "
+            "(device=cuda, compute_type=float16)"
+        )
     if preflight.diarization_enabled:
         print(
             "Diarization device: "
@@ -483,11 +523,15 @@ def run_supervised_transcript(
             effective_backend=preflight.effective_backend,
             active_stages=active_stages,
             final_output_paths=final_paths,
+            torch_cuda_available=preflight.torch_cuda_available,
             clock=clock,
         )
         timings["transcription"] = clock() - transcription_started
         if execution.fallback_schedule is not None:
-            print("MLX fallback selected a fresh CPU Whisper worker")
+            if preflight.effective_backend == "faster-whisper":
+                print("faster-whisper fallback selected a fresh Whisper worker")
+            else:
+                print("MLX fallback selected a fresh CPU Whisper worker")
             _print_schedule(execution.fallback_schedule)
 
         segments = tuple(execution.completion.records)

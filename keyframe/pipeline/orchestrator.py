@@ -1,8 +1,10 @@
 from __future__ import annotations
 
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 import gc
+import inspect
 import sys
 import time
 
@@ -42,13 +44,33 @@ def _default_device() -> str:
     return "cpu"
 
 
-def _empty_cache(device: str) -> None:
-    import torch
-
-    if device == "mps":
-        torch.mps.empty_cache()
-    elif device == "cuda":
-        torch.cuda.empty_cache()
+def _get_ocr_engine(preloader: Any, *, propagate_cuda_oom: bool = False) -> Any:
+    getter = preloader.get_ocr_engine
+    accepts_flag = False
+    try:
+        params = inspect.signature(getter).parameters.values()
+        accepts_flag = any(
+            param.kind == inspect.Parameter.VAR_KEYWORD
+            or (
+                param.name == "propagate_cuda_oom"
+                and param.kind
+                in (
+                    inspect.Parameter.POSITIONAL_OR_KEYWORD,
+                    inspect.Parameter.KEYWORD_ONLY,
+                )
+            )
+            for param in params
+        )
+    except (TypeError, ValueError):
+        accepts_flag = False
+    engine = (
+        getter(propagate_cuda_oom=propagate_cuda_oom)
+        if accepts_flag
+        else getter()
+    )
+    if engine is not None and hasattr(engine, "propagate_cuda_oom"):
+        engine.propagate_cuda_oom = bool(propagate_cuda_oom)
+    return engine
 
 
 def _candidate_batch(stage: str, candidates, metadata: dict[str, Any] | None = None) -> CandidateBatch:
@@ -231,31 +253,99 @@ class SamplingStage:
         return out
 
 
-class StreamingAnalysisStage:
-    """First decode: compact sample metadata and bounded CLIP batches only."""
+class DecodeAndMetricsPhase:
+    """CPU-only Pass 1 phase: decode, inline scene detect, metrics, and 224x224 crops."""
 
-    name = "streaming_analysis"
+    name = "decode_and_metrics"
 
-    def __init__(self, preloader: Any, device: str):
+    def __init__(
+        self,
+        *,
+        max_clip_crop_buffer_mb: float = 512.0,
+        spill_dir: Path | None = None,
+        cancel_check: Callable[[], bool] | None = None,
+    ) -> None:
+        self.max_clip_crop_buffer_mb = float(max_clip_crop_buffer_mb)
+        self.spill_dir = Path(spill_dir) if spill_dir is not None else None
+        self.cancel_check = cancel_check
+
+    def run(self, video_path: Path, ctx: RunContext) -> Any:
+        from keyframe.pipeline.streaming import decode_video_metrics
+
+        t_decode = time.monotonic()
+        decoded = decode_video_metrics(
+            video_path,
+            ctx.config.sample_interval,
+            video_timing=ctx.config.video_timing,
+            scene_detect_max_fps=ctx.config.scene_detect_max_fps,
+            scene_threshold=ctx.config.scene_threshold,
+            max_clip_crop_buffer_mb=self.max_clip_crop_buffer_mb,
+            spill_dir=self.spill_dir,
+            cancel_check=self.cancel_check,
+        )
+        stage_timings = ctx.metadata.setdefault("stage_timings_seconds", {})
+        stage_timings["decode_and_metrics"] = round(time.monotonic() - t_decode, 3)
+        return decoded
+
+
+class ClipEmbedPhase:
+    """GPU Pass 1 phase: embed buffered 224x224 crops in batches of 32 and release CLIP."""
+
+    name = "clip_embed"
+
+    def __init__(
+        self,
+        preloader: Any,
+        device: str,
+        *,
+        batch_size: int = 32,
+        gpu_scheduler: Any | None = None,
+    ) -> None:
         self.preloader = preloader
         self.device = device
+        self.batch_size = max(1, int(batch_size))
+        self.gpu_scheduler = gpu_scheduler
 
-    def run(self, video_path: Path, ctx: RunContext) -> tuple[SamplingOutput, FeatureOutput]:
+    def _run_embed_once(self, decoded: Any) -> Any:
         from keyframe.frames import CLIPEncoder
-        from keyframe.pipeline.streaming import stream_video_features
+        from keyframe.pipeline.streaming import embed_clip_crops
 
-        print("\n── Pass 1: streaming CLIP visual embedding ──")
         clip = CLIPEncoder(device=self.device, preloaded=self.preloader.get_clip())
         try:
-            streamed = stream_video_features(
-                video_path,
-                ctx.config.sample_interval,
+            return embed_clip_crops(
+                decoded,
                 embed_images=lambda batch: clip.embed_images(batch, batch_size=len(batch)),
-                video_timing=ctx.config.video_timing,
+                batch_size=self.batch_size,
+                cleanup_buffer=False,
             )
         finally:
             clip.cleanup()
             self.preloader.release_clip()
+
+    def run(self, decoded: Any, ctx: RunContext) -> tuple[SamplingOutput, FeatureOutput]:
+        from keyframe.frames import _empty_device_cache
+        from keyframe.stage_scheduler import frame_phase_demand
+
+        print("\n── Pass 1: streaming CLIP visual embedding ──")
+        t_clip = time.monotonic()
+        try:
+            if self.gpu_scheduler is not None:
+                demand = frame_phase_demand("frames.clip_embed", device=self.device)
+                streamed = self.gpu_scheduler.run_phase(
+                    demand,
+                    lambda _lease: self._run_embed_once(decoded),
+                    cleanup_on_oom=lambda: (
+                        self.preloader.shutdown(),
+                        gc.collect(),
+                        _empty_device_cache(self.device),
+                    ),
+                )
+            else:
+                streamed = self._run_embed_once(decoded)
+        finally:
+            decoded.cleanup()
+        stage_timings = ctx.metadata.setdefault("stage_timings_seconds", {})
+        stage_timings["clip_embed"] = round(time.monotonic() - t_clip, 3)
         if len(streamed.timestamps) < 4:
             print("Too few frames.", file=sys.stderr)
             sys.exit(1)
@@ -274,12 +364,54 @@ class StreamingAnalysisStage:
             pixel_digests=streamed.pixel_digests,
             frame_sizes=streamed.frame_sizes,
             sampling_timing=streamed.sampling_timing,
+            detected_scenes=streamed.detected_scenes,
         )
         print(f"  Embedded {len(streamed.timestamps)} frames -> {streamed.clip_embeddings.shape}")
         ctx.trace.exit("sampling", sampling)
         ctx.trace.exit("features.dhash", {"dhash_count": len(features.dhashes)})
         ctx.trace.exit("features.clip", features)
         return sampling, features
+
+
+class StreamingAnalysisStage:
+    """First decode: compact sample metadata and bounded CLIP batches only."""
+
+    name = "streaming_analysis"
+
+    def __init__(
+        self,
+        preloader: Any,
+        device: str,
+        *,
+        max_clip_crop_buffer_mb: float = 512.0,
+        spill_dir: Path | None = None,
+        gpu_scheduler: Any | None = None,
+        predecoded: Any | None = None,
+    ):
+        self.preloader = preloader
+        self.device = device
+        self.max_clip_crop_buffer_mb = float(max_clip_crop_buffer_mb)
+        self.spill_dir = Path(spill_dir) if spill_dir is not None else None
+        self.gpu_scheduler = gpu_scheduler
+        self.predecoded = predecoded
+
+    def run(self, video_path: Path, ctx: RunContext) -> tuple[SamplingOutput, FeatureOutput]:
+        if self.predecoded is not None:
+            decoded = self.predecoded
+            stage_timings = ctx.metadata.setdefault("stage_timings_seconds", {})
+            stage_timings["decode_and_metrics"] = round(
+                float(getattr(decoded, "decode_seconds", 0.0)), 3
+            )
+        else:
+            decoded = DecodeAndMetricsPhase(
+                max_clip_crop_buffer_mb=self.max_clip_crop_buffer_mb,
+                spill_dir=self.spill_dir,
+            ).run(video_path, ctx)
+        return ClipEmbedPhase(
+            self.preloader,
+            self.device,
+            gpu_scheduler=self.gpu_scheduler,
+        ).run(decoded, ctx)
 
 
 class FeatureStage:
@@ -323,7 +455,18 @@ class TemporalStage:
         timestamps = sampling.samples.timestamps
         dhashes = features.dhashes
         n_clusters = min(ctx.config.pass1_clusters, len(timestamps) // 2)
-        scenes = detect_scenes(str(video_path), timestamps)
+        if features.detected_scenes is not None:
+            scenes = list(features.detected_scenes)
+            print(
+                f"\n── Scene detection (inline Pass 1, {len(scenes)} "
+                f"{'scene' if len(scenes) == 1 else 'scenes'}) ──"
+            )
+        else:
+            scenes = detect_scenes(
+                str(video_path),
+                timestamps,
+                threshold=ctx.config.scene_threshold,
+            )
         scenes, scene_coalescence = coalesce_tiny_scenes(
             scenes, timestamps, dhashes, return_trace=True
         )
@@ -535,15 +678,58 @@ class ProposalStage:
 class RescueEvidenceStage:
     name = "evidence.rescue_ocr_batch"
 
-    def __init__(self, preloader: Any):
+    def __init__(self, preloader: Any, *, gpu_scheduler: Any | None = None):
         self.preloader = preloader
+        self.gpu_scheduler = gpu_scheduler
 
-    def run(self, proposal: ProposalOutput, sampling: SamplingOutput, ctx: RunContext) -> None:
+    def run(
+        self,
+        proposal: ProposalOutput,
+        sampling: SamplingOutput,
+        ctx: RunContext,
+        features: FeatureOutput | None = None,
+    ) -> None:
+        if self.gpu_scheduler is not None:
+            from keyframe.stage_scheduler import frame_phase_demand
+
+            ocr_device = str(getattr(self.preloader, "ocr_device", "cpu") or "cpu")
+            demand = frame_phase_demand("frames.rescue_ocr", device=ocr_device)
+            self.gpu_scheduler.run_phase(
+                demand,
+                lambda lease: self._run_once(
+                    proposal,
+                    sampling,
+                    ctx,
+                    features=features,
+                    coscheduled=bool(getattr(lease, "coscheduled_at_launch", False)),
+                ),
+                cleanup_on_oom=lambda: (
+                    self.preloader.shutdown(),
+                    gc.collect(),
+                ),
+            )
+            return
+        self._run_once(proposal, sampling, ctx, features=features)
+
+    def _run_once(
+        self,
+        proposal: ProposalOutput,
+        sampling: SamplingOutput,
+        ctx: RunContext,
+        features: FeatureOutput | None = None,
+        *,
+        coscheduled: bool = False,
+    ) -> None:
+        import numpy as np
+
+        from keyframe.dedupe import hamming
         from keyframe.frames import (
             _comparison_primary_sample_idxs,
             attach_rescue_ocr_metadata,
             ocr_candidates,
         )
+        from keyframe.scoring import assign_dwell_ids
+
         shortlist = proposal.rescue_shortlist
         frames = sampling.frame_store.frames
         if not shortlist:
@@ -571,8 +757,118 @@ class RescueEvidenceStage:
             for sample_idx in sorted(comparison_idxs)
             if sample_idx in candidate_by_idx
         ]
-        ocr_batch = shortlist + tuple(comparison_primaries)
-        rescue_ocr_texts, ocr_batch = ocr_candidates(ocr_batch, frames, preloaded_engine=self.preloader.get_ocr_engine())
+        ocr_engine = _get_ocr_engine(
+            self.preloader,
+            propagate_cuda_oom=coscheduled,
+        )
+        primary_ocr_texts: list[str] = []
+        ocrd_primaries: tuple[CandidateRecord, ...] = ()
+        if comparison_primaries:
+            primary_ocr_texts, ocrd_primaries = ocr_candidates(
+                tuple(comparison_primaries),
+                frames,
+                preloaded_engine=ocr_engine,
+            )
+
+        ocrd_primary_by_idx = {
+            int(cand.sample_idx): cand
+            for cand in proposal.candidates
+            if cand.evidence.ocr_text is not None
+        }
+        for cand in ocrd_primaries:
+            if cand.evidence.ocr_text is not None:
+                ocrd_primary_by_idx[int(cand.sample_idx)] = cand
+
+        dhashes = features.dhashes if features is not None else None
+        frame_metrics = proposal.frame_metrics
+        dwell_ids: list[int] = []
+        primaries_by_dwell: dict[int, list[CandidateRecord]] = {}
+        if dhashes and frame_metrics is not None and ocrd_primary_by_idx:
+            dwell_ids = assign_dwell_ids(dhashes)
+            for sample_idx in sorted(ocrd_primary_by_idx):
+                if 0 <= sample_idx < len(dwell_ids):
+                    primaries_by_dwell.setdefault(int(dwell_ids[sample_idx]), []).append(
+                        ocrd_primary_by_idx[sample_idx]
+                    )
+
+        owns_images = bool(getattr(frames, "is_disk_backed", False))
+        shortlist_for_ocr: list[CandidateRecord] = []
+        for cand in shortlist:
+            cand_idx = int(cand.sample_idx)
+            if (
+                cand.evidence.ocr_text is not None
+                or not primaries_by_dwell
+                or not (0 <= cand_idx < len(dwell_ids))
+            ):
+                shortlist_for_ocr.append(cand)
+                continue
+            same_dwell_primaries = primaries_by_dwell.get(int(dwell_ids[cand_idx]), ())
+            if not same_dwell_primaries:
+                shortlist_for_ocr.append(cand)
+                continue
+            cand_dhash = int(dhashes[cand_idx])
+            eligible_primaries = []
+            for prev in same_dwell_primaries:
+                prev_idx = int(prev.sample_idx)
+                if hamming(cand_dhash, int(dhashes[prev_idx])) != 0:
+                    continue
+                content_delta = frame_metrics.content_delta_between(cand_idx, prev_idx)
+                if content_delta is None or float(content_delta) >= 0.25:
+                    continue
+                eligible_primaries.append(prev)
+            if not eligible_primaries:
+                shortlist_for_ocr.append(cand)
+                continue
+
+            matched_primary = None
+            img_cand = frames[cand_idx]
+            try:
+                arr_cand = np.asarray(img_cand)
+                if arr_cand.size > 0:
+                    for prev in eligible_primaries:
+                        img_prev = frames[int(prev.sample_idx)]
+                        try:
+                            arr_prev = np.asarray(img_prev)
+                            if arr_prev.shape != arr_cand.shape:
+                                continue
+                            if (
+                                np.array_equal(arr_cand, arr_prev)
+                                or int(
+                                    np.max(
+                                        np.abs(
+                                            arr_cand.astype(np.int16)
+                                            - arr_prev.astype(np.int16)
+                                        )
+                                    )
+                                )
+                                <= 2
+                            ):
+                                matched_primary = prev
+                                break
+                        finally:
+                            if owns_images:
+                                img_prev.close()
+            finally:
+                if owns_images:
+                    img_cand.close()
+
+            if matched_primary is not None:
+                shortlist_for_ocr.append(
+                    cand.with_evidence(
+                        ocr_text=str(matched_primary.evidence.ocr_text),
+                        ocr_cache_source="exact_static_reuse",
+                    )
+                )
+            else:
+                shortlist_for_ocr.append(cand)
+
+        shortlist_ocr_texts, ocrd_shortlist = ocr_candidates(
+            tuple(shortlist_for_ocr),
+            frames,
+            preloaded_engine=ocr_engine,
+        )
+        ocr_batch = tuple(ocrd_primaries) + tuple(ocrd_shortlist)
+        rescue_ocr_texts = list(primary_ocr_texts) + list(shortlist_ocr_texts)
         ocr_batch = attach_rescue_ocr_metadata(ocr_batch, rescue_ocr_texts)
         updated_by_idx = {int(cand.sample_idx): cand for cand in ocr_batch}
         proposal.rescue_shortlist = tuple(updated_by_idx.get(int(row.sample_idx), row) for row in shortlist)
@@ -645,15 +941,17 @@ class RescueSelectionStage:
 class FinalEvidenceStage:
     name = "evidence.final_ocr"
 
-    def __init__(self, preloader: Any, device: str):
+    def __init__(self, preloader: Any, device: str, *, gpu_scheduler: Any | None = None):
         self.preloader = preloader
         self.device = device
+        self.gpu_scheduler = gpu_scheduler
 
     def run(self, candidates: tuple[CandidateRecord, ...], sampling: SamplingOutput, ctx: RunContext) -> tuple[CandidateRecord, ...]:
         from keyframe.dedupe import clean_ocr_token_sets
         from keyframe.frames import (
             _build_hybrid_captions,
             _build_ocr_token_sets,
+            _empty_device_cache,
             _filter_ocr_tokens,
             attach_ocr_token_attribution,
             caption_candidates,
@@ -661,15 +959,75 @@ class FinalEvidenceStage:
         )
 
         frames = sampling.frame_store.frames
-        florence_captions, candidates = caption_candidates(
-            candidates, frames, device=self.device, preloaded=self.preloader.get_florence()
-        )
-        self.preloader.release_florence()
+        t_florence = time.monotonic()
+        if self.gpu_scheduler is not None:
+            from keyframe.stage_scheduler import frame_phase_demand
 
-        ocr_texts, candidates = ocr_candidates(
-            candidates, frames, preloaded_engine=self.preloader.get_ocr_engine()
-        )
-        self.preloader.release_ocr_engine()
+            def _run_florence(_lease: Any) -> tuple[list[str], tuple[CandidateRecord, ...]]:
+                try:
+                    return caption_candidates(
+                        candidates,
+                        frames,
+                        device=self.device,
+                        preloaded=self.preloader.get_florence(),
+                    )
+                finally:
+                    self.preloader.release_florence()
+
+            florence_captions, candidates = self.gpu_scheduler.run_phase(
+                frame_phase_demand("frames.florence_caption", device=self.device),
+                _run_florence,
+                cleanup_on_oom=lambda: (
+                    self.preloader.shutdown(),
+                    gc.collect(),
+                    _empty_device_cache(self.device),
+                ),
+            )
+        else:
+            try:
+                florence_captions, candidates = caption_candidates(
+                    candidates, frames, device=self.device, preloaded=self.preloader.get_florence()
+                )
+            finally:
+                self.preloader.release_florence()
+        florence_seconds = time.monotonic() - t_florence
+
+        t_final_ocr = time.monotonic()
+        if self.gpu_scheduler is not None:
+            from keyframe.stage_scheduler import frame_phase_demand
+
+            ocr_device = str(getattr(self.preloader, "ocr_device", "cpu") or "cpu")
+
+            def _run_final_ocr(lease: Any) -> tuple[list[str], tuple[CandidateRecord, ...]]:
+                coscheduled = bool(getattr(lease, "coscheduled_at_launch", False))
+                try:
+                    return ocr_candidates(
+                        candidates,
+                        frames,
+                        preloaded_engine=_get_ocr_engine(
+                            self.preloader,
+                            propagate_cuda_oom=coscheduled,
+                        ),
+                    )
+                finally:
+                    self.preloader.release_ocr_engine()
+
+            ocr_texts, candidates = self.gpu_scheduler.run_phase(
+                frame_phase_demand("frames.rescue_ocr", device=ocr_device),
+                _run_final_ocr,
+                cleanup_on_oom=lambda: (
+                    self.preloader.shutdown(),
+                    gc.collect(),
+                    _empty_device_cache(self.device),
+                ),
+            )
+        else:
+            try:
+                ocr_texts, candidates = ocr_candidates(
+                    candidates, frames, preloaded_engine=self.preloader.get_ocr_engine()
+                )
+            finally:
+                self.preloader.release_ocr_engine()
 
         filtered_ocr = _filter_ocr_tokens(ocr_texts)
         _florence_caps, _ocr_caps, _has_ocr, candidates = _build_hybrid_captions(
@@ -678,6 +1036,10 @@ class FinalEvidenceStage:
         ocr_token_sets = _build_ocr_token_sets(filtered_ocr)
         ocr_token_sets = clean_ocr_token_sets(ocr_token_sets)
         candidates = attach_ocr_token_attribution(candidates, ocr_texts, filtered_ocr, ocr_token_sets)
+        final_ocr_seconds = time.monotonic() - t_final_ocr
+        stage_timings = ctx.metadata.setdefault("stage_timings_seconds", {})
+        stage_timings["florence"] = round(florence_seconds, 3)
+        stage_timings["final_ocr"] = round(final_ocr_seconds, 3)
         ctx.trace.exit(self.name, _candidate_batch(self.name, candidates))
         return candidates
 
@@ -908,10 +1270,14 @@ class OutputStage:
         from keyframe.manifest import write_manifest
 
         frames = sampling.frame_store.frames
+        t_output = time.monotonic()
         caption_log_path = save_results(final, frames, output_dir)
+        stage_timings = ctx.metadata.setdefault("stage_timings_seconds", {})
+        stage_timings["output"] = round(time.monotonic() - t_output, 3)
         manifest_metadata = {
             "runtime": ctx.metadata.get("runtime", {}),
             "sampling_timing": features.sampling_timing,
+            "stage_timings_seconds": dict(stage_timings),
             "coverage": ctx.metadata.get("coverage", {}),
             "scene_coalescence": temporal.scene_coalescence,
             "output_cap": {
@@ -971,9 +1337,13 @@ def extract_keyframes(
     *,
     trace_sink: TraceSink | None = None,
     report_output_dir: str | Path | None = None,
+    predecoded: Any | None = None,
+    gpu_scheduler: Any | None = None,
+    spill_dir: str | Path | None = None,
+    preloader: Any | None = None,
 ) -> KeyframeExtractionResult:
     """Run the shared key-frame extraction pipeline and write frame artifacts."""
-    from keyframe.frames import ModelPreloader
+    from keyframe.frames import ModelPreloader, _empty_device_cache
 
     cfg = config or KeyframeExtractionConfig()
     video_path = Path(video_path)
@@ -981,6 +1351,13 @@ def extract_keyframes(
     device = cfg.device or _default_device()
     trace = _build_trace_sink(cfg, trace_sink)
     ctx = make_context(cfg, trace)
+    effective_spill_dir = (
+        Path(spill_dir)
+        if spill_dir is not None
+        else cfg.frame_cache_dir
+        if cfg.frame_cache_dir is not None
+        else (output_dir.parent if output_dir.parent.exists() else None)
+    )
 
     if cfg.similarity_threshold != 0.85:
         print(
@@ -989,22 +1366,38 @@ def extract_keyframes(
             file=sys.stderr,
         )
 
-    preloader = ModelPreloader(
-        device=device,
-        need_florence=True,
-        need_ocr=True,
-        ocr_device=cfg.ocr_device or "cpu",
-        paddle_runtime=cfg.paddle_runtime,
-    )
+    owns_preloader = preloader is None
+    if preloader is None:
+        preloader = ModelPreloader(
+            device=device,
+            need_florence=True,
+            need_ocr=True,
+            ocr_device=cfg.ocr_device or "cpu",
+            paddle_runtime=cfg.paddle_runtime,
+        )
     t0 = time.time()
+    stage_timings: dict[str, float] = {}
+    ctx.metadata["stage_timings_seconds"] = stage_timings
     pipeline_trace_path: Path | None = None
     debug_qa_trace_path: Path | None = None
     frame_cache = None
 
     try:
-        sampling, features = StreamingAnalysisStage(preloader, device).run(video_path, ctx)
+        sampling, features = StreamingAnalysisStage(
+            preloader,
+            device,
+            spill_dir=effective_spill_dir,
+            gpu_scheduler=gpu_scheduler,
+            predecoded=predecoded,
+        ).run(video_path, ctx)
+
+        t_scene = time.monotonic()
         temporal = TemporalStage().run(video_path, sampling, features, ctx)
+        stage_timings["scene_detect"] = round(time.monotonic() - t_scene, 3)
+
+        t_proposal = time.monotonic()
         proposal = ProposalStage().run(sampling, features, temporal, ctx)
+        stage_timings["proposal"] = round(time.monotonic() - t_proposal, 3)
         pre_rescue_candidate_count = len(proposal.candidates)
 
         # The second decode is intentionally delayed until selection has
@@ -1012,6 +1405,7 @@ def extract_keyframes(
         # From here onward every image access is lazy and disk-backed.
         from keyframe.pipeline.streaming import CandidateFrameCache, cache_candidate_frames
 
+        t_cache = time.monotonic()
         candidate_union = {
             int(candidate.sample_idx)
             for candidate in (*proposal.candidates, *proposal.rescue_shortlist)
@@ -1029,8 +1423,13 @@ def extract_keyframes(
             pixel_digests=features.pixel_digests,
             cache=frame_cache,
         )
+        stage_timings["candidate_cache"] = round(time.monotonic() - t_cache, 3)
 
-        RescueEvidenceStage(preloader).run(proposal, sampling, ctx)
+        t_rescue_ocr = time.monotonic()
+        RescueEvidenceStage(preloader, gpu_scheduler=gpu_scheduler).run(
+            proposal, sampling, ctx, features=features
+        )
+        stage_timings["rescue_ocr"] = round(time.monotonic() - t_rescue_ocr, 3)
         candidates = RescueSelectionStage().run(proposal, sampling, features, ctx)
         post_rescue_candidate_count = len(candidates)
         candidates = tuple(
@@ -1058,9 +1457,14 @@ def extract_keyframes(
             for cand in candidates
         )
 
-        candidates = FinalEvidenceStage(preloader, device).run(candidates, sampling, ctx)
+        candidates = FinalEvidenceStage(
+            preloader, device, gpu_scheduler=gpu_scheduler
+        ).run(candidates, sampling, ctx)
+
+        t_survival = time.monotonic()
         retained = SelectionStage().run(candidates, ctx)
         final = SurvivalStage().run(retained, sampling, features, ctx, frame_metrics=proposal.frame_metrics)
+        stage_timings["survival"] = round(time.monotonic() - t_survival, 3)
 
         runtime_metadata = {
             "frame_device": str(device),
@@ -1101,8 +1505,15 @@ def extract_keyframes(
                 )
 
         elapsed = time.time() - t0
+        phase_summary = ", ".join(
+            f"{phase}={seconds:.2f}s"
+            for phase, seconds in stage_timings.items()
+        )
         print(f"\n{'='*60}")
-        print(f"Frame extraction done in {elapsed:.1f}s")
+        if phase_summary:
+            print(f"Frame extraction done in {elapsed:.1f}s ({phase_summary})")
+        else:
+            print(f"Frame extraction done in {elapsed:.1f}s")
         print(f"Pass 1: {sampling.samples.sample_count} sampled -> {post_rescue_candidate_count} CLIP candidates")
         print(f"Pass 2: {post_rescue_candidate_count} captioned -> {len(final)} final frames")
         if report_output_dir is None:
@@ -1132,8 +1543,13 @@ def extract_keyframes(
             ocr_device=preloader.ocr_device,
         )
     finally:
+        if predecoded is not None and hasattr(predecoded, "cleanup"):
+            predecoded.cleanup()
         if frame_cache is not None:
             frame_cache.cleanup()
-        preloader.shutdown()
-        gc.collect()
-        _empty_cache(device)
+        if owns_preloader:
+            preloader.shutdown()
+            gc.collect()
+            _empty_device_cache(device)
+        else:
+            preloader.release_ocr_engine()
