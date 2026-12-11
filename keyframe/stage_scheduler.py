@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import csv
 import importlib
 import logging
 import math
@@ -9,8 +10,9 @@ import os
 import re
 import subprocess
 import sys
+import threading
 import time
-from collections.abc import Callable, Iterable, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -18,6 +20,7 @@ from typing import Any
 
 LOGGER = logging.getLogger(__name__)
 
+MIB = 1024**2
 GIB = 1024**3
 MEMORY_HEADROOM_PERCENT = 10
 CONCURRENCY_POLICIES = ("auto", "serial", "parallel")
@@ -32,6 +35,41 @@ RESOURCE_SOURCES = frozenset(
         "injected",
     }
 )
+GPU_RESOURCE_SOURCES = frozenset(
+    {
+        "nvidia-smi",
+        "injected",
+        "unavailable",
+    }
+)
+PHASE_FRAMEWORKS = frozenset({"none", "torch", "ct2", "paddle", "mlx"})
+GPU_COSCHEDULE_VRAM_FLOOR_BYTES = 8 * GIB
+GPU_COSCHEDULE_MAX_ACTIVE = 2
+GPU_VRAM_MIN_SAFETY_MARGIN_BYTES = int(1.5 * GIB)
+GPU_VRAM_SAFETY_MARGIN_RATIO = 0.15
+
+PHASE_VRAM_MIB: dict[str, int] = {
+    "transcription.whisper": 3584,
+    "transcription.faster-whisper": 2048,
+    "diarization": 2048,
+    "frames.decode_and_metrics": 0,
+    "frames.clip_embed": 1024,
+    "frames.propose_and_cache": 0,
+    "frames.rescue_ocr": 2048,
+    "frames.florence_caption": 2048,
+    "frames.dedupe_and_export": 0,
+}
+PHASE_HOST_MEMORY_MIB: dict[str, int] = {
+    "transcription.whisper": 3072,
+    "transcription.faster-whisper": 2048,
+    "diarization": 2560,
+    "frames.decode_and_metrics": 1536,
+    "frames.clip_embed": 1536,
+    "frames.propose_and_cache": 2048,
+    "frames.rescue_ocr": 2048,
+    "frames.florence_caption": 2048,
+    "frames.dedupe_and_export": 1024,
+}
 TRANSCRIPTION_MEMORY_GIB = {
     "tiny": 3,
     "base": 3,
@@ -54,12 +92,33 @@ NATIVE_THREAD_ENVIRONMENT = (
 
 
 @dataclass(frozen=True)
+class GpuDeviceResources:
+    """Point-in-time VRAM telemetry for one logical GPU accelerator."""
+
+    accelerator: str
+    total_vram_bytes: int
+    free_vram_bytes: int
+    source: str = "injected"
+
+    def __post_init__(self) -> None:
+        if not re.fullmatch(r"(?:apple|cuda):\d+", self.accelerator):
+            raise ValueError(f"invalid GPU accelerator {self.accelerator!r}")
+        if self.total_vram_bytes < 0:
+            raise ValueError("total_vram_bytes cannot be negative")
+        if self.free_vram_bytes < 0:
+            raise ValueError("free_vram_bytes cannot be negative")
+        if self.source not in GPU_RESOURCE_SOURCES:
+            raise ValueError(f"unknown GPU resource source: {self.source!r}")
+
+
+@dataclass(frozen=True)
 class RuntimeResources:
     """A point-in-time resource probe used for one scheduling decision."""
 
     cpu_count: int
     available_memory_bytes: int | None
     source: str = "injected"
+    gpu_devices: tuple[GpuDeviceResources, ...] = ()
 
     def __post_init__(self) -> None:
         if self.cpu_count < 1:
@@ -68,6 +127,104 @@ class RuntimeResources:
             raise ValueError("available_memory_bytes cannot be negative")
         if self.source not in RESOURCE_SOURCES:
             raise ValueError(f"unknown runtime resource source: {self.source!r}")
+        normalized_gpus = tuple(self.gpu_devices)
+        for device in normalized_gpus:
+            if not isinstance(device, GpuDeviceResources):
+                raise TypeError("gpu_devices entries must be GpuDeviceResources")
+        object.__setattr__(self, "gpu_devices", normalized_gpus)
+
+    def gpu_device(self, accelerator: str) -> GpuDeviceResources | None:
+        target = accelerator.strip().lower()
+        for device in self.gpu_devices:
+            if device.accelerator == target:
+                return device
+        return None
+
+
+def _normalize_device_accelerator(device: str) -> str | None:
+    normalized = device.strip().lower()
+    if normalized in {"mlx", "mps"} or normalized.startswith("mps:"):
+        return "apple:0"
+    if normalized == "cuda":
+        return "cuda:0"
+    if re.fullmatch(r"cuda:\d+", normalized):
+        return normalized
+    if re.fullmatch(r"gpu:\d+", normalized):
+        return f"cuda:{int(normalized.split(':', 1)[1])}"
+    return None
+
+
+@dataclass(frozen=True)
+class PhaseDemand:
+    """Host RAM, VRAM, and framework resource demand for a single pipeline phase."""
+
+    stage: str
+    device: str
+    host_memory_bytes: int
+    vram_bytes: int = 0
+    framework: str = "none"
+    priority: int = 0
+
+    def __post_init__(self) -> None:
+        if not self.stage.strip():
+            raise ValueError("stage must not be empty")
+        if not self.device.strip():
+            raise ValueError("device must not be empty")
+        if self.host_memory_bytes <= 0:
+            raise ValueError("host_memory_bytes must be positive")
+        if self.vram_bytes < 0:
+            raise ValueError("vram_bytes cannot be negative")
+        if self.framework not in PHASE_FRAMEWORKS:
+            choices = ", ".join(sorted(PHASE_FRAMEWORKS))
+            raise ValueError(
+                f"unknown phase framework {self.framework!r}; choose from: {choices}"
+            )
+        if self.is_cpu and self.vram_bytes > 0:
+            raise ValueError("CPU phase cannot request positive vram_bytes")
+
+    @property
+    def accelerator(self) -> str | None:
+        return _normalize_device_accelerator(self.device)
+
+    @property
+    def is_cpu(self) -> bool:
+        return self.device.strip().lower() == "cpu"
+
+    @property
+    def memory_bytes(self) -> int:
+        return self.host_memory_bytes
+
+
+@dataclass(frozen=True)
+class PhaseLease:
+    """An active resource lease granted by GpuScheduler."""
+
+    demand: PhaseDemand
+    cpu_threads: int
+    coscheduled_at_launch: bool
+    concurrent_gpu_leases_at_launch: int
+    free_vram_at_launch: int | None = None
+    exclusive: bool = False
+
+    @property
+    def stage(self) -> str:
+        return self.demand.stage
+
+    @property
+    def accelerator(self) -> str | None:
+        return self.demand.accelerator
+
+    @property
+    def is_cpu(self) -> bool:
+        return self.demand.is_cpu
+
+    @property
+    def framework(self) -> str:
+        return self.demand.framework
+
+    @property
+    def memory_bytes(self) -> int:
+        return self.demand.host_memory_bytes
 
 
 @dataclass(frozen=True)
@@ -245,6 +402,225 @@ def frame_demand(device: str, *, ocr_device: str = "cpu") -> StageDemand:
     )
 
 
+def transcription_phase_demand(
+    model_name: str,
+    *,
+    backend: str,
+    device: str | None = None,
+    priority: int = 100,
+) -> PhaseDemand:
+    """Build a phase-level demand for transcription."""
+
+    stage_demand = transcription_demand(model_name, backend=backend, device=device)
+    effective_device = stage_demand.device
+    accel = _normalize_device_accelerator(effective_device)
+    if backend == "faster-whisper":
+        framework = "ct2"
+        key = "transcription.faster-whisper"
+    elif backend == "mlx":
+        framework = "mlx"
+        key = "transcription.whisper"
+    else:
+        framework = "torch"
+        key = "transcription.whisper"
+    host_mib = PHASE_HOST_MEMORY_MIB[key]
+    if model_name == "large":
+        host_mib = max(host_mib, TRANSCRIPTION_MEMORY_GIB["large"] * 1024 // 2)
+    vram_mib = PHASE_VRAM_MIB[key] if accel is not None and accel.startswith("cuda:") else 0
+    return PhaseDemand(
+        stage="transcription",
+        device=effective_device,
+        host_memory_bytes=host_mib * MIB,
+        vram_bytes=vram_mib * MIB,
+        framework=framework if accel is not None else "torch" if backend == "whisper" else "none",
+        priority=priority,
+    )
+
+
+def diarization_phase_demand(
+    device: str,
+    *,
+    priority: int = 80,
+) -> PhaseDemand:
+    """Build a phase-level demand for speaker diarization."""
+
+    stage_demand = diarization_demand(device)
+    accel = _normalize_device_accelerator(stage_demand.device)
+    vram_mib = (
+        PHASE_VRAM_MIB["diarization"]
+        if accel is not None and accel.startswith("cuda:")
+        else 0
+    )
+    return PhaseDemand(
+        stage="diarization",
+        device=stage_demand.device,
+        host_memory_bytes=PHASE_HOST_MEMORY_MIB["diarization"] * MIB,
+        vram_bytes=vram_mib * MIB,
+        framework="torch",
+        priority=priority,
+    )
+
+
+def frame_phase_demand(
+    phase: str,
+    *,
+    device: str = "cpu",
+    priority: int | None = None,
+) -> PhaseDemand:
+    """Build a phase-level demand for one frame pipeline phase."""
+
+    if phase not in {
+        "frames.decode_and_metrics",
+        "frames.clip_embed",
+        "frames.propose_and_cache",
+        "frames.rescue_ocr",
+        "frames.florence_caption",
+        "frames.dedupe_and_export",
+    }:
+        raise ValueError(f"unknown frame phase: {phase!r}")
+
+    cpu_only = phase in {
+        "frames.decode_and_metrics",
+        "frames.propose_and_cache",
+        "frames.dedupe_and_export",
+    }
+    effective_device = "cpu" if cpu_only else device.strip().lower()
+    accel = _normalize_device_accelerator(effective_device)
+    is_cuda = accel is not None and accel.startswith("cuda:")
+    if cpu_only:
+        framework = "none"
+    elif phase == "frames.rescue_ocr":
+        framework = "paddle" if is_cuda else "none"
+    else:
+        framework = "torch"
+    vram_mib = PHASE_VRAM_MIB[phase] if is_cuda else 0
+    default_priorities = {
+        "frames.decode_and_metrics": 90,
+        "frames.clip_embed": 70,
+        "frames.propose_and_cache": 60,
+        "frames.rescue_ocr": 50,
+        "frames.florence_caption": 40,
+        "frames.dedupe_and_export": 30,
+    }
+    return PhaseDemand(
+        stage=phase,
+        device=effective_device,
+        host_memory_bytes=PHASE_HOST_MEMORY_MIB[phase] * MIB,
+        vram_bytes=vram_mib * MIB,
+        framework=framework,
+        priority=default_priorities[phase] if priority is None else int(priority),
+    )
+
+
+def _visible_cuda_tokens(environ: Mapping[str, str]) -> tuple[str, ...] | None:
+    if "CUDA_VISIBLE_DEVICES" not in environ:
+        return None
+    raw = environ.get("CUDA_VISIBLE_DEVICES", "")
+    tokens = tuple(token.strip() for token in raw.split(",") if token.strip())
+    if not tokens or tokens == ("-1",):
+        return ()
+    return tokens
+
+
+def parse_nvidia_smi_vram_devices(
+    output: str,
+    *,
+    environ: Mapping[str, str] | None = None,
+    source: str = "nvidia-smi",
+) -> tuple[GpuDeviceResources, ...]:
+    """Parse nvidia-smi VRAM CSV rows and apply CUDA_VISIBLE_DEVICES remapping."""
+
+    rows: list[tuple[str, int, int]] = []
+    for raw_row in csv.reader(output.splitlines()):
+        if len(raw_row) != 3:
+            continue
+        physical_index = raw_row[0].strip()
+        if not physical_index.isdigit():
+            continue
+        try:
+            free_mib = float(raw_row[1].strip())
+            total_mib = float(raw_row[2].strip())
+        except ValueError:
+            continue
+        if (
+            not math.isfinite(free_mib)
+            or not math.isfinite(total_mib)
+            or free_mib < 0
+            or total_mib <= 0
+        ):
+            continue
+        total_bytes = int(round(total_mib)) * MIB
+        free_bytes = min(total_bytes, int(round(free_mib)) * MIB)
+        rows.append((physical_index, total_bytes, free_bytes))
+
+    tokens = _visible_cuda_tokens(os.environ if environ is None else environ)
+    if tokens is None:
+        visible_rows = rows
+    elif not tokens:
+        visible_rows = []
+    else:
+        rows_by_index = {row[0]: row for row in rows}
+        visible_rows = []
+        seen_indices: set[str] = set()
+        for token in tokens:
+            if token.startswith("-"):
+                break
+            if not token.isdigit():
+                # Without a UUID column we cannot safely map non-numeric tokens.
+                return ()
+            matched = rows_by_index.get(token)
+            if matched is None:
+                break
+            if matched[0] not in seen_indices:
+                seen_indices.add(matched[0])
+                visible_rows.append(matched)
+
+    return tuple(
+        GpuDeviceResources(
+            accelerator=f"cuda:{logical_index}",
+            total_vram_bytes=total_bytes,
+            free_vram_bytes=free_bytes,
+            source=source,
+        )
+        for logical_index, (_physical_index, total_bytes, free_bytes) in enumerate(
+            visible_rows
+        )
+    )
+
+
+def probe_gpu_vram_resources(
+    *,
+    environ: Mapping[str, str] | None = None,
+    runner: Callable[..., Any] | None = None,
+) -> tuple[GpuDeviceResources, ...]:
+    """Query live NVIDIA GPU VRAM via nvidia-smi without importing Torch."""
+
+    env = os.environ if environ is None else environ
+    tokens = _visible_cuda_tokens(env)
+    if tokens is not None and not tokens:
+        return ()
+    run = subprocess.run if runner is None else runner
+    try:
+        result = run(
+            [
+                "nvidia-smi",
+                "--query-gpu=index,memory.free,memory.total",
+                "--format=csv,noheader,nounits",
+            ],
+            check=True,
+            capture_output=True,
+            text=True,
+            timeout=2.0,
+        )
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return ()
+    return parse_nvidia_smi_vram_devices(
+        result.stdout,
+        environ=env,
+        source="nvidia-smi",
+    )
+
+
 def _linux_available_memory() -> int | None:
     try:
         for line in Path("/proc/meminfo").read_text(encoding="ascii").splitlines():
@@ -413,20 +789,430 @@ def probe_available_memory_bytes() -> int | None:
     return available
 
 
-def probe_runtime_resources() -> RuntimeResources:
+def probe_runtime_resources(*, probe_cuda: bool = True) -> RuntimeResources:
     available_memory_bytes, source = _probe_available_memory()
+    gpu_devices: tuple[GpuDeviceResources, ...] = ()
+    if probe_cuda and sys.platform.startswith("linux"):
+        gpu_devices = probe_gpu_vram_resources()
     return RuntimeResources(
         cpu_count=max(1, os.cpu_count() or 1),
         available_memory_bytes=available_memory_bytes,
         source=source,
+        gpu_devices=gpu_devices,
     )
 
 
-def required_memory_with_headroom(stages: Iterable[StageDemand]) -> int:
+def required_memory_with_headroom(stages: Iterable[Any]) -> int:
     estimated = sum(stage.memory_bytes for stage in stages)
     return (
         estimated * (100 + MEMORY_HEADROOM_PERCENT) + 99
     ) // 100
+
+
+def gpu_vram_safety_margin_bytes(total_vram_bytes: int) -> int:
+    return max(
+        GPU_VRAM_MIN_SAFETY_MARGIN_BYTES,
+        int(total_vram_bytes * GPU_VRAM_SAFETY_MARGIN_RATIO),
+    )
+
+
+def is_cuda_oom_error(exc: BaseException) -> bool:
+    """Detect PyTorch, CTranslate2, or Paddle CUDA OOM errors without importing torch."""
+
+    visited: set[int] = set()
+    current: BaseException | None = exc
+    while current is not None and id(current) not in visited:
+        visited.add(id(current))
+        class_names = {cls.__name__ for cls in type(current).__mro__}
+        if "OutOfMemoryError" in class_names:
+            return True
+        message = str(current).lower()
+        if (
+            "cuda out of memory" in message
+            or "outofmemoryerror" in message
+            or "out of memory" in message
+        ):
+            return True
+        current = current.__cause__ or current.__context__
+    return False
+
+
+def _is_frame_stage_name(stage: str) -> bool:
+    return stage == "frames" or stage.startswith("frames.")
+
+
+def _unallocated_vram_estimate(
+    active_gpu: Sequence[PhaseDemand | PhaseLease],
+    current_free_vram_bytes: int,
+) -> int:
+    reserve = 0
+    for entry in active_gpu:
+        if isinstance(entry, PhaseLease) and entry.free_vram_at_launch is not None:
+            observed_drop = max(0, entry.free_vram_at_launch - current_free_vram_bytes)
+            reserve += max(0, entry.demand.vram_bytes - observed_drop)
+    return reserve
+
+
+def _is_cross_framework_mix(
+    candidate_framework: str,
+    active_gpu: Sequence[PhaseDemand | PhaseLease],
+) -> bool:
+    if candidate_framework == "paddle":
+        return any(entry.framework in {"torch", "ct2"} for entry in active_gpu)
+    if candidate_framework in {"torch", "ct2"}:
+        return any(entry.framework == "paddle" for entry in active_gpu)
+    return False
+
+
+class GpuScheduler:
+    """Phase-level CPU/GPU admission controller with live VRAM guards and OOM retry."""
+
+    def __init__(
+        self,
+        policy: str = "auto",
+        *,
+        resource_probe: Callable[[], RuntimeResources] = probe_runtime_resources,
+        logger: logging.Logger | None = None,
+    ) -> None:
+        if policy not in CONCURRENCY_POLICIES:
+            choices = ", ".join(CONCURRENCY_POLICIES)
+            raise ValueError(
+                f"unknown stage concurrency {policy!r}; choose from: {choices}"
+            )
+        self.policy = policy
+        self.resource_probe = resource_probe
+        self.logger = logger or LOGGER
+        self._lock = threading.Lock()
+        self._condition = threading.Condition(self._lock)
+        self._active_leases: list[PhaseLease] = []
+        self._exclusive_waiters: dict[str, int] = {}
+        self._oom_retry_count = 0
+
+    @property
+    def gpu_oom_serial_retry(self) -> bool:
+        with self._lock:
+            return self._oom_retry_count > 0
+
+    @property
+    def oom_retry_count(self) -> int:
+        with self._lock:
+            return self._oom_retry_count
+
+    def _probe_resources(self, *, needs_cuda: bool) -> RuntimeResources:
+        try:
+            if self.resource_probe is probe_runtime_resources:
+                resources = probe_runtime_resources(probe_cuda=needs_cuda)
+            else:
+                resources = self.resource_probe()
+            if not isinstance(resources, RuntimeResources):
+                raise TypeError("resource probe did not return RuntimeResources")
+            return resources
+        except Exception as exc:
+            self.logger.warning(
+                "Phase resource admission probe failed; falling back to conservative mode: %s: %s",
+                type(exc).__name__,
+                exc,
+            )
+            return RuntimeResources(
+                max(1, os.cpu_count() or 1),
+                None,
+                source="unavailable",
+            )
+
+    def _evaluate_admission(
+        self,
+        demand: PhaseDemand,
+        active: Sequence[PhaseDemand | PhaseLease],
+        resources: RuntimeResources,
+        *,
+        exclusive: bool = False,
+        pending_exclusive_waiters: int = 0,
+    ) -> tuple[bool, str]:
+        if self.policy == "serial" and active:
+            return False, "stage-concurrency=serial allows at most one active phase"
+
+        candidate_accel = demand.accelerator
+        if candidate_accel is not None and not exclusive and pending_exclusive_waiters > 0:
+            return False, f"{candidate_accel} has an exclusive OOM retry waiting"
+
+        if not active:
+            return True, "solo phase admitted"
+
+        if exclusive and candidate_accel is not None:
+            if any(entry.accelerator == candidate_accel for entry in active):
+                return (
+                    False,
+                    f"exclusive retry waiting for {candidate_accel} leases to drain",
+                )
+
+        if candidate_accel is not None and not exclusive:
+            if any(
+                isinstance(entry, PhaseLease)
+                and entry.exclusive
+                and entry.accelerator == candidate_accel
+                for entry in active
+            ):
+                return False, f"{candidate_accel} is held exclusively for OOM retry"
+
+        if candidate_accel == "apple:0":
+            if any(entry.accelerator == "apple:0" for entry in active):
+                return False, "apple:0 accelerator is strictly exclusive"
+
+        required_host_mem = required_memory_with_headroom((*active, demand))
+        available_mem = resources.available_memory_bytes
+        if available_mem is None:
+            return False, "available host memory could not be determined"
+        if required_host_mem > available_mem:
+            return (
+                False,
+                "host memory admission failed: "
+                f"required {required_host_mem} bytes with headroom, "
+                f"available {available_mem} bytes",
+            )
+
+        if demand.is_cpu:
+            cpu_phases = [entry for entry in active if entry.is_cpu] + [demand]
+            if len(cpu_phases) >= 2:
+                if any(_is_frame_stage_name(entry.stage) for entry in cpu_phases):
+                    return False, "CPU frame work cannot overlap another CPU stage"
+                if {entry.stage for entry in cpu_phases} != {
+                    "transcription",
+                    "diarization",
+                }:
+                    return False, "unsupported CPU phase overlap"
+                if resources.cpu_count < 4 and self.policy != "parallel":
+                    return (
+                        False,
+                        "CPU stage overlap requires at least four CPUs "
+                        f"(detected {resources.cpu_count})",
+                    )
+            return True, "CPU phase admitted alongside active phases"
+
+        if candidate_accel is not None and candidate_accel.startswith("cuda:"):
+            active_gpu = [
+                entry for entry in active if entry.accelerator == candidate_accel
+            ]
+            if not active_gpu:
+                return True, f"solo phase on {candidate_accel} admitted"
+            gpu = resources.gpu_device(candidate_accel)
+            if gpu is None or gpu.source == "unavailable":
+                return (
+                    False,
+                    f"live VRAM probe unavailable for {candidate_accel}; "
+                    "falling back to exclusive GPU lock",
+                )
+            if gpu.total_vram_bytes <= GPU_COSCHEDULE_VRAM_FLOOR_BYTES:
+                return (
+                    False,
+                    f"{candidate_accel} has <= 8 GiB VRAM; co-scheduling disabled",
+                )
+            if len(active_gpu) >= GPU_COSCHEDULE_MAX_ACTIVE:
+                return (
+                    False,
+                    f"{candidate_accel} reached maximum concurrent GPU phases "
+                    f"({GPU_COSCHEDULE_MAX_ACTIVE})",
+                )
+            safety_margin = gpu_vram_safety_margin_bytes(gpu.total_vram_bytes)
+            usable_vram = gpu.free_vram_bytes - safety_margin
+            unallocated = _unallocated_vram_estimate(active_gpu, gpu.free_vram_bytes)
+            admitted_vram = demand.vram_bytes + unallocated
+            if usable_vram <= 0 or admitted_vram > usable_vram:
+                return (
+                    False,
+                    f"insufficient live VRAM headroom on {candidate_accel}: "
+                    f"required {admitted_vram} bytes, usable {usable_vram} bytes",
+                )
+            if _is_cross_framework_mix(demand.framework, active_gpu):
+                if admitted_vram * 2 > usable_vram:
+                    return (
+                        False,
+                        "cross-framework allocator guard requires 2x VRAM slack on "
+                        f"{candidate_accel}: required {admitted_vram * 2} bytes, "
+                        f"usable {usable_vram} bytes",
+                    )
+            return True, f"CUDA co-scheduling admitted on {candidate_accel}"
+
+        return True, "phase admitted"
+
+    def can_admit(
+        self,
+        demand: PhaseDemand,
+        *,
+        active: Sequence[PhaseDemand | PhaseLease] | None = None,
+        resources: RuntimeResources | None = None,
+        exclusive: bool = False,
+    ) -> tuple[bool, str]:
+        with self._lock:
+            current_active: Sequence[PhaseDemand | PhaseLease] = (
+                tuple(self._active_leases) if active is None else tuple(active)
+            )
+            pending_exclusive = (
+                self._exclusive_waiters.get(demand.accelerator, 0)
+                if demand.accelerator is not None and active is None
+                else 0
+            )
+        if resources is None:
+            needs_cuda = bool(
+                demand.accelerator and demand.accelerator.startswith("cuda:")
+            )
+            resources = self._probe_resources(needs_cuda=needs_cuda)
+        return self._evaluate_admission(
+            demand,
+            current_active,
+            resources,
+            exclusive=exclusive,
+            pending_exclusive_waiters=pending_exclusive,
+        )
+
+    def acquire_lease(
+        self,
+        demand: PhaseDemand,
+        *,
+        timeout: float | None = None,
+        exclusive: bool = False,
+    ) -> PhaseLease:
+        deadline = None if timeout is None else time.monotonic() + max(0.0, timeout)
+        accelerator = demand.accelerator
+        needs_cuda = bool(accelerator and accelerator.startswith("cuda:"))
+
+        with self._condition:
+            if exclusive and accelerator is not None:
+                self._exclusive_waiters[accelerator] = (
+                    self._exclusive_waiters.get(accelerator, 0) + 1
+                )
+            try:
+                while True:
+                    active_snapshot = tuple(self._active_leases)
+                    self._condition.release()
+                    try:
+                        resources = self._probe_resources(needs_cuda=needs_cuda)
+                    finally:
+                        self._condition.acquire()
+
+                    if tuple(self._active_leases) != active_snapshot:
+                        continue
+                    pending_exclusive = (
+                        0
+                        if exclusive or accelerator is None
+                        else self._exclusive_waiters.get(accelerator, 0)
+                    )
+                    admitted, reason = self._evaluate_admission(
+                        demand,
+                        self._active_leases,
+                        resources,
+                        exclusive=exclusive,
+                        pending_exclusive_waiters=pending_exclusive,
+                    )
+                    if admitted:
+                        active_gpu_count = sum(
+                            1
+                            for entry in self._active_leases
+                            if accelerator is not None
+                            and entry.accelerator == accelerator
+                        )
+                        gpu_info = (
+                            resources.gpu_device(accelerator)
+                            if accelerator is not None
+                            else None
+                        )
+                        cpu_slots = max(
+                            1,
+                            sum(1 for entry in self._active_leases if entry.is_cpu)
+                            + (1 if demand.is_cpu else 0),
+                        )
+                        total_slots = max(cpu_slots, len(self._active_leases) + 1)
+                        cpu_threads = max(1, resources.cpu_count // total_slots)
+                        lease = PhaseLease(
+                            demand=demand,
+                            cpu_threads=cpu_threads,
+                            coscheduled_at_launch=active_gpu_count > 0,
+                            concurrent_gpu_leases_at_launch=active_gpu_count,
+                            free_vram_at_launch=(
+                                gpu_info.free_vram_bytes if gpu_info is not None else None
+                            ),
+                            exclusive=exclusive,
+                        )
+                        self._active_leases.append(lease)
+                        self.logger.info(
+                            "Phase lease acquired: stage=%s device=%s coscheduled=%s reason=%s",
+                            demand.stage,
+                            demand.device,
+                            lease.coscheduled_at_launch,
+                            reason,
+                        )
+                        return lease
+
+                    if deadline is not None:
+                        remaining = deadline - time.monotonic()
+                        if remaining <= 0:
+                            raise TimeoutError(
+                                f"timed out waiting to admit phase {demand.stage!r}: {reason}"
+                            )
+                        self._condition.wait(timeout=min(remaining, 0.25))
+                    else:
+                        self._condition.wait(timeout=0.25)
+            finally:
+                if exclusive and accelerator is not None:
+                    remaining_waiters = self._exclusive_waiters.get(accelerator, 1) - 1
+                    if remaining_waiters <= 0:
+                        self._exclusive_waiters.pop(accelerator, None)
+                    else:
+                        self._exclusive_waiters[accelerator] = remaining_waiters
+                    self._condition.notify_all()
+
+    def release_lease(self, lease: PhaseLease) -> None:
+        with self._condition:
+            for index, active in enumerate(self._active_leases):
+                if active is lease:
+                    self._active_leases.pop(index)
+                    break
+            self._condition.notify_all()
+
+    def run_phase(
+        self,
+        demand: PhaseDemand,
+        fn: Callable[[PhaseLease], Any],
+        *,
+        cleanup_on_oom: Callable[[], None] | None = None,
+    ) -> Any:
+        """Execute a phase under a lease, retrying once serially if co-scheduled CUDA OOM occurs."""
+
+        lease = self.acquire_lease(demand)
+        try:
+            return fn(lease)
+        except BaseException as exc:
+            should_retry_serially = (
+                is_cuda_oom_error(exc)
+                and lease.coscheduled_at_launch
+                and demand.accelerator is not None
+                and demand.accelerator.startswith("cuda:")
+            )
+            if not should_retry_serially:
+                raise
+            self.release_lease(lease)
+            lease = None
+            if cleanup_on_oom is not None:
+                try:
+                    cleanup_on_oom()
+                except Exception:
+                    pass
+            with self._lock:
+                self._oom_retry_count += 1
+            self.logger.warning(
+                "CUDA OOM during co-scheduled phase %s on %s; waiting for active GPU leases "
+                "to drain before retrying once serially: %s",
+                demand.stage,
+                demand.accelerator,
+                exc,
+            )
+            retry_lease = self.acquire_lease(demand, exclusive=True)
+            try:
+                return fn(retry_lease)
+            finally:
+                self.release_lease(retry_lease)
+        finally:
+            if lease is not None:
+                self.release_lease(lease)
 
 
 def _shared_accelerator(stages: Sequence[StageDemand]) -> str | None:
@@ -466,7 +1252,10 @@ class StageScheduler:
 
         probe_warning: str | None = None
         try:
-            resources = self.resource_probe()
+            if self.resource_probe is probe_runtime_resources:
+                resources = probe_runtime_resources(probe_cuda=False)
+            else:
+                resources = self.resource_probe()
             if not isinstance(resources, RuntimeResources):
                 raise TypeError("resource probe did not return RuntimeResources")
         except Exception as exc:
@@ -613,6 +1402,9 @@ def configure_worker_thread_budget(cpu_threads: int | None, *, torch_threads: bo
 
 
 def _handle_is_running(handle: Any) -> bool:
+    is_running = getattr(handle, "is_running", None)
+    if callable(is_running):
+        return bool(is_running())
     process = handle.process
     return process.pid is not None and process.is_alive()
 

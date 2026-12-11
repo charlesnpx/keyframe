@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import inspect
 import math
+import threading
 import time
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass
@@ -13,15 +15,19 @@ from keyframe import transcript
 from keyframe.output_session import OutputSessionError
 from keyframe.stage_scheduler import (
     ActiveStage,
+    GpuScheduler,
     ScheduleDecision,
     StageScheduler,
     complete_transcription_with_auto_fallback,
     configure_worker_thread_budget,
     diarization_demand,
+    diarization_phase_demand,
     frame_demand,
+    frame_phase_demand,
     transcription_demand,
+    transcription_phase_demand,
 )
-from keyframe.stage_supervisor import StageWorkerError
+from keyframe.stage_supervisor import CancellableStageHandle, StageWorkerError
 from keyframe.transcript_cli import (
     TranscriptPreflight,
     TranscriptRunResult,
@@ -56,6 +62,8 @@ class StageInterval:
             "diarization_retry",
             "diarization",
             "frames",
+            "frames_cpu",
+            "frames_gpu",
         }:
             raise ValueError(f"unknown pipeline stage: {self.stage!r}")
         if self.launch_wave not in {"initial", "post-transcription"}:
@@ -96,6 +104,7 @@ class PipelineEvidence:
     """Reliable launch topology independent of lossy progress output."""
 
     intervals: tuple[StageInterval, ...]
+    gpu_oom_serial_retry: bool = False
 
     def interval(self, stage: str) -> StageInterval | None:
         matches = tuple(item for item in self.intervals if item.stage == stage)
@@ -112,12 +121,18 @@ class _PipelineEvidenceBuilder:
         "transcription": 0,
         "diarization_retry": 1,
         "diarization": 2,
-        "frames": 3,
+        "frames_cpu": 3,
+        "frames_gpu": 4,
+        "frames": 5,
     }
 
     def __init__(self) -> None:
         self._open: dict[str, tuple[str, float]] = {}
         self._closed: dict[str, StageInterval] = {}
+        self._gpu_oom_serial_retry: bool = False
+
+    def record_gpu_oom_serial_retry(self) -> None:
+        self._gpu_oom_serial_retry = True
 
     def start(self, stage: str, launch_wave: str, started_at: float) -> None:
         if stage in self._open or stage in self._closed:
@@ -167,7 +182,10 @@ class _PipelineEvidenceBuilder:
                 key=lambda item: self._ORDER[item.stage],
             )
         )
-        return PipelineEvidence(intervals)
+        return PipelineEvidence(
+            intervals,
+            gpu_oom_serial_retry=self._gpu_oom_serial_retry,
+        )
 
 
 @dataclass(frozen=True)
@@ -252,6 +270,218 @@ def _attach_pipeline_evidence(
         error.add_note(f"pipeline evidence: {evidence.to_dict()!r}")
 
 
+def _callable_accepts_positional_arg(fn: Callable[..., Any]) -> bool:
+    try:
+        signature = inspect.signature(fn)
+    except (TypeError, ValueError):
+        return False
+    for param in signature.parameters.values():
+        if param.kind in (
+            inspect.Parameter.POSITIONAL_ONLY,
+            inspect.Parameter.POSITIONAL_OR_KEYWORD,
+            inspect.Parameter.VAR_POSITIONAL,
+        ):
+            return True
+    return False
+
+
+def _callable_accepts_kwarg(fn: Callable[..., Any], name: str) -> bool:
+    try:
+        signature = inspect.signature(fn)
+    except (TypeError, ValueError):
+        return False
+    for param in signature.parameters.values():
+        if param.kind == inspect.Parameter.VAR_KEYWORD:
+            return True
+        if param.name == name and param.kind in (
+            inspect.Parameter.POSITIONAL_OR_KEYWORD,
+            inspect.Parameter.KEYWORD_ONLY,
+        ):
+            return True
+    return False
+
+
+def _critical_path_for_split_frames(
+    transcription_interval: StageInterval,
+    frames_cpu: StageInterval | None,
+    frames_gpu: StageInterval | None,
+    diarization_interval: StageInterval | None,
+    *,
+    retry_interval: StageInterval | None = None,
+    fallback_waited_for_diarization: bool,
+) -> str:
+    if transcription_interval.launch_wave != "initial":
+        raise RuntimeError("transcription must belong to the initial launch wave")
+    if frames_gpu is not None:
+        if frames_gpu.launch_wave != "post-transcription":
+            raise RuntimeError("frames_gpu must belong to the post-transcription launch wave")
+        if transcription_interval.ended_at > frames_gpu.started_at:
+            raise RuntimeError("frames_gpu started before transcription completed")
+    if frames_cpu is not None and frames_cpu.launch_wave == "post-transcription":
+        if transcription_interval.ended_at > frames_cpu.started_at:
+            raise RuntimeError("post-transcription frames_cpu started before transcription completed")
+
+    if retry_interval is not None:
+        if retry_interval.outcome != "failed":
+            raise RuntimeError(
+                "automatic MPS retry evidence must describe a failed attempt"
+            )
+        if fallback_waited_for_diarization:
+            raise RuntimeError(
+                "MLX fallback wait evidence cannot also contain an MPS "
+                "diarization retry"
+            )
+        if retry_interval.launch_wave == "initial":
+            if retry_interval.started_at > transcription_interval.ended_at:
+                raise RuntimeError(
+                    "initial-wave MPS attempt started after transcription completed"
+                )
+            retry_barrier = max(
+                transcription_interval.ended_at,
+                retry_interval.ended_at,
+            )
+        else:
+            if retry_interval.started_at < transcription_interval.ended_at:
+                raise RuntimeError(
+                    "post-transcription MPS attempt started before transcription "
+                    "completed"
+                )
+            retry_barrier = retry_interval.ended_at
+        if diarization_interval is not None:
+            if diarization_interval.launch_wave != "post-transcription":
+                raise RuntimeError("CPU diarization retry has an invalid launch wave")
+            if diarization_interval.started_at < retry_barrier:
+                raise RuntimeError(
+                    "CPU diarization retry started before the MPS attempt settled"
+                )
+
+        no_active_diarization = (
+            diarization_interval is None
+            or diarization_interval.outcome == "cancelled"
+        )
+        if frames_cpu is not None and frames_cpu.launch_wave == "initial":
+            prefix = (
+                "max(T, R, F_cpu)"
+                if retry_interval.launch_wave == "initial"
+                else "max(T, F_cpu) + R"
+            )
+            if frames_gpu is None:
+                if no_active_diarization:
+                    return f"{prefix} + M + E"
+                return f"{prefix} + D + M + E"
+            if frames_gpu.started_at < retry_barrier:
+                if not retry_interval.overlaps(frames_gpu):
+                    raise RuntimeError(
+                        "frames_gpu started before the failed MPS attempt without overlap"
+                    )
+                if (
+                    not no_active_diarization
+                    and diarization_interval is not None
+                    and diarization_interval.started_at < frames_gpu.ended_at
+                ):
+                    raise RuntimeError(
+                        "late CPU diarization retry started before frame work settled"
+                    )
+                late_prefix = (
+                    "max(max(T, F_cpu) + F_gpu, R)"
+                    if retry_interval.launch_wave == "initial"
+                    else "max(T, F_cpu) + max(R, F_gpu)"
+                )
+                if no_active_diarization:
+                    return f"{late_prefix} + M + E"
+                return f"{late_prefix} + D + M + E"
+            if no_active_diarization:
+                return f"{prefix} + F_gpu + M + E"
+            assert diarization_interval is not None
+            if diarization_interval.overlaps(frames_gpu):
+                return f"{prefix} + max(D, F_gpu) + M + E"
+            return f"{prefix} + D + F_gpu + M + E"
+
+        frame_expr = (
+            "F_cpu + F_gpu"
+            if frames_cpu is not None and frames_gpu is not None
+            else "F_cpu"
+            if frames_cpu is not None
+            else "F_gpu"
+        )
+        post_intervals = tuple(
+            interval for interval in (frames_cpu, frames_gpu) if interval is not None
+        )
+        frame_started_at = min(interval.started_at for interval in post_intervals)
+        frame_ended_at = max(interval.ended_at for interval in post_intervals)
+        if frame_started_at < retry_barrier:
+            if not any(retry_interval.overlaps(interval) for interval in post_intervals):
+                raise RuntimeError(
+                    "frames started before the failed MPS attempt without overlap"
+                )
+            if (
+                not no_active_diarization
+                and diarization_interval is not None
+                and diarization_interval.started_at < frame_ended_at
+            ):
+                raise RuntimeError(
+                    "late CPU diarization retry started before frame work settled"
+                )
+            late_prefix = (
+                f"max(T + {frame_expr}, R)"
+                if retry_interval.launch_wave == "initial"
+                else f"T + max(R, {frame_expr})"
+            )
+            if no_active_diarization:
+                return f"{late_prefix} + M + E"
+            return f"{late_prefix} + D + M + E"
+        prefix = "max(T, R)" if retry_interval.launch_wave == "initial" else "T + R"
+        if no_active_diarization:
+            return f"{prefix} + {frame_expr} + M + E"
+        assert diarization_interval is not None
+        if any(diarization_interval.overlaps(interval) for interval in post_intervals):
+            return f"{prefix} + max(D, {frame_expr}) + M + E"
+        return f"{prefix} + D + {frame_expr} + M + E"
+
+    no_diarization = (
+        diarization_interval is None
+        or diarization_interval.outcome == "cancelled"
+        or fallback_waited_for_diarization
+    )
+    if frames_cpu is not None and frames_cpu.launch_wave == "initial":
+        if no_diarization:
+            return "max(T, F_cpu) + F_gpu + M + E" if frames_gpu is not None else "max(T, F_cpu) + M + E"
+        assert diarization_interval is not None
+        if diarization_interval.launch_wave == "initial":
+            if frames_gpu is None:
+                return "max(T, D, F_cpu) + M + E"
+            if diarization_interval.overlaps(frames_gpu):
+                return "max(max(T, F_cpu) + F_gpu, D) + M + E"
+            return "max(T, D, F_cpu) + F_gpu + M + E"
+        if frames_gpu is None:
+            return "max(T, F_cpu) + D + M + E"
+        if diarization_interval.overlaps(frames_gpu):
+            return "max(T, F_cpu) + max(D, F_gpu) + M + E"
+        return "max(T, F_cpu) + D + F_gpu + M + E"
+
+    frame_expr = (
+        "F_cpu + F_gpu"
+        if frames_cpu is not None and frames_gpu is not None
+        else "F_cpu"
+        if frames_cpu is not None
+        else "F_gpu"
+    )
+    if no_diarization:
+        return f"T + {frame_expr} + M + E"
+    assert diarization_interval is not None
+    overlaps = (
+        (frames_cpu is not None and diarization_interval.overlaps(frames_cpu))
+        or (frames_gpu is not None and diarization_interval.overlaps(frames_gpu))
+    )
+    if diarization_interval.launch_wave == "initial":
+        if overlaps:
+            return f"max(T + {frame_expr}, D) + M + E"
+        return f"max(T, D) + {frame_expr} + M + E"
+    if overlaps:
+        return f"T + max(D, {frame_expr}) + M + E"
+    return f"T + D + {frame_expr} + M + E"
+
+
 def critical_path_from_pipeline_evidence(
     evidence: PipelineEvidence,
     *,
@@ -259,8 +489,21 @@ def critical_path_from_pipeline_evidence(
 ) -> str:
     transcription_interval = evidence.interval("transcription")
     frame_interval = evidence.interval("frames")
+    frames_cpu = evidence.interval("frames_cpu")
+    frames_gpu = evidence.interval("frames_gpu")
     diarization_interval = evidence.interval("diarization")
     retry_interval = evidence.interval("diarization_retry")
+    if frames_cpu is not None or frames_gpu is not None:
+        if transcription_interval is None:
+            raise RuntimeError("completed pipeline evidence is missing required stages")
+        return _critical_path_for_split_frames(
+            transcription_interval,
+            frames_cpu,
+            frames_gpu,
+            diarization_interval,
+            retry_interval=retry_interval,
+            fallback_waited_for_diarization=fallback_waited_for_diarization,
+        )
     if transcription_interval is None or frame_interval is None:
         raise RuntimeError("completed pipeline evidence is missing required stages")
     if transcription_interval.launch_wave != "initial":
@@ -384,10 +627,12 @@ def run_supervised_full_pipeline(
     preflight: TranscriptPreflight,
     *,
     supervisor: Any,
-    frame_runner: Callable[[], Any],
+    frame_runner: Callable[..., Any],
+    frame_decode_runner: Callable[..., Any] | None = None,
     frame_device: str | None = None,
     ocr_device: str = "cpu",
     scheduler: StageScheduler | None = None,
+    gpu_scheduler: GpuScheduler | None = None,
     fallback_runner: Callable[..., Any] | None = None,
     clock: Callable[[], float] | None = None,
 ) -> FullPipelineRunResult:
@@ -425,6 +670,42 @@ def run_supervised_full_pipeline(
     _print_preflight(preflight)
     _print_schedule(initial_schedule)
 
+    effective_gpu_scheduler = (
+        gpu_scheduler
+        if gpu_scheduler is not None
+        else GpuScheduler(
+            scheduler.policy,
+            resource_probe=scheduler.resource_probe,
+        )
+        if frame_decode_runner is not None
+        else None
+    )
+    overlap_frame_decode_at_t0 = False
+    if (
+        frame_decode_runner is not None
+        and effective_gpu_scheduler is not None
+        and scheduler.policy != "serial"
+        and not preflight.runtime_platform.supports_mlx_whisper
+        and transcription_stage.accelerator is not None
+        and transcription_stage.accelerator.startswith("cuda:")
+    ):
+        initial_active_phases = [
+            transcription_phase_demand(
+                config.model_name,
+                backend=preflight.effective_backend,
+                device=preflight.transcription_device,
+            )
+        ]
+        if initial_schedule.parallel and diarization_stage is not None:
+            initial_active_phases.append(
+                diarization_phase_demand(diarization_stage.device)
+            )
+        overlap_frame_decode_at_t0, _reason = effective_gpu_scheduler.can_admit(
+            frame_phase_demand("frames.decode_and_metrics"),
+            active=initial_active_phases,
+            resources=initial_schedule.resources,
+        )
+
     if supervisor is None or supervisor.public is None:
         raise RuntimeError("stage supervisor did not initialize public paths")
     if Path(supervisor.output_dir).resolve() != output_dir.resolve():
@@ -443,6 +724,90 @@ def run_supervised_full_pipeline(
     diarization_attempted_devices: list[str] = []
     diarization_fallback_used = False
     diarization_fallback_schedule: ScheduleDecision | None = None
+    frame_decode_handle: Any = None
+    frame_decode_started: float | None = None
+    frame_decode_settled = False
+    frame_decode_managed_by_supervisor = False
+
+    def _cleanup_decoded_payload(payload: Any | None) -> None:
+        if payload is not None:
+            cleanup_fn = getattr(payload, "cleanup", None)
+            if callable(cleanup_fn):
+                cleanup_fn()
+
+    def start_frame_decode_worker() -> Any:
+        nonlocal frame_decode_handle, frame_decode_started, frame_decode_managed_by_supervisor
+        assert frame_decode_runner is not None
+        accepts_cancel = _callable_accepts_positional_arg(frame_decode_runner)
+
+        def _operation(cancel_event: threading.Event) -> Any:
+            if accepts_cancel:
+                return frame_decode_runner(cancel_event)
+            return frame_decode_runner()
+
+        frame_decode_started = clock()
+        evidence_builder.start("frames_cpu", "initial", frame_decode_started)
+        start_fn = getattr(supervisor, "start_frame_decode", None)
+        if callable(start_fn):
+            frame_decode_managed_by_supervisor = True
+            frame_decode_handle = start_fn(
+                _operation,
+                cleanup=_cleanup_decoded_payload,
+            )
+        else:
+            frame_decode_managed_by_supervisor = False
+            handle = CancellableStageHandle(
+                stage="frames.decode_and_metrics",
+                operation=_operation,
+                cleanup=_cleanup_decoded_payload,
+            )
+            handle.start()
+            frame_decode_handle = handle
+        return frame_decode_handle
+
+    def _frame_decode_end_time() -> float:
+        assert frame_decode_started is not None
+        if frame_decode_handle is not None and clock is time.monotonic:
+            recorded = _handle_ended_at(frame_decode_handle)
+            if recorded is not None:
+                return max(frame_decode_started, recorded)
+        return max(frame_decode_started, clock())
+
+    def cancel_frame_decode_after_error(
+        error: BaseException,
+        *,
+        context: str,
+    ) -> None:
+        nonlocal frame_decode_settled
+        if frame_decode_started is None or frame_decode_settled:
+            return
+        if frame_decode_handle is None:
+            frame_decode_settled = True
+            interval = evidence_builder.finish(
+                "frames_cpu",
+                max(frame_decode_started, clock()),
+                "failed",
+            )
+            timings["frames_cpu"] = interval.duration_seconds
+            return
+        try:
+            if frame_decode_managed_by_supervisor:
+                supervisor.cancel(frame_decode_handle)
+            else:
+                frame_decode_handle.cancel()
+        except BaseException as cancel_error:
+            error.add_note(
+                f"failed to cancel frames.decode_and_metrics {context}: "
+                f"{type(cancel_error).__name__}: {cancel_error}"
+            )
+        finally:
+            frame_decode_settled = True
+            interval = evidence_builder.finish(
+                "frames_cpu",
+                _frame_decode_end_time(),
+                "cancelled",
+            )
+            timings["frames_cpu"] = interval.duration_seconds
 
     def start_diarization(
         decision: ScheduleDecision,
@@ -590,6 +955,8 @@ def run_supervised_full_pipeline(
         )
         if initial_schedule.parallel and diarization_stage is not None:
             start_diarization(initial_schedule, "initial")
+        if overlap_frame_decode_at_t0:
+            start_frame_decode_worker()
     except BaseException as exc:
         transcription_outcome = "failed"
         if transcription_handle is not None:
@@ -608,6 +975,10 @@ def run_supervised_full_pipeline(
         )
         timings["transcription"] = transcription_interval.duration_seconds
         cancel_diarization_after_error(
+            exc,
+            context="after worker launch failure",
+        )
+        cancel_frame_decode_after_error(
             exc,
             context="after worker launch failure",
         )
@@ -656,6 +1027,10 @@ def run_supervised_full_pipeline(
                 exc,
                 context="after transcription failure",
             )
+        cancel_frame_decode_after_error(
+            exc,
+            context="after transcription failure",
+        )
         supervisor.public.diarization.unlink(missing_ok=True)
         _attach_pipeline_evidence(exc, evidence_builder.snapshot())
         raise
@@ -686,100 +1061,243 @@ def run_supervised_full_pipeline(
         or preflight.effective_backend
     )
 
-    if not segments:
-        if diarization_handle is not None:
-            if _handle_is_running(diarization_handle):
-                supervisor.cancel(diarization_handle)
-                diarization_settled = True
-                finish_diarization("cancelled")
-            else:
-                settle_diarization(allow_fallback=False)
-            supervisor.public.diarization.unlink(missing_ok=True)
-        diarization_stage = None
-    elif preflight.missing_hf_token:
-        transcript._print_missing_hf_token_warning()
+    try:
+        if not segments:
+            if diarization_handle is not None:
+                if _handle_is_running(diarization_handle):
+                    supervisor.cancel(diarization_handle)
+                    diarization_settled = True
+                    finish_diarization("cancelled")
+                else:
+                    settle_diarization(allow_fallback=False)
+                supervisor.public.diarization.unlink(missing_ok=True)
+            diarization_stage = None
+        elif preflight.missing_hf_token:
+            transcript._print_missing_hf_token_warning()
 
-    frame_schedule: ScheduleDecision
-    diarization_runs_with_frames = False
-    if diarization_stage is None:
-        frame_schedule = scheduler.decide((frame_stage,))
-    elif diarization_handle is None:
-        frame_schedule = scheduler.decide((diarization_stage, frame_stage))
-        diarization_runs_with_frames = frame_schedule.parallel
-    elif _handle_is_running(diarization_handle):
-        frame_schedule = scheduler.decide((diarization_stage, frame_stage))
-        diarization_runs_with_frames = frame_schedule.parallel
-    else:
-        settle_diarization()
-        frame_schedule = scheduler.decide((frame_stage,))
-    print("Frame-stage admission after transcription:")
-    _print_schedule(frame_schedule)
-
-    if (
-        diarization_stage is not None
-        and diarization_handle is None
-        and not diarization_retry_pending
-    ):
-        start_diarization(frame_schedule, "post-transcription")
-    if (
-        diarization_handle is not None
-        and not diarization_settled
-        and not diarization_runs_with_frames
-    ):
-        settle_diarization()
-
-    if diarization_retry_pending:
-        if diarization_stage is None or diarization_stage.device != "cpu":
-            raise RuntimeError("automatic diarization retry did not select CPU")
-        frame_schedule = scheduler.decide((diarization_stage, frame_stage))
-        diarization_fallback_schedule = frame_schedule
-        diarization_runs_with_frames = frame_schedule.parallel
-        print("CPU diarization fallback admission after failed MPS attempt:")
+        frame_schedule: ScheduleDecision
+        diarization_runs_with_frames = False
+        if diarization_stage is None:
+            frame_schedule = scheduler.decide((frame_stage,))
+        elif diarization_handle is None:
+            frame_schedule = scheduler.decide((diarization_stage, frame_stage))
+            diarization_runs_with_frames = frame_schedule.parallel
+        elif _handle_is_running(diarization_handle):
+            frame_schedule = scheduler.decide((diarization_stage, frame_stage))
+            diarization_runs_with_frames = frame_schedule.parallel
+        else:
+            settle_diarization()
+            frame_schedule = scheduler.decide((frame_stage,))
+        print("Frame-stage admission after transcription:")
         _print_schedule(frame_schedule)
-        start_diarization(frame_schedule, "post-transcription")
-        if not diarization_runs_with_frames:
+
+        if (
+            diarization_stage is not None
+            and diarization_handle is None
+            and not diarization_retry_pending
+        ):
+            start_diarization(frame_schedule, "post-transcription")
+        if (
+            diarization_handle is not None
+            and not diarization_settled
+            and not diarization_runs_with_frames
+        ):
             settle_diarization()
 
-    frame_generation = None
-    frame_error: BaseException | None = None
-    frame_started = clock()
-    evidence_builder.start("frames", "post-transcription", frame_started)
-    frame_outcome = "completed"
-    try:
-        try:
-            configure_worker_thread_budget(
-                frame_schedule.cpu_threads_for("frames"),
-                torch_threads=True,
-            )
-            frame_generation = frame_runner()
-        except SystemExit as exc:
-            if exc.code in (None, 0):
-                frame_outcome = "cancelled"
-                raise
-            frame_outcome = "failed"
-            frame_error = exc
-        except Exception as exc:
-            frame_outcome = "failed"
-            frame_error = exc
-        except BaseException:
-            frame_outcome = "cancelled"
-            raise
-        finally:
-            frame_ended = clock()
-            frame_interval = evidence_builder.finish(
-                "frames",
-                frame_ended,
-                frame_outcome,
-            )
-            timings["frames"] = frame_interval.duration_seconds
+        if diarization_retry_pending:
+            if diarization_stage is None or diarization_stage.device != "cpu":
+                raise RuntimeError("automatic diarization retry did not select CPU")
+            frame_schedule = scheduler.decide((diarization_stage, frame_stage))
+            diarization_fallback_schedule = frame_schedule
+            diarization_runs_with_frames = frame_schedule.parallel
+            print("CPU diarization fallback admission after failed MPS attempt:")
+            _print_schedule(frame_schedule)
+            start_diarization(frame_schedule, "post-transcription")
+            if not diarization_runs_with_frames:
+                settle_diarization()
     except BaseException as exc:
+        cancel_frame_decode_after_error(
+            exc,
+            context="after post-transcription failure",
+        )
         cancel_diarization_after_error(
             exc,
-            context="after parent interruption",
+            context="after post-transcription failure",
         )
         supervisor.public.diarization.unlink(missing_ok=True)
         _attach_pipeline_evidence(exc, evidence_builder.snapshot())
         raise
+
+    frame_generation = None
+    frame_error: BaseException | None = None
+
+    def _invoke_frame_runner(
+        *,
+        decoded: Any = None,
+        has_decoded: bool = False,
+    ) -> Any:
+        runner_kwargs: dict[str, Any] = {}
+        if (
+            effective_gpu_scheduler is not None
+            and _callable_accepts_kwarg(frame_runner, "gpu_scheduler")
+        ):
+            runner_kwargs["gpu_scheduler"] = effective_gpu_scheduler
+        if has_decoded and _callable_accepts_positional_arg(frame_runner):
+            return frame_runner(decoded, **runner_kwargs)
+        return frame_runner(**runner_kwargs)
+
+    if frame_decode_runner is None:
+        frame_started = clock()
+        evidence_builder.start("frames", "post-transcription", frame_started)
+        frame_outcome = "completed"
+        try:
+            try:
+                configure_worker_thread_budget(
+                    frame_schedule.cpu_threads_for("frames"),
+                    torch_threads=True,
+                )
+                frame_generation = _invoke_frame_runner(has_decoded=False)
+            except SystemExit as exc:
+                if exc.code in (None, 0):
+                    frame_outcome = "cancelled"
+                    raise
+                frame_outcome = "failed"
+                frame_error = exc
+            except Exception as exc:
+                frame_outcome = "failed"
+                frame_error = exc
+            except BaseException:
+                frame_outcome = "cancelled"
+                raise
+            finally:
+                frame_ended = clock()
+                frame_interval = evidence_builder.finish(
+                    "frames",
+                    frame_ended,
+                    frame_outcome,
+                )
+                timings["frames"] = frame_interval.duration_seconds
+        except BaseException as exc:
+            cancel_diarization_after_error(
+                exc,
+                context="after parent interruption",
+            )
+            supervisor.public.diarization.unlink(missing_ok=True)
+            _attach_pipeline_evidence(exc, evidence_builder.snapshot())
+            raise
+    else:
+        decoded_frames: Any = None
+        try:
+            if frame_decode_handle is not None:
+                decode_outcome = "completed"
+                try:
+                    decoded_frames = frame_decode_handle.wait()
+                except SystemExit as exc:
+                    if exc.code in (None, 0):
+                        decode_outcome = "cancelled"
+                        raise
+                    decode_outcome = "failed"
+                    frame_error = exc
+                except Exception as exc:
+                    decode_outcome = "failed"
+                    frame_error = exc
+                except BaseException:
+                    decode_outcome = "cancelled"
+                    raise
+                finally:
+                    if decode_outcome == "cancelled":
+                        if frame_decode_managed_by_supervisor:
+                            supervisor.cancel(frame_decode_handle)
+                        else:
+                            frame_decode_handle.cancel()
+                    frame_decode_settled = True
+                    decode_interval = evidence_builder.finish(
+                        "frames_cpu",
+                        _frame_decode_end_time(),
+                        decode_outcome,
+                    )
+                    timings["frames_cpu"] = decode_interval.duration_seconds
+            else:
+                frame_decode_started = clock()
+                evidence_builder.start("frames_cpu", "post-transcription", frame_decode_started)
+                decode_outcome = "completed"
+                accepts_cancel = _callable_accepts_positional_arg(frame_decode_runner)
+                local_cancel = threading.Event()
+                try:
+                    decoded_frames = (
+                        frame_decode_runner(local_cancel)
+                        if accepts_cancel
+                        else frame_decode_runner()
+                    )
+                except SystemExit as exc:
+                    if exc.code in (None, 0):
+                        decode_outcome = "cancelled"
+                        raise
+                    decode_outcome = "failed"
+                    frame_error = exc
+                except Exception as exc:
+                    decode_outcome = "failed"
+                    frame_error = exc
+                except BaseException:
+                    local_cancel.set()
+                    decode_outcome = "cancelled"
+                    raise
+                finally:
+                    frame_decode_settled = True
+                    decode_interval = evidence_builder.finish(
+                        "frames_cpu",
+                        max(frame_decode_started, clock()),
+                        decode_outcome,
+                    )
+                    timings["frames_cpu"] = decode_interval.duration_seconds
+
+            if frame_error is None:
+                frame_gpu_started = clock()
+                evidence_builder.start("frames_gpu", "post-transcription", frame_gpu_started)
+                frame_gpu_outcome = "completed"
+                try:
+                    configure_worker_thread_budget(
+                        frame_schedule.cpu_threads_for("frames"),
+                        torch_threads=True,
+                    )
+                    frame_generation = _invoke_frame_runner(
+                        decoded=decoded_frames,
+                        has_decoded=True,
+                    )
+                except SystemExit as exc:
+                    if exc.code in (None, 0):
+                        frame_gpu_outcome = "cancelled"
+                        raise
+                    frame_gpu_outcome = "failed"
+                    frame_error = exc
+                except Exception as exc:
+                    frame_gpu_outcome = "failed"
+                    frame_error = exc
+                except BaseException:
+                    frame_gpu_outcome = "cancelled"
+                    raise
+                finally:
+                    _cleanup_decoded_payload(decoded_frames)
+                    frame_gpu_ended = max(frame_gpu_started, clock())
+                    frame_gpu_interval = evidence_builder.finish(
+                        "frames_gpu",
+                        frame_gpu_ended,
+                        frame_gpu_outcome,
+                    )
+                    timings["frames_gpu"] = frame_gpu_interval.duration_seconds
+        except BaseException as exc:
+            _cleanup_decoded_payload(decoded_frames)
+            cancel_frame_decode_after_error(
+                exc,
+                context="after parent interruption",
+            )
+            cancel_diarization_after_error(
+                exc,
+                context="after parent interruption",
+            )
+            supervisor.public.diarization.unlink(missing_ok=True)
+            _attach_pipeline_evidence(exc, evidence_builder.snapshot())
+            raise
 
     if diarization_handle is not None and not diarization_settled:
         settle_diarization()
@@ -795,6 +1313,9 @@ def run_supervised_full_pipeline(
             "post-transcription",
         )
         settle_diarization()
+
+    if effective_gpu_scheduler is not None and effective_gpu_scheduler.gpu_oom_serial_retry:
+        evidence_builder.record_gpu_oom_serial_retry()
 
     pipeline_evidence = evidence_builder.snapshot()
     critical_path = critical_path_from_pipeline_evidence(

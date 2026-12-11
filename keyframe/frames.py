@@ -222,16 +222,29 @@ def _paddle_ocr_constructor(device):
 class ManagedPaddleOCR:
     """Own one explicit PaddleOCR device and one first-use GPU fallback."""
 
-    def __init__(self, device="cpu", runtime_selection=None, constructor=None):
+    def __init__(
+        self,
+        device="cpu",
+        runtime_selection=None,
+        constructor=None,
+        *,
+        propagate_cuda_oom=False,
+    ):
         self.device = str(device or "cpu")
         self.runtime_selection = runtime_selection
         self._constructor = constructor or _paddle_ocr_constructor
+        self.propagate_cuda_oom = bool(propagate_cuda_oom)
         self._prediction_count = 0
         try:
             self._engine = self._constructor(self.device)
         except Exception as gpu_error:
             if not self.device.startswith("gpu:"):
                 raise
+            if self.propagate_cuda_oom:
+                from keyframe.stage_scheduler import is_cuda_oom_error
+
+                if is_cuda_oom_error(gpu_error):
+                    raise
             try:
                 cpu_engine = self._constructor("cpu")
             except Exception as cpu_error:
@@ -283,6 +296,11 @@ class ManagedPaddleOCR:
         except Exception as gpu_error:
             if not self.device.startswith("gpu:") or self._prediction_count != 0:
                 raise
+            if self.propagate_cuda_oom:
+                from keyframe.stage_scheduler import is_cuda_oom_error
+
+                if is_cuda_oom_error(gpu_error):
+                    raise
             try:
                 cpu_engine = self._constructor("cpu")
                 result = cpu_engine.predict(image)
@@ -299,13 +317,14 @@ class ManagedPaddleOCR:
         return result
 
 
-def _load_ocr_engine(ocr_device="cpu", paddle_runtime=None):
+def _load_ocr_engine(ocr_device="cpu", paddle_runtime=None, *, propagate_cuda_oom=False):
     """Load PaddleOCR engine for non-macOS (called in background thread)."""
     os.environ["FLAGS_use_mkldnn"] = "0"
     os.environ.setdefault("PADDLE_PDX_DISABLE_MODEL_SOURCE_CHECK", "True")
     return ManagedPaddleOCR(
         device=ocr_device,
         runtime_selection=paddle_runtime,
+        propagate_cuda_oom=propagate_cuda_oom,
     )
 
 
@@ -358,7 +377,7 @@ class ModelPreloader:
             self._florence = _load_florence(self._device)
         return self._florence
 
-    def get_ocr_engine(self):
+    def get_ocr_engine(self, *, propagate_cuda_oom=False):
         if not self._need_ocr:
             return None
         if self._ocr is None:
@@ -366,7 +385,10 @@ class ModelPreloader:
             self._ocr = _load_ocr_engine(
                 self._ocr_device,
                 self._paddle_runtime,
+                propagate_cuda_oom=propagate_cuda_oom,
             )
+        elif hasattr(self._ocr, "propagate_cuda_oom"):
+            self._ocr.propagate_cuda_oom = bool(propagate_cuda_oom)
         return self._ocr
 
     @property

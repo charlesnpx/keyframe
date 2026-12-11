@@ -240,6 +240,8 @@ def _run_frame_generation(
     session,
     *,
     frame_device: str | None = None,
+    predecoded=None,
+    gpu_scheduler=None,
 ):
     from keyframe.frame_generation import StagedFrameGeneration
     from keyframe.pipeline import extract_keyframes
@@ -247,11 +249,18 @@ def _run_frame_generation(
     if session.staging is None:
         raise RuntimeError("frame generation session did not initialize staging paths")
     frame_device = frame_device or getattr(args, "_frame_device", None)
+    extract_kwargs = {
+        "report_output_dir": out_dir / "frames",
+    }
+    if predecoded is not None:
+        extract_kwargs["predecoded"] = predecoded
+    if gpu_scheduler is not None:
+        extract_kwargs["gpu_scheduler"] = gpu_scheduler
     result = extract_keyframes(
         video,
         session.staging.frames,
         _frame_config(args, device=frame_device),
-        report_output_dir=out_dir / "frames",
+        **extract_kwargs,
     )
     return StagedFrameGeneration.from_extraction(session, result)
 
@@ -261,18 +270,55 @@ def _run_full_pipeline(video: Path, out_dir: Path, args, preflight, supervisor):
         resolve_frame_device,
         run_supervised_full_pipeline,
     )
+    from keyframe.stage_scheduler import GpuScheduler
 
     frame_device = resolve_frame_device(preflight)
-    pipeline_kwargs = {
-        "supervisor": supervisor,
-        "frame_device": frame_device,
-        "frame_runner": lambda: _run_frame_generation(
+    stage_concurrency = getattr(
+        getattr(preflight, "config", None),
+        "stage_concurrency",
+        getattr(args, "stage_concurrency", "auto"),
+    )
+    gpu_scheduler = GpuScheduler(stage_concurrency)
+
+    def frame_decode_runner(cancel_event=None):
+        from keyframe.pipeline.context import make_context
+        from keyframe.pipeline.orchestrator import DecodeAndMetricsPhase
+        from keyframe.pipeline.trace import NoOpTraceSink
+
+        if supervisor.staging is None:
+            raise RuntimeError("frame decode session did not initialize staging paths")
+        cfg = _frame_config(args, device=frame_device)
+        spill_dir = (
+            cfg.frame_cache_dir
+            if cfg.frame_cache_dir is not None
+            else supervisor.staging.root / "clip-crops"
+        )
+        phase = DecodeAndMetricsPhase(
+            spill_dir=spill_dir,
+            cancel_check=(cancel_event.is_set if cancel_event is not None else None),
+        )
+        return phase.run(video, make_context(cfg, NoOpTraceSink()))
+
+    def frame_runner(predecoded=None, *, gpu_scheduler=gpu_scheduler):
+        frame_kwargs = {"frame_device": frame_device}
+        if predecoded is not None:
+            frame_kwargs["predecoded"] = predecoded
+        if gpu_scheduler is not None:
+            frame_kwargs["gpu_scheduler"] = gpu_scheduler
+        return _run_frame_generation(
             video,
             out_dir,
             args,
             supervisor,
-            frame_device=frame_device,
-        ),
+            **frame_kwargs,
+        )
+
+    pipeline_kwargs = {
+        "supervisor": supervisor,
+        "frame_device": frame_device,
+        "frame_runner": frame_runner,
+        "frame_decode_runner": frame_decode_runner,
+        "gpu_scheduler": gpu_scheduler,
     }
     if hasattr(args, "_ocr_device"):
         pipeline_kwargs["ocr_device"] = getattr(args, "_ocr_device")

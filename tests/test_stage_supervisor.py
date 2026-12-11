@@ -961,3 +961,57 @@ def test_diarization_worker_marks_only_typed_mps_compute_failures_for_fallback(
 
     assert len(terminal.messages) == 1
     assert terminal.messages[0].fallback_eligible
+
+
+def test_start_frame_decode_cancellation_joins_thread_and_keeps_staging_deleted(tmp_path):
+    import numpy as np
+    from keyframe.pipeline.streaming import (
+        CLIP_CROP_SIZE,
+        ClipCropBuffer,
+        FrameDecodeCancelled,
+    )
+
+    output = tmp_path / "output"
+    started = threading.Event()
+    unwound = threading.Event()
+    spill_raised_cancelled = threading.Event()
+    staging_root = None
+
+    with StageSupervisor(
+        output,
+        run_id="cancel-decode-race",
+        cancellation_grace_seconds=0.01,
+    ) as supervisor:
+        assert supervisor.staging is not None
+        staging_root = supervisor.staging.root
+        spill_dir = staging_root / "clip-crops"
+
+        def decode_operation(cancel_event: threading.Event):
+            started.set()
+            assert cancel_event.wait(timeout=5.0)
+            # Outlive cancellation_grace_seconds to ensure close() joins this thread
+            # before removing staging_root rather than abandoning it.
+            time.sleep(0.08)
+            buf = ClipCropBuffer(
+                max_buffer_bytes=0,
+                spill_dir=spill_dir,
+                cancel_check=cancel_event.is_set,
+            )
+            crop = np.zeros((CLIP_CROP_SIZE, CLIP_CROP_SIZE, 3), dtype=np.uint8)
+            try:
+                buf.append(crop)
+            except FrameDecodeCancelled:
+                spill_raised_cancelled.set()
+                raise
+            finally:
+                buf.cleanup()
+                unwound.set()
+
+        handle = supervisor.start_frame_decode(decode_operation)
+        assert started.wait(timeout=5.0)
+
+    assert unwound.is_set()
+    assert spill_raised_cancelled.is_set()
+    assert not handle.is_running()
+    assert staging_root is not None
+    assert not staging_root.exists()
