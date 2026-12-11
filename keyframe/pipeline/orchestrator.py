@@ -48,9 +48,43 @@ def _empty_cache(device: str) -> None:
     import torch
 
     if device == "mps":
-        torch.mps.empty_cache()
+        if (
+            hasattr(torch, "mps")
+            and hasattr(torch.backends, "mps")
+            and torch.backends.mps.is_available()
+        ):
+            torch.mps.empty_cache()
     elif str(device).startswith("cuda"):
-        torch.cuda.empty_cache()
+        is_initialized = getattr(torch.cuda, "is_initialized", None)
+        if is_initialized is None or is_initialized():
+            torch.cuda.empty_cache()
+
+
+def _force_release(preloader: Any, method_name: str) -> None:
+    method = getattr(preloader, method_name, None)
+    if not callable(method):
+        return
+    accepts_force = False
+    try:
+        params = inspect.signature(method).parameters.values()
+        accepts_force = any(
+            param.kind == inspect.Parameter.VAR_KEYWORD
+            or (
+                param.name == "force"
+                and param.kind
+                in (
+                    inspect.Parameter.POSITIONAL_OR_KEYWORD,
+                    inspect.Parameter.KEYWORD_ONLY,
+                )
+            )
+            for param in params
+        )
+    except (TypeError, ValueError):
+        accepts_force = False
+    if accepts_force:
+        method(force=True)
+    else:
+        method()
 
 
 def _get_ocr_engine(preloader: Any, *, propagate_cuda_oom: bool = False) -> Any:
@@ -343,7 +377,7 @@ class ClipEmbedPhase:
                     demand,
                     lambda _lease: self._run_embed_once(decoded),
                     cleanup_on_oom=lambda: (
-                        self.preloader.release_clip(),
+                        _force_release(self.preloader, "release_clip"),
                         gc.collect(),
                         _empty_cache(self.device),
                     ),
@@ -712,7 +746,7 @@ class RescueEvidenceStage:
                     coscheduled=bool(getattr(lease, "coscheduled_at_launch", False)),
                 ),
                 cleanup_on_oom=lambda: (
-                    self.preloader.release_ocr_engine(),
+                    _force_release(self.preloader, "release_ocr_engine"),
                     gc.collect(),
                 ),
             )
@@ -985,16 +1019,18 @@ class FinalEvidenceStage:
                 frame_phase_demand("frames.florence_caption", device=self.device),
                 _run_florence,
                 cleanup_on_oom=lambda: (
-                    self.preloader.release_florence(),
+                    _force_release(self.preloader, "release_florence"),
                     gc.collect(),
                     _empty_cache(self.device),
                 ),
             )
         else:
-            florence_captions, candidates = caption_candidates(
-                candidates, frames, device=self.device, preloaded=self.preloader.get_florence()
-            )
-            self.preloader.release_florence()
+            try:
+                florence_captions, candidates = caption_candidates(
+                    candidates, frames, device=self.device, preloaded=self.preloader.get_florence()
+                )
+            finally:
+                self.preloader.release_florence()
         florence_seconds = time.monotonic() - t_florence
 
         t_final_ocr = time.monotonic()
@@ -1021,15 +1057,17 @@ class FinalEvidenceStage:
                 frame_phase_demand("frames.rescue_ocr", device=ocr_device),
                 _run_final_ocr,
                 cleanup_on_oom=lambda: (
-                    self.preloader.release_ocr_engine(),
+                    _force_release(self.preloader, "release_ocr_engine"),
                     gc.collect(),
                 ),
             )
         else:
-            ocr_texts, candidates = ocr_candidates(
-                candidates, frames, preloaded_engine=self.preloader.get_ocr_engine()
-            )
-            self.preloader.release_ocr_engine()
+            try:
+                ocr_texts, candidates = ocr_candidates(
+                    candidates, frames, preloaded_engine=self.preloader.get_ocr_engine()
+                )
+            finally:
+                self.preloader.release_ocr_engine()
 
         filtered_ocr = _filter_ocr_tokens(ocr_texts)
         _florence_caps, _ocr_caps, _has_ocr, candidates = _build_hybrid_captions(
@@ -1342,6 +1380,7 @@ def extract_keyframes(
     predecoded: Any | None = None,
     gpu_scheduler: Any | None = None,
     spill_dir: str | Path | None = None,
+    preloader: Any | None = None,
 ) -> KeyframeExtractionResult:
     """Run the shared key-frame extraction pipeline and write frame artifacts."""
     from keyframe.frames import ModelPreloader
@@ -1367,13 +1406,15 @@ def extract_keyframes(
             file=sys.stderr,
         )
 
-    preloader = ModelPreloader(
-        device=device,
-        need_florence=True,
-        need_ocr=True,
-        ocr_device=cfg.ocr_device or "cpu",
-        paddle_runtime=cfg.paddle_runtime,
-    )
+    owns_preloader = preloader is None
+    if preloader is None:
+        preloader = ModelPreloader(
+            device=device,
+            need_florence=True,
+            need_ocr=True,
+            ocr_device=cfg.ocr_device or "cpu",
+            paddle_runtime=cfg.paddle_runtime,
+        )
     t0 = time.time()
     stage_timings: dict[str, float] = {}
     ctx.metadata["stage_timings_seconds"] = stage_timings
@@ -1546,6 +1587,7 @@ def extract_keyframes(
             predecoded.cleanup()
         if frame_cache is not None:
             frame_cache.cleanup()
-        preloader.shutdown()
-        gc.collect()
-        _empty_cache(device)
+        if owns_preloader:
+            preloader.shutdown()
+            gc.collect()
+            _empty_cache(device)

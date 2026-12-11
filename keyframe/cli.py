@@ -7,6 +7,8 @@ Usage:
     keyframe video.mp4 -o ./output
     keyframe video.mp4 --frames-only
     keyframe video.mp4 --transcript-only
+    keyframe batch video1.mp4 video2.mp4
+    keyframe batch --from-stdin
     keyframe install-skills
     keyframe setup-paddle
 """
@@ -242,6 +244,7 @@ def _run_frame_generation(
     frame_device: str | None = None,
     predecoded=None,
     gpu_scheduler=None,
+    preloader=None,
 ):
     from keyframe.frame_generation import StagedFrameGeneration
     from keyframe.pipeline import extract_keyframes
@@ -256,6 +259,8 @@ def _run_frame_generation(
         extract_kwargs["predecoded"] = predecoded
     if gpu_scheduler is not None:
         extract_kwargs["gpu_scheduler"] = gpu_scheduler
+    if preloader is not None:
+        extract_kwargs["preloader"] = preloader
     result = extract_keyframes(
         video,
         session.staging.frames,
@@ -265,7 +270,16 @@ def _run_frame_generation(
     return StagedFrameGeneration.from_extraction(session, result)
 
 
-def _run_full_pipeline(video: Path, out_dir: Path, args, preflight, supervisor):
+def _run_full_pipeline(
+    video: Path,
+    out_dir: Path,
+    args,
+    preflight,
+    supervisor,
+    *,
+    predecoded=None,
+    preloader=None,
+):
     from keyframe.full_pipeline import (
         resolve_frame_device,
         run_supervised_full_pipeline,
@@ -299,12 +313,15 @@ def _run_full_pipeline(video: Path, out_dir: Path, args, preflight, supervisor):
         )
         return phase.run(video, make_context(cfg, NoOpTraceSink()))
 
-    def frame_runner(predecoded=None, *, gpu_scheduler=gpu_scheduler):
+    def frame_runner(decoded=None, *, gpu_scheduler=gpu_scheduler):
+        effective_predecoded = decoded if decoded is not None else predecoded
         frame_kwargs = {"frame_device": frame_device}
-        if predecoded is not None:
-            frame_kwargs["predecoded"] = predecoded
+        if effective_predecoded is not None:
+            frame_kwargs["predecoded"] = effective_predecoded
         if gpu_scheduler is not None:
             frame_kwargs["gpu_scheduler"] = gpu_scheduler
+        if preloader is not None:
+            frame_kwargs["preloader"] = preloader
         return _run_frame_generation(
             video,
             out_dir,
@@ -317,7 +334,7 @@ def _run_full_pipeline(video: Path, out_dir: Path, args, preflight, supervisor):
         "supervisor": supervisor,
         "frame_device": frame_device,
         "frame_runner": frame_runner,
-        "frame_decode_runner": frame_decode_runner,
+        "frame_decode_runner": None if predecoded is not None else frame_decode_runner,
         "gpu_scheduler": gpu_scheduler,
     }
     if hasattr(args, "_ocr_device"):
@@ -508,6 +525,8 @@ def _build_extract_parser() -> argparse.ArgumentParser:
                     "  keyframe video.mp4\n"
                     "  keyframe extract video.mp4\n"
                     "  keyframe video.mp4 -o ./output\n"
+                    "  keyframe batch video1.mp4 video2.mp4\n"
+                    "  keyframe batch --from-stdin\n"
                     "  keyframe setup-paddle\n"
                     "  keyframe install-skills",
         formatter_class=argparse.RawDescriptionHelpFormatter,
@@ -526,6 +545,48 @@ def _parse_extract_args(argv):
     if argv and argv[0] == "extract":
         argv = argv[1:]
     return _build_extract_parser().parse_args(argv)
+
+
+def _build_batch_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="keyframe batch",
+        description="Process multiple media files in one warm process with depth-1 prefetch.\n\n"
+                    "Usage:\n"
+                    "  keyframe batch video1.mp4 video2.mp4\n"
+                    "  keyframe batch --from-stdin -o ./outputs",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    parser.add_argument(
+        "videos",
+        nargs="*",
+        metavar="VIDEO",
+        help="Paths to input video/audio files",
+    )
+    parser.add_argument(
+        "--from-stdin",
+        action="store_true",
+        help="Read newline-delimited media paths from stdin and emit JSON-lines status on stdout",
+    )
+    _add_shared_extract_flags(parser, batch_mode=True)
+    return parser
+
+
+def _parse_batch_args(argv):
+    parser = _build_batch_parser()
+    args = parser.parse_args(list(argv))
+    if not args.from_stdin and not args.videos:
+        parser.error("provide at least one VIDEO path or pass --from-stdin")
+    if args.from_stdin and args.videos:
+        parser.error("cannot combine positional VIDEO paths with --from-stdin")
+    return args
+
+
+def cmd_batch(args) -> int:
+    """Run persistent warm batch/queue extraction across multiple media files."""
+
+    from keyframe.batch import run_batch_cli
+
+    return run_batch_cli(args)
 
 
 def _positive_float_arg(value: str) -> float:
@@ -645,6 +706,12 @@ def main():
             raise SystemExit(code)
         return
 
+    if len(sys.argv) > 1 and sys.argv[1] == "batch":
+        code = cmd_batch(_parse_batch_args(sys.argv[2:]))
+        if code:
+            raise SystemExit(code)
+        return
+
     # Direct extraction and the explicit `extract` alias share one parser.
     parser = _build_extract_parser()
     argv = sys.argv[1:]
@@ -659,11 +726,15 @@ def main():
     cmd_extract(args)
 
 
-def _add_extract_args(parser):
-    parser.add_argument("video", nargs="?", help="Path to input video/audio file")
-    parser.add_argument("--output", "-o", default=None,
-                        help="Output directory (default: <input-file-folder>/<video>_extracted/, "
-                             "falls back to /tmp if that folder isn't writable)")
+def _add_shared_extract_flags(parser, *, batch_mode: bool = False):
+    output_help = (
+        "Parent output directory for per-video <video>_extracted/ folders "
+        "(default: next to each input file, falling back to /tmp if not writable)"
+        if batch_mode
+        else "Output directory (default: <input-file-folder>/<video>_extracted/, "
+             "falls back to /tmp if that folder isn't writable)"
+    )
+    parser.add_argument("--output", "-o", default=None, help=output_help)
 
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--frames-only", action="store_true",
@@ -706,6 +777,11 @@ def _add_extract_args(parser):
                         help="Transcript-stage concurrency policy (default: auto)")
     parser.add_argument("--no-speaker-detection", action="store_true",
                         help="Skip pyannote speaker detection even when HF_TOKEN is set")
+
+
+def _add_extract_args(parser):
+    parser.add_argument("video", nargs="?", help="Path to input video/audio file")
+    _add_shared_extract_flags(parser, batch_mode=False)
 
 
 if __name__ == "__main__":

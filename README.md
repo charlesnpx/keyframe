@@ -153,6 +153,20 @@ authentication, acquisition, decoding, and checkpoint failures do not trigger
 that fallback. MPS workers force PyTorch's implicit CPU fallback off so every
 CPU retry is admitted and reported by Keyframe.
 
+### Batch / queue mode
+
+Process multiple recordings in one persistent process to avoid per-file Python startup and model reloads. A bounded depth-1 CPU prefetch worker probes and decodes the next video while the current video runs on GPU:
+
+```bash
+# Process explicit files (outputs go next to each file, or under -o as <stem>_extracted/)
+keyframe batch video1.mp4 video2.mp4 -o ./outputs
+
+# Stream newline-delimited paths from stdin and emit per-file JSON-lines status on stdout
+printf '%s\n' video1.mp4 video2.mp4 | keyframe batch --from-stdin -o ./outputs
+```
+
+In `--from-stdin` mode, human logs are routed to `stderr` so `stdout` contains one JSON status object per processed file (`status: "ok" | "error" | "cancelled"`). A failure on one file is isolated and reported while remaining files continue; the process exits non-zero if any file failed or was interrupted.
+
 ### As a Claude Code skill
 
 ```
@@ -171,6 +185,8 @@ $keyframe ~/Downloads/meeting-recording.mp4
 |---------|-------------|
 | `keyframe <file>` | Extract frames + transcript |
 | `keyframe extract <file>` | Same as above (explicit subcommand) |
+| `keyframe batch <file ...>` | Process multiple files with warm models and depth-1 prefetch |
+| `keyframe batch --from-stdin` | Read newline-delimited paths from stdin and emit JSON-lines status |
 | `keyframe setup-paddle [--force] [--json]` | Report, install, or repair the Linux Paddle runtime |
 | `keyframe install-skills` | Install Claude Code and Codex skills |
 
