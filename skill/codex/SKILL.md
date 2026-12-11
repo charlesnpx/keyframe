@@ -22,7 +22,12 @@ Extract key frames and/or a timestamped transcript from a video or audio file.
    ```bash
    keyframe "<path to file>"
    ```
-   Output goes to `<input-file-folder>/<filename>_extracted/` by default (falls back to `/tmp` if that folder isn't writable). Use `-o` to override:
+   For multiple files, use persistent warm batch mode (reuses loaded models and prefetches the next video at depth 1):
+   ```bash
+   keyframe batch "<file1>" "<file2>"
+   printf '%s\n' "<file1>" "<file2>" | keyframe batch --from-stdin
+   ```
+   Output goes to `<input-file-folder>/<filename>_extracted/` by default (falls back to `/tmp` if that folder isn't writable). Use `-o` to override (in `keyframe batch`, `-o` sets the parent directory for per-file `<filename>_extracted/` folders; `--from-stdin` emits per-file JSON-lines status on stdout):
 
    Flags:
    - `--frames-only` — skip transcript

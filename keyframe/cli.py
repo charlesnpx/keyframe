@@ -7,6 +7,8 @@ Usage:
     keyframe video.mp4 -o ./output
     keyframe video.mp4 --frames-only
     keyframe video.mp4 --transcript-only
+    keyframe batch video1.mp4 video2.mp4
+    keyframe batch --from-stdin
     keyframe install-skills
     keyframe setup-paddle
 """
@@ -21,8 +23,10 @@ import sys
 import time
 import tomllib
 from contextlib import nullcontext
+from dataclasses import dataclass
 from importlib import metadata as importlib_metadata
 from pathlib import Path
+from typing import Any
 
 
 def _skill_bundle_dir() -> Path:
@@ -233,6 +237,101 @@ def _frame_config(args, *, device: str | None = None):
     )
 
 
+@dataclass(frozen=True)
+class _RuntimePreflight:
+    transcript_preflight: Any = None
+    paddle_runtime: Any = None
+    ocr_device: str = "cpu"
+    frame_device: str | None = None
+
+
+def _preflight_runtime(
+    args,
+    *,
+    do_frames: bool,
+    do_transcript: bool,
+    err_stream=None,
+) -> _RuntimePreflight:
+    err = sys.stderr if err_stream is None else err_stream
+    transcript_preflight = None
+    if do_transcript:
+        from keyframe.transcript import TranscriptionError
+
+        try:
+            transcript_preflight = _preflight_transcript(args)
+        except (ValueError, TranscriptionError) as exc:
+            print(f"Error: {exc}", file=err, flush=True)
+            raise SystemExit(2) from None
+
+    paddle_runtime = None
+    ocr_device = "cpu"
+    frame_device: str | None = None
+    if do_frames:
+        from keyframe.frame_preflight import (
+            FramePreflightError,
+            preflight_frame_runtime,
+            resolve_frame_execution_device,
+        )
+
+        try:
+            print("Frame runtime: loading dependencies...", flush=True)
+            runtime = preflight_frame_runtime()
+            paddle_runtime = runtime.paddle_runtime
+            ocr_device = (
+                paddle_runtime.ocr_device
+                if paddle_runtime is not None and paddle_runtime.ocr_device is not None
+                else "cpu"
+            )
+            if transcript_preflight is not None:
+                from keyframe.full_pipeline import resolve_frame_device
+
+                frame_device = resolve_frame_device(transcript_preflight)
+            else:
+                frame_device = resolve_frame_execution_device(runtime)
+            check_args = argparse.Namespace(**vars(args))
+            setattr(check_args, "_paddle_runtime", paddle_runtime)
+            setattr(check_args, "_ocr_device", ocr_device)
+            setattr(check_args, "_frame_device", frame_device)
+            _frame_config(check_args, device=frame_device)
+        except (FramePreflightError, ValueError) as exc:
+            print(f"Error: {exc}", file=err, flush=True)
+            raise SystemExit(2) from None
+    else:
+        try:
+            _frame_config(args)
+        except ValueError as exc:
+            print(f"Error: {exc}", file=err, flush=True)
+            raise SystemExit(2) from None
+
+    return _RuntimePreflight(
+        transcript_preflight=transcript_preflight,
+        paddle_runtime=paddle_runtime,
+        ocr_device=ocr_device,
+        frame_device=frame_device,
+    )
+
+
+def _run_decode_phase(
+    video: Path,
+    args,
+    *,
+    frame_device: str | None = None,
+    spill_dir: Path | None = None,
+    cancel_event=None,
+):
+    from keyframe.pipeline.context import make_context
+    from keyframe.pipeline.orchestrator import DecodeAndMetricsPhase
+    from keyframe.pipeline.trace import NoOpTraceSink
+
+    cfg = _frame_config(args, device=frame_device)
+    effective_spill_dir = spill_dir if spill_dir is not None else cfg.frame_cache_dir
+    phase = DecodeAndMetricsPhase(
+        spill_dir=effective_spill_dir,
+        cancel_check=(cancel_event.is_set if cancel_event is not None else None),
+    )
+    return phase.run(video, make_context(cfg, NoOpTraceSink()))
+
+
 def _run_frame_generation(
     video: Path,
     out_dir: Path,
@@ -242,6 +341,7 @@ def _run_frame_generation(
     frame_device: str | None = None,
     predecoded=None,
     gpu_scheduler=None,
+    preloader=None,
 ):
     from keyframe.frame_generation import StagedFrameGeneration
     from keyframe.pipeline import extract_keyframes
@@ -256,6 +356,8 @@ def _run_frame_generation(
         extract_kwargs["predecoded"] = predecoded
     if gpu_scheduler is not None:
         extract_kwargs["gpu_scheduler"] = gpu_scheduler
+    if preloader is not None:
+        extract_kwargs["preloader"] = preloader
     result = extract_keyframes(
         video,
         session.staging.frames,
@@ -265,7 +367,16 @@ def _run_frame_generation(
     return StagedFrameGeneration.from_extraction(session, result)
 
 
-def _run_full_pipeline(video: Path, out_dir: Path, args, preflight, supervisor):
+def _run_full_pipeline(
+    video: Path,
+    out_dir: Path,
+    args,
+    preflight,
+    supervisor,
+    *,
+    predecoded=None,
+    preloader=None,
+):
     from keyframe.full_pipeline import (
         resolve_frame_device,
         run_supervised_full_pipeline,
@@ -281,30 +392,30 @@ def _run_full_pipeline(video: Path, out_dir: Path, args, preflight, supervisor):
     gpu_scheduler = GpuScheduler(stage_concurrency)
 
     def frame_decode_runner(cancel_event=None):
-        from keyframe.pipeline.context import make_context
-        from keyframe.pipeline.orchestrator import DecodeAndMetricsPhase
-        from keyframe.pipeline.trace import NoOpTraceSink
-
         if supervisor.staging is None:
             raise RuntimeError("frame decode session did not initialize staging paths")
-        cfg = _frame_config(args, device=frame_device)
         spill_dir = (
-            cfg.frame_cache_dir
-            if cfg.frame_cache_dir is not None
+            Path(args.frame_cache_dir)
+            if getattr(args, "frame_cache_dir", None)
             else supervisor.staging.root / "clip-crops"
         )
-        phase = DecodeAndMetricsPhase(
+        return _run_decode_phase(
+            video,
+            args,
+            frame_device=frame_device,
             spill_dir=spill_dir,
-            cancel_check=(cancel_event.is_set if cancel_event is not None else None),
+            cancel_event=cancel_event,
         )
-        return phase.run(video, make_context(cfg, NoOpTraceSink()))
 
-    def frame_runner(predecoded=None, *, gpu_scheduler=gpu_scheduler):
+    def frame_runner(decoded=None, *, gpu_scheduler=gpu_scheduler):
+        effective_predecoded = decoded if decoded is not None else predecoded
         frame_kwargs = {"frame_device": frame_device}
-        if predecoded is not None:
-            frame_kwargs["predecoded"] = predecoded
+        if effective_predecoded is not None:
+            frame_kwargs["predecoded"] = effective_predecoded
         if gpu_scheduler is not None:
             frame_kwargs["gpu_scheduler"] = gpu_scheduler
+        if preloader is not None:
+            frame_kwargs["preloader"] = preloader
         return _run_frame_generation(
             video,
             out_dir,
@@ -317,7 +428,7 @@ def _run_full_pipeline(video: Path, out_dir: Path, args, preflight, supervisor):
         "supervisor": supervisor,
         "frame_device": frame_device,
         "frame_runner": frame_runner,
-        "frame_decode_runner": frame_decode_runner,
+        "frame_decode_runner": None if predecoded is not None else frame_decode_runner,
         "gpu_scheduler": gpu_scheduler,
     }
     if hasattr(args, "_ocr_device"):
@@ -374,50 +485,16 @@ def cmd_extract(args):
     if mode.notice:
         print(f"Note: {mode.notice}")
     setattr(args, "_video_timing", media.selected_video_timing)
-    transcript_preflight = None
-    if do_transcript:
-        from keyframe.transcript import TranscriptionError
-
-        try:
-            transcript_preflight = _preflight_transcript(args)
-        except (ValueError, TranscriptionError) as exc:
-            print(f"Error: {exc}", file=sys.stderr)
-            raise SystemExit(2) from None
+    preflight = _preflight_runtime(
+        args,
+        do_frames=do_frames,
+        do_transcript=do_transcript,
+    )
+    transcript_preflight = preflight.transcript_preflight
     if do_frames:
-        from keyframe.frame_preflight import (
-            FramePreflightError,
-            preflight_frame_runtime,
-            resolve_frame_execution_device,
-        )
-
-        try:
-            print("Frame runtime: loading dependencies...", flush=True)
-            runtime = preflight_frame_runtime()
-            paddle_runtime = runtime.paddle_runtime
-            ocr_device = (
-                paddle_runtime.ocr_device
-                if paddle_runtime is not None and paddle_runtime.ocr_device is not None
-                else "cpu"
-            )
-            setattr(args, "_paddle_runtime", paddle_runtime)
-            setattr(args, "_ocr_device", ocr_device)
-            if transcript_preflight is not None:
-                from keyframe.full_pipeline import resolve_frame_device
-
-                frame_device = resolve_frame_device(transcript_preflight)
-            else:
-                frame_device = resolve_frame_execution_device(runtime)
-            setattr(args, "_frame_device", frame_device)
-            _frame_config(args, device=frame_device)
-        except (FramePreflightError, ValueError) as exc:
-            print(f"Error: {exc}", file=sys.stderr)
-            raise SystemExit(2) from None
-    else:
-        try:
-            _frame_config(args)
-        except ValueError as exc:
-            print(f"Error: {exc}", file=sys.stderr)
-            raise SystemExit(2) from None
+        setattr(args, "_paddle_runtime", preflight.paddle_runtime)
+        setattr(args, "_ocr_device", preflight.ocr_device)
+        setattr(args, "_frame_device", preflight.frame_device)
 
     try:
         out_dir = _resolve_out_dir(video, args.output)
@@ -508,6 +585,8 @@ def _build_extract_parser() -> argparse.ArgumentParser:
                     "  keyframe video.mp4\n"
                     "  keyframe extract video.mp4\n"
                     "  keyframe video.mp4 -o ./output\n"
+                    "  keyframe batch video1.mp4 video2.mp4\n"
+                    "  keyframe batch --from-stdin\n"
                     "  keyframe setup-paddle\n"
                     "  keyframe install-skills",
         formatter_class=argparse.RawDescriptionHelpFormatter,
@@ -526,6 +605,52 @@ def _parse_extract_args(argv):
     if argv and argv[0] == "extract":
         argv = argv[1:]
     return _build_extract_parser().parse_args(argv)
+
+
+def _build_batch_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="keyframe batch",
+        description="Process multiple media files in one warm process with depth-1 prefetch.\n\n"
+                    "Usage:\n"
+                    "  keyframe batch video1.mp4 video2.mp4\n"
+                    "  keyframe batch --from-stdin -o ./outputs",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    parser.add_argument(
+        "videos",
+        nargs="*",
+        metavar="VIDEO",
+        help="Paths to input video/audio files",
+    )
+    parser.add_argument(
+        "--from-stdin",
+        action="store_true",
+        help="Read newline-delimited media paths from stdin and emit JSON-lines status on stdout",
+    )
+    _add_shared_extract_flags(parser, batch_mode=True)
+    return parser
+
+
+def _parse_batch_args(argv):
+    parser = _build_batch_parser()
+    args = parser.parse_args(list(argv))
+    if not args.from_stdin and not args.videos:
+        parser.error("provide at least one VIDEO path or pass --from-stdin")
+    if args.from_stdin and args.videos:
+        parser.error("cannot combine positional VIDEO paths with --from-stdin")
+    return args
+
+
+def cmd_batch(args) -> int:
+    """Run persistent warm batch/queue extraction across multiple media files."""
+
+    from keyframe.batch import run_batch
+
+    return run_batch(
+        args,
+        videos=args.videos,
+        from_stdin=args.from_stdin,
+    ).exit_code
 
 
 def _positive_float_arg(value: str) -> float:
@@ -645,6 +770,12 @@ def main():
             raise SystemExit(code)
         return
 
+    if len(sys.argv) > 1 and sys.argv[1] == "batch":
+        code = cmd_batch(_parse_batch_args(sys.argv[2:]))
+        if code:
+            raise SystemExit(code)
+        return
+
     # Direct extraction and the explicit `extract` alias share one parser.
     parser = _build_extract_parser()
     argv = sys.argv[1:]
@@ -659,11 +790,15 @@ def main():
     cmd_extract(args)
 
 
-def _add_extract_args(parser):
-    parser.add_argument("video", nargs="?", help="Path to input video/audio file")
-    parser.add_argument("--output", "-o", default=None,
-                        help="Output directory (default: <input-file-folder>/<video>_extracted/, "
-                             "falls back to /tmp if that folder isn't writable)")
+def _add_shared_extract_flags(parser, *, batch_mode: bool = False):
+    output_help = (
+        "Parent output directory for per-video <video>_extracted/ folders "
+        "(default: next to each input file, falling back to /tmp if not writable)"
+        if batch_mode
+        else "Output directory (default: <input-file-folder>/<video>_extracted/, "
+             "falls back to /tmp if that folder isn't writable)"
+    )
+    parser.add_argument("--output", "-o", default=None, help=output_help)
 
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--frames-only", action="store_true",
@@ -706,6 +841,11 @@ def _add_extract_args(parser):
                         help="Transcript-stage concurrency policy (default: auto)")
     parser.add_argument("--no-speaker-detection", action="store_true",
                         help="Skip pyannote speaker detection even when HF_TOKEN is set")
+
+
+def _add_extract_args(parser):
+    parser.add_argument("video", nargs="?", help="Path to input video/audio file")
+    _add_shared_extract_flags(parser, batch_mode=False)
 
 
 if __name__ == "__main__":
