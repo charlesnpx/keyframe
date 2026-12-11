@@ -167,15 +167,23 @@ def preflight_transcript_run(
         faster_whisper_probe=faster_whisper_probe,
     )
 
-    transcription_device = (
-        "mlx"
-        if effective_backend == "mlx"
-        else ("cuda" if has_cuda() else "cpu")
-    )
     torch_cuda_available = (
         has_cuda() and not _torch_is_cpu_only_wheel()
         if use_default_cuda_probe
         else has_cuda()
+    )
+    transcription_device = (
+        "mlx"
+        if effective_backend == "mlx"
+        else (
+            "cuda"
+            if (
+                has_cuda()
+                if effective_backend == "faster-whisper"
+                else torch_cuda_available
+            )
+            else "cpu"
+        )
     )
     raw_token = environment.get("HF_TOKEN") or ""
     hf_token = raw_token.strip() or None
@@ -515,6 +523,7 @@ def run_supervised_transcript(
             effective_backend=preflight.effective_backend,
             active_stages=active_stages,
             final_output_paths=final_paths,
+            torch_cuda_available=preflight.torch_cuda_available,
             clock=clock,
         )
         timings["transcription"] = clock() - transcription_started

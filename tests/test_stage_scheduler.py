@@ -1081,7 +1081,7 @@ def test_gpu_vram_probe_parses_nvidia_smi_without_importing_torch(monkeypatch):
     assert len(calls) == 1
     assert calls[0][0] == [
         "nvidia-smi",
-        "--query-gpu=index,memory.free,memory.total",
+        "--query-gpu=index,uuid,memory.free,memory.total",
         "--format=csv,noheader,nounits",
     ]
     assert calls[0][1]["timeout"] == 2.0
@@ -1574,3 +1574,90 @@ def test_managed_paddle_ocr_coscheduled_oom_propagates_without_persisting_failur
     assert recorded is not None
     assert recorded.status == "cpu"
     assert "CUDA out of memory" in (recorded.gpu_failure or "")
+
+
+def test_gpu_vram_probe_supports_uuid_cuda_visible_devices(monkeypatch):
+    output = "\n".join(
+        (
+            "0, GPU-11111111-aaaa-bbbb-cccc-000000000000, 9216, 11264",
+            "1, GPU-22222222-dddd-eeee-ffff-111111111111, 20480, 24576",
+        )
+    )
+
+    def fake_run(cmd, **kwargs):
+        assert cmd == [
+            "nvidia-smi",
+            "--query-gpu=index,uuid,memory.free,memory.total",
+            "--format=csv,noheader,nounits",
+        ]
+        assert kwargs["check"] is True
+        return SimpleNamespace(stdout=output)
+
+    by_uuid = scheduler_module.probe_gpu_vram_resources(
+        environ={"CUDA_VISIBLE_DEVICES": "GPU-22222222-dddd-eeee-ffff-111111111111"},
+        runner=fake_run,
+    )
+    assert by_uuid == (
+        scheduler_module.GpuDeviceResources(
+            "cuda:0",
+            24576 * scheduler_module.MIB,
+            20480 * scheduler_module.MIB,
+            "nvidia-smi",
+        ),
+    )
+
+    by_prefix_and_index = scheduler_module.parse_nvidia_smi_vram_devices(
+        output,
+        environ={"CUDA_VISIBLE_DEVICES": "gpu-2222,0"},
+    )
+    assert [(gpu.accelerator, gpu.total_vram_bytes) for gpu in by_prefix_and_index] == [
+        ("cuda:0", 24576 * scheduler_module.MIB),
+        ("cuda:1", 11264 * scheduler_module.MIB),
+    ]
+
+    # Legacy 3-column CSV without UUIDs still rejects non-numeric tokens conservatively.
+    legacy_csv = "0, 9216, 11264\n1, 20480, 24576\n"
+    assert (
+        scheduler_module.parse_nvidia_smi_vram_devices(
+            legacy_csv,
+            environ={"CUDA_VISIBLE_DEVICES": "GPU-2222"},
+        )
+        == ()
+    )
+
+
+def test_gpu_scheduler_solo_acquire_lease_skips_nvidia_smi_probe(monkeypatch):
+    vram_probe_calls = 0
+
+    def fake_vram_probe(**_kwargs):
+        nonlocal vram_probe_calls
+        vram_probe_calls += 1
+        return (
+            scheduler_module.GpuDeviceResources(
+                "cuda:0", 24 * GIB, 20 * GIB, "nvidia-smi"
+            ),
+        )
+
+    monkeypatch.setattr(scheduler_module.sys, "platform", "linux")
+    monkeypatch.setattr(scheduler_module, "_linux_available_memory", lambda: 64 * GIB)
+    monkeypatch.setattr(scheduler_module, "probe_gpu_vram_resources", fake_vram_probe)
+
+    gpu_scheduler = scheduler_module.GpuScheduler("auto")
+    clip = scheduler_module.frame_phase_demand("frames.clip_embed", device="cuda:0")
+    florence = scheduler_module.frame_phase_demand("frames.florence_caption", device="cuda:0")
+
+    solo_lease = gpu_scheduler.acquire_lease(clip)
+    try:
+        assert vram_probe_calls == 0
+        assert solo_lease.coscheduled_at_launch is False
+        assert solo_lease.free_vram_at_launch is None
+
+        second_lease = gpu_scheduler.acquire_lease(florence, timeout=1.0)
+        try:
+            assert vram_probe_calls == 1
+            assert second_lease.coscheduled_at_launch is True
+            assert second_lease.free_vram_at_launch == 20 * GIB
+        finally:
+            gpu_scheduler.release_lease(second_lease)
+    finally:
+        gpu_scheduler.release_lease(solo_lease)

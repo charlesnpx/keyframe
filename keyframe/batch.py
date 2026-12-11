@@ -326,6 +326,22 @@ def _shutdown_preloader(preloader: Any | None) -> None:
         pass
 
 
+def _transcript_uses_cuda(transcript_preflight: Any) -> bool:
+    if transcript_preflight is None:
+        return False
+    from keyframe.stage_scheduler import normalize_device_accelerator
+
+    for device in (
+        getattr(transcript_preflight, "transcription_device", None),
+        getattr(transcript_preflight, "effective_diarization_device", None),
+    ):
+        if isinstance(device, str):
+            accel = normalize_device_accelerator(device)
+            if accel is not None and accel.startswith("cuda:"):
+                return True
+    return False
+
+
 def run_batch(
     args: argparse.Namespace,
     *,
@@ -399,9 +415,20 @@ def run_batch(
         ocr_device = preflight.ocr_device
         frame_device = preflight.frame_device
 
+        stage_concurrency = getattr(args, "stage_concurrency", "auto")
+        if transcript_preflight is not None:
+            preflight_config = getattr(transcript_preflight, "config", None)
+            stage_concurrency = getattr(
+                preflight_config,
+                "stage_concurrency",
+                stage_concurrency,
+            )
+        serial_mode = stage_concurrency == "serial"
+
         stop_event = threading.Event()
         handoff_cond = threading.Condition()
         pending_item: _PrefetchedItem | None = None
+        consumer_busy = False
         producer_done = False
         spill_parent = (
             Path(args.frame_cache_dir)
@@ -458,7 +485,10 @@ def run_batch(
                     stop_event=stop_event,
                 ):
                     with handoff_cond:
-                        while pending_item is not None and not stop_event.is_set():
+                        while (
+                            pending_item is not None
+                            or (serial_mode and consumer_busy)
+                        ) and not stop_event.is_set():
                             handoff_cond.wait(timeout=_POLL_INTERVAL_SECONDS)
                         if stop_event.is_set():
                             break
@@ -577,7 +607,10 @@ def run_batch(
                         break
                     active_item = pending_item
                     pending_item = None
-                    handoff_cond.notify_all()
+                    if serial_mode:
+                        consumer_busy = True
+                    else:
+                        handoff_cond.notify_all()
 
                 item_started = time.monotonic()
                 display_video = (
@@ -610,6 +643,17 @@ def run_batch(
                         getattr(args, "output", None),
                         used_output_dirs,
                     )
+                    if warm_preloader is not None:
+                        live_ocr_device = getattr(warm_preloader, "ocr_device", None)
+                        if isinstance(live_ocr_device, str) and live_ocr_device:
+                            ocr_device = live_ocr_device
+                        live_paddle_runtime = getattr(
+                            warm_preloader,
+                            "paddle_runtime",
+                            None,
+                        )
+                        if live_paddle_runtime is not None:
+                            paddle_runtime = live_paddle_runtime
                     video_args = _clone_args_for_video(
                         args,
                         video_timing=media.selected_video_timing,
@@ -617,6 +661,18 @@ def run_batch(
                         ocr_device=ocr_device,
                         frame_device=frame_device,
                     )
+                    if (
+                        mode.do_transcript
+                        and warm_preloader is not None
+                        and _transcript_uses_cuda(transcript_preflight)
+                    ):
+                        prepare_fn = getattr(
+                            warm_preloader,
+                            "prepare_for_external_gpu_work",
+                            None,
+                        )
+                        if callable(prepare_fn):
+                            prepare_fn()
 
                     session_context = (
                         cli._frame_session(out_dir, with_transcript=mode.do_transcript)
@@ -733,6 +789,10 @@ def run_batch(
                     if active_item is not None:
                         active_item.cleanup()
                         active_item = None
+                    if serial_mode:
+                        with handoff_cond:
+                            consumer_busy = False
+                            handoff_cond.notify_all()
         except (KeyboardInterrupt, SupervisorSignal) as exc:
             cleaning_up = True
             interrupted = True

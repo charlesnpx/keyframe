@@ -1128,3 +1128,258 @@ def test_full_mode_batch_with_real_pipe_stdin_streams_json_lines(
     assert list(spill_root.glob("keyframe-prefetch-*")) == []
     for stem in ("full_one", "full_two"):
         _assert_clean_output_dir(out_parent / f"{stem}_extracted")
+
+
+def test_warm_preloader_offloads_before_cuda_batch_video_and_syncs_ocr_device(
+    tmp_path,
+    monkeypatch,
+):
+    from keyframe import full_pipeline
+
+    class _FakeTorchModule:
+        def __init__(self, device: str) -> None:
+            self.device = str(device)
+
+        def to(self, target_device: str):
+            self.device = str(target_device)
+            return self
+
+    class _FakeOcrEngine:
+        def __init__(self, device: str) -> None:
+            self.device = device
+            self.runtime_selection = None
+            self.propagate_cuda_oom = False
+
+    empty_cache_calls = 0
+    cuda_initialized = [False]
+
+    monkeypatch.setattr(frames_mod, "_is_macos", lambda: False)
+    monkeypatch.setattr(
+        frames_mod, "_load_clip", lambda dev: (_FakeTorchModule(dev), object(), object())
+    )
+    monkeypatch.setattr(
+        frames_mod, "_load_florence", lambda dev: (_FakeTorchModule(dev), object())
+    )
+    monkeypatch.setattr(
+        frames_mod,
+        "_load_ocr_engine",
+        lambda ocr_device="cpu", _runtime=None, *, propagate_cuda_oom=False: _FakeOcrEngine(
+            ocr_device
+        ),
+    )
+    monkeypatch.setattr(
+        frames_mod.torch.cuda,
+        "is_initialized",
+        lambda: cuda_initialized[0],
+        raising=False,
+    )
+    def record_empty_cache():
+        nonlocal empty_cache_calls
+        empty_cache_calls += 1
+
+    monkeypatch.setattr(
+        frames_mod.torch.cuda,
+        "empty_cache",
+        record_empty_cache,
+        raising=False,
+    )
+
+    ample_24gb = (
+        GpuDeviceResources("cuda:0", 24 * GIB, 20 * GIB, "injected"),
+    )
+    preloader = frames_mod.ModelPreloader(
+        device="cuda:0",
+        need_florence=True,
+        need_ocr=True,
+        ocr_device="gpu:0",
+        keep_warm=True,
+        vram_probe=lambda: ample_24gb,
+    )
+    preloader.get_clip()
+    preloader.get_florence()
+    preloader.get_ocr_engine()
+    assert preloader.clip_device == "cuda:0"
+    assert preloader.florence_device == "cuda:0"
+    assert preloader._ocr is not None
+
+    # When torch.cuda.is_initialized() is False, empty_cache must not be invoked.
+    preloader.prepare_for_external_gpu_work()
+    assert preloader.clip_device == "cpu"
+    assert preloader.florence_device == "cpu"
+    assert preloader._ocr is None
+    assert empty_cache_calls == 0
+
+    # When torch.cuda.is_initialized() is True, empty_cache is invoked after offload.
+    cuda_initialized[0] = True
+    preloader.get_clip()
+    preloader.get_florence()
+    preloader.get_ocr_engine()
+    preloader.prepare_for_external_gpu_work()
+    assert preloader.clip_device == "cpu"
+    assert preloader.florence_device == "cpu"
+    assert preloader._ocr is None
+    assert empty_cache_calls == 1
+
+    # End-to-end batch check: Video 1 warms GPU models and falls back OCR to CPU;
+    # before Video 2 runs CUDA transcription, preloader offloads GPU models and syncs ocr_device.
+    v1 = _make_media_file(tmp_path, "v1.mp4")
+    v2 = _make_media_file(tmp_path, "v2.mp4")
+    out_parent = tmp_path / "batch_out"
+    av_probe = media_preflight.MediaProbeResult(
+        streams=(
+            media_preflight.MediaStream(
+                codec_type="video", codec_name="h264", width=640, height=360
+            ),
+            media_preflight.MediaStream(codec_type="audio", codec_name="aac", channels=2),
+        )
+    )
+    observed: list[tuple[str, str, str | None, str | None]] = []
+
+    def fake_run_full_pipeline(
+        video,
+        out_dir,
+        video_args,
+        _transcript_preflight,
+        _session,
+        *,
+        predecoded=None,
+        preloader=None,
+    ):
+        del predecoded
+        observed.append(
+            (
+                Path(video).name,
+                getattr(video_args, "_ocr_device", None),
+                preloader.clip_device,
+                preloader.florence_device,
+            )
+        )
+        if Path(video).name == "v1.mp4":
+            preloader.get_clip()
+            preloader.get_florence()
+            ocr = preloader.get_ocr_engine()
+            ocr.device = "cpu"
+        frames_result = _write_staged_frame_result(Path(out_dir) / "frames", Path(video).stem)
+        return SimpleNamespace(frames=frames_result)
+
+    monkeypatch.setattr(
+        cli,
+        "_preflight_transcript",
+        lambda _args: SimpleNamespace(
+            config=SimpleNamespace(stage_concurrency="auto"),
+            transcription_device="cuda",
+            effective_diarization_device="cuda",
+        ),
+    )
+    monkeypatch.setattr(
+        frame_preflight,
+        "preflight_frame_runtime",
+        lambda: frame_preflight.FrameRuntimePlatform("Linux", "x86_64"),
+    )
+    monkeypatch.setattr(full_pipeline, "resolve_frame_device", lambda _p: "cuda")
+    monkeypatch.setattr(
+        cli,
+        "_ensure_linux_paddle_runtime",
+        lambda *_a, **_kw: SimpleNamespace(ocr_device="gpu:0"),
+        raising=False,
+    )
+    monkeypatch.setattr(
+        cli,
+        "_preflight_runtime",
+        lambda _args, **_kw: cli._RuntimePreflight(
+            transcript_preflight=SimpleNamespace(
+                config=SimpleNamespace(stage_concurrency="auto"),
+                transcription_device="cuda",
+                effective_diarization_device="cuda",
+            ),
+            paddle_runtime=None,
+            ocr_device="gpu:0",
+            frame_device="cuda",
+        ),
+    )
+    monkeypatch.setattr(media_preflight, "probe_media", lambda _p: av_probe)
+    monkeypatch.setattr(cli, "_run_full_pipeline", fake_run_full_pipeline)
+
+    batch_preloader = frames_mod.ModelPreloader(
+        device="cuda:0",
+        need_florence=True,
+        need_ocr=True,
+        ocr_device="gpu:0",
+        keep_warm=True,
+        vram_probe=lambda: ample_24gb,
+    )
+    args = cli._parse_batch_args([str(v1), str(v2), "-o", str(out_parent)])
+    result = batch.run_batch(
+        args,
+        videos=args.videos,
+        preloader=batch_preloader,
+        prefetch_decode=lambda video, _a, *, frame_device, spill_dir, stop_event: _TrackingDecoded(
+            video, spill_dir
+        ),
+        install_signal_handlers=False,
+    )
+
+    assert result.exit_code == 0
+    assert observed == [
+        ("v1.mp4", "gpu:0", None, None),
+        ("v2.mp4", "cpu", "cpu", "cpu"),
+    ]
+
+
+def test_batch_stage_concurrency_serial_disables_prefetch_overlap(
+    tmp_path,
+    monkeypatch,
+):
+    v1 = _make_media_file(tmp_path, "v1.mp4")
+    v2 = _make_media_file(tmp_path, "v2.mp4")
+    out_parent = tmp_path / "batch_out"
+    events: list[str] = []
+
+    def fake_prefetch_decode(video, _video_args, *, frame_device, spill_dir, stop_event):
+        del frame_device, stop_event
+        events.append(f"decode:{Path(video).name}")
+        return _TrackingDecoded(video, spill_dir)
+
+    def fake_extract_keyframes(video, output_dir, _cfg, **_kwargs):
+        events.append(f"extract-start:{Path(video).name}")
+        time.sleep(0.08)
+        events.append(f"extract-end:{Path(video).name}")
+        return _write_staged_frame_result(output_dir, Path(video).stem)
+
+    monkeypatch.setattr(
+        frame_preflight,
+        "preflight_frame_runtime",
+        lambda: frame_preflight.FrameRuntimePlatform("Darwin", "arm64"),
+    )
+    monkeypatch.setattr(frame_preflight, "resolve_frame_execution_device", lambda _r: "cpu")
+    monkeypatch.setattr(media_preflight, "probe_media", lambda _p: _video_only_probe())
+    monkeypatch.setattr("keyframe.pipeline.extract_keyframes", fake_extract_keyframes)
+
+    args = cli._parse_batch_args(
+        [
+            str(v1),
+            str(v2),
+            "-o",
+            str(out_parent),
+            "--frames-only",
+            "--stage-concurrency",
+            "serial",
+        ]
+    )
+    result = batch.run_batch(
+        args,
+        videos=args.videos,
+        preloader=_StubWarmPreloader(),
+        prefetch_decode=fake_prefetch_decode,
+        install_signal_handlers=False,
+    )
+
+    assert result.exit_code == 0
+    assert events == [
+        "decode:v1.mp4",
+        "extract-start:v1.mp4",
+        "extract-end:v1.mp4",
+        "decode:v2.mp4",
+        "extract-start:v2.mp4",
+        "extract-end:v2.mp4",
+    ]

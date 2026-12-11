@@ -37,6 +37,7 @@ from keyframe.dedupe import (
 from keyframe.evidence import field_section_signatures, normalized_ocr_line_signatures
 from keyframe.merge import build_ocr_token_sets
 from keyframe.scoring import score_candidate_for_rep
+from keyframe.stage_scheduler import normalize_device_accelerator
 from keyframe.pipeline.contracts import CandidateRecord, candidate_records, candidate_to_caption_log_row
 from keyframe.visual import laplacian_sharpness
 
@@ -417,9 +418,7 @@ class ModelPreloader:
         return None
 
     def _can_retain_on_gpu(self, reserve_bytes, *, accelerator=None):
-        from keyframe.stage_scheduler import _normalize_device_accelerator
-
-        target_accel = accelerator or _normalize_device_accelerator(str(self._device or ""))
+        target_accel = accelerator or normalize_device_accelerator(str(self._device or ""))
         if target_accel is None:
             return True
         if not target_accel.startswith("cuda:"):
@@ -450,11 +449,7 @@ class ModelPreloader:
 
     def _get_torch_model(self, slot, *, other_slot, phase_key, label, loader):
         if self._keep_warm:
-            from keyframe.stage_scheduler import (
-                MIB,
-                PHASE_VRAM_MIB,
-                _normalize_device_accelerator,
-            )
+            from keyframe.stage_scheduler import MIB, PHASE_VRAM_MIB
 
             phase_bytes = PHASE_VRAM_MIB[phase_key] * MIB
             if (
@@ -464,8 +459,8 @@ class ModelPreloader:
             ):
                 self._offload_torch_model(other_slot)
             if self._ocr is not None and self.ocr_device.startswith("gpu:"):
-                frame_accel = _normalize_device_accelerator(str(self._device or ""))
-                ocr_accel = _normalize_device_accelerator(self.ocr_device)
+                frame_accel = normalize_device_accelerator(str(self._device or ""))
+                ocr_accel = normalize_device_accelerator(self.ocr_device)
                 if (
                     frame_accel is not None
                     and frame_accel == ocr_accel
@@ -523,13 +518,9 @@ class ModelPreloader:
         if not self._need_ocr:
             return None
         if self._keep_warm and self.ocr_device.startswith("gpu:"):
-            from keyframe.stage_scheduler import (
-                MIB,
-                PHASE_VRAM_MIB,
-                _normalize_device_accelerator,
-            )
+            from keyframe.stage_scheduler import MIB, PHASE_VRAM_MIB
 
-            ocr_accel = _normalize_device_accelerator(self.ocr_device)
+            ocr_accel = normalize_device_accelerator(self.ocr_device)
             if not self._can_retain_on_gpu(
                 PHASE_VRAM_MIB["frames.rescue_ocr"] * MIB * 2,
                 accelerator=ocr_accel,
@@ -577,9 +568,7 @@ class ModelPreloader:
         if self._keep_warm and not force:
             if not self._ocr_device.startswith("gpu:"):
                 return
-            from keyframe.stage_scheduler import _normalize_device_accelerator
-
-            ocr_accel = _normalize_device_accelerator(self._ocr_device)
+            ocr_accel = normalize_device_accelerator(self._ocr_device)
             if self._can_retain_on_gpu(
                 _WARM_IDLE_VRAM_RESERVE_BYTES,
                 accelerator=ocr_accel,
@@ -587,6 +576,25 @@ class ModelPreloader:
                 return
         self._ocr = None
         gc.collect()
+
+    def prepare_for_external_gpu_work(self):
+        if not self._keep_warm:
+            return
+        moved_torch = False
+        for slot in ("clip", "florence"):
+            bundle = getattr(self, f"_{slot}")
+            resident = getattr(self, f"_{slot}_resident_device")
+            if bundle is not None and resident not in (None, "cpu"):
+                self._move_torch_bundle(slot, "cpu")
+                moved_torch = True
+        released_ocr = False
+        if self._ocr is not None and self.ocr_device.startswith("gpu:"):
+            self.release_ocr_engine(force=True)
+            released_ocr = True
+        if moved_torch:
+            gc.collect()
+        if (moved_torch or released_ocr) and str(self._device).startswith("cuda"):
+            _empty_device_cache(self._device)
 
     def shutdown(self):
         self.release_clip(force=True)

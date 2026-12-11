@@ -2124,3 +2124,217 @@ def test_critical_path_preserves_diarization_retry_with_split_frame_intervals():
         )
         == "max(T, R, F_cpu) + max(D, F_gpu) + M + E"
     )
+
+
+def test_split_frame_critical_path_overlap_formula_invariants_and_validation():
+    from keyframe.full_pipeline import (
+        PipelineEvidence,
+        StageInterval,
+        critical_path_from_pipeline_evidence,
+    )
+    from keyframe.validation import expected_critical_path_seconds
+
+    # Post-transcription D overlaps initial F_cpu (t=10..14 vs t=0..15) before F_gpu starts.
+    evidence_post_d_overlaps_f_cpu = PipelineEvidence(
+        (
+            StageInterval("transcription", "initial", 0.0, 10.0, "completed"),
+            StageInterval("diarization", "post-transcription", 10.0, 14.0, "completed"),
+            StageInterval("frames_cpu", "initial", 0.0, 15.0, "completed"),
+            StageInterval("frames_gpu", "post-transcription", 15.0, 21.0, "completed"),
+        )
+    )
+    expression = critical_path_from_pipeline_evidence(
+        evidence_post_d_overlaps_f_cpu,
+        fallback_waited_for_diarization=False,
+    )
+    assert expression == "max(T + D, F_cpu) + F_gpu + M + E"
+    assert expected_critical_path_seconds(
+        expression,
+        {
+            "transcription": 10.0,
+            "diarization": 4.0,
+            "frames_cpu": 15.0,
+            "frames_gpu": 6.0,
+            "merge": 1.0,
+            "manifest": 0.5,
+        },
+    ) == pytest.approx(22.5)
+    assert expected_critical_path_seconds(
+        expression,
+        {
+            "transcription": 10.0,
+            "diarization": 4.0,
+            "frames_cpu_seconds": 15.0,
+            "frames_gpu_seconds": 6.0,
+            "merge": 1.0,
+            "manifest": 0.5,
+        },
+    ) == pytest.approx(22.5)
+
+    # Restored split-frame invariant: post-transcription D cannot start before T ends.
+    bad_post_d = PipelineEvidence(
+        (
+            StageInterval("transcription", "initial", 0.0, 10.0, "completed"),
+            StageInterval("diarization", "post-transcription", 9.0, 14.0, "completed"),
+            StageInterval("frames_cpu", "initial", 0.0, 8.0, "completed"),
+            StageInterval("frames_gpu", "post-transcription", 14.0, 20.0, "completed"),
+        )
+    )
+    with pytest.raises(
+        RuntimeError,
+        match="post-transcription diarization started before transcription completed",
+    ):
+        critical_path_from_pipeline_evidence(
+            bad_post_d,
+            fallback_waited_for_diarization=False,
+        )
+
+    # Restored split-frame invariant: fallback_waited_for_diarization requires initial D within T.
+    bad_fallback_wait = PipelineEvidence(
+        (
+            StageInterval("transcription", "initial", 0.0, 10.0, "completed"),
+            StageInterval("frames_cpu", "initial", 0.0, 8.0, "completed"),
+            StageInterval("frames_gpu", "post-transcription", 10.0, 16.0, "completed"),
+        )
+    )
+    with pytest.raises(
+        RuntimeError,
+        match="fallback wait evidence requires settled initial-wave diarization",
+    ):
+        critical_path_from_pipeline_evidence(
+            bad_fallback_wait,
+            fallback_waited_for_diarization=True,
+        )
+
+
+def test_faster_whisper_auto_fallback_accounts_for_running_frame_decode_handle(tmp_path):
+    import threading
+    from keyframe.stage_scheduler import GpuDeviceResources, GpuScheduler
+
+    events = []
+    output = tmp_path / "out"
+    decode_started = threading.Event()
+    decode_finished = threading.Event()
+
+    class _FallbackDecodeSupervisor(_FakeSupervisor):
+        def start_transcription(self, *args, **kwargs):
+            if self.transcription_attempts >= 1:
+                assert decode_finished.is_set(), (
+                    "CPU Whisper fallback must wait for running frames_cpu decode before launching"
+                )
+            return super().start_transcription(*args, **kwargs)
+
+        def complete(self, handle):
+            if handle.stage == "transcription" and handle.attempt == 1:
+                assert decode_started.wait(timeout=5.0)
+            return super().complete(handle)
+
+    preflight = _preflight(
+        runtime=LINUX,
+        backend="faster-whisper",
+        requested_backend="auto",
+        transcription_device="cuda",
+        diarization_device=None,
+        speaker_detection=False,
+        torch_cuda_available=False,
+    )
+    supervisor = _FallbackDecodeSupervisor(
+        output,
+        events,
+        effective_backend="faster-whisper",
+        fail_first_mlx=True,
+    )
+    resources = RuntimeResources(
+        16,
+        AMPLE_MEMORY,
+        gpu_devices=(GpuDeviceResources("cuda:0", 11 * GIB, 10 * GIB, "injected"),),
+    )
+    scheduler = StageScheduler("auto", resource_probe=lambda: resources)
+    gpu_scheduler = GpuScheduler("auto", resource_probe=lambda: resources)
+
+    def frame_decode_runner(_cancel_event):
+        events.append(("start-frames-cpu", None))
+        decode_started.set()
+        threading.Event().wait(0.05)
+        events.append(("finish-frames-cpu", None))
+        decode_finished.set()
+        return {"decoded_frames": 8}
+
+    def frame_gpu_runner(decoded):
+        assert decoded == {"decoded_frames": 8}
+        events.append(("start-frames-gpu", None))
+        return _FakeFrameGeneration(output, events)
+
+    result = run_supervised_full_pipeline(
+        tmp_path / "recording.mp4",
+        output,
+        preflight,
+        supervisor=supervisor,
+        frame_device="cpu",
+        frame_decode_runner=frame_decode_runner,
+        frame_runner=frame_gpu_runner,
+        scheduler=scheduler,
+        gpu_scheduler=gpu_scheduler,
+    )
+
+    assert result.transcript.fallback_used is True
+    assert result.fallback_waited_for_diarization is False
+    assert result.critical_path == "max(T, F_cpu) + F_gpu + M + E"
+    assert decode_finished.is_set()
+
+    # With CUDA Whisper fallback (torch_cuda_available=True) and ample RAM,
+    # fallback overlaps running frames_cpu and splits the CPU thread budget.
+    events_cuda = []
+    decode_started_cuda = threading.Event()
+    fallback_started_cuda = threading.Event()
+    fallback_thread_budgets: list[int] = []
+
+    class _CudaFallbackSupervisor(_FakeSupervisor):
+        def start_transcription(self, *args, **kwargs):
+            if self.transcription_attempts >= 1:
+                fallback_thread_budgets.append(kwargs["thread_budget"])
+                fallback_started_cuda.set()
+            return super().start_transcription(*args, **kwargs)
+
+        def complete(self, handle):
+            if handle.stage == "transcription" and handle.attempt == 1:
+                assert decode_started_cuda.wait(timeout=5.0)
+            return super().complete(handle)
+
+    cuda_output = tmp_path / "out_cuda"
+    cuda_preflight = _preflight(
+        runtime=LINUX,
+        backend="faster-whisper",
+        requested_backend="auto",
+        transcription_device="cuda",
+        diarization_device=None,
+        speaker_detection=False,
+        torch_cuda_available=True,
+    )
+    cuda_supervisor = _CudaFallbackSupervisor(
+        cuda_output,
+        events_cuda,
+        effective_backend="faster-whisper",
+        fail_first_mlx=True,
+    )
+
+    def cuda_decode_runner(_cancel_event):
+        decode_started_cuda.set()
+        assert fallback_started_cuda.wait(timeout=5.0)
+        return {"decoded_frames": 10}
+
+    cuda_result = run_supervised_full_pipeline(
+        tmp_path / "recording.mp4",
+        cuda_output,
+        cuda_preflight,
+        supervisor=cuda_supervisor,
+        frame_device="cuda",
+        frame_decode_runner=cuda_decode_runner,
+        frame_runner=lambda decoded: _FakeFrameGeneration(cuda_output, events_cuda),
+        scheduler=scheduler,
+        gpu_scheduler=gpu_scheduler,
+    )
+
+    assert cuda_result.transcript.fallback_used is True
+    assert fallback_thread_budgets == [8]
+    assert cuda_result.critical_path == "max(T, F_cpu) + F_gpu + M + E"

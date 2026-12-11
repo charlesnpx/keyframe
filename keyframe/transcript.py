@@ -949,34 +949,15 @@ def probe_cuda_available(
     timeout: float = 2.0,
 ) -> bool:
     """Return whether nvidia-smi reports a visible CUDA GPU without importing Torch."""
-    from keyframe.paddle_runtime import parse_nvidia_smi_devices
+    from keyframe.paddle_runtime import query_nvidia_smi_devices
 
-    env = os.environ if environ is None else environ
-    if "CUDA_VISIBLE_DEVICES" in env:
-        tokens = tuple(
-            token.strip()
-            for token in env.get("CUDA_VISIBLE_DEVICES", "").split(",")
-            if token.strip()
-        )
-        if not tokens or tokens == ("-1",):
-            return False
-    try:
-        result = subprocess.run(
-            (
-                "nvidia-smi",
-                "--query-gpu=index,uuid,name,compute_cap",
-                "--format=csv,noheader,nounits",
-            ),
-            check=False,
-            capture_output=True,
-            text=True,
+    return bool(
+        query_nvidia_smi_devices(
+            runner=subprocess.run,
+            environ=environ,
             timeout=timeout,
         )
-    except (OSError, subprocess.SubprocessError, TimeoutError):
-        return False
-    if result.returncode != 0:
-        return False
-    return bool(parse_nvidia_smi_devices(result.stdout, environ=env))
+    )
 
 
 def cuda_is_available() -> bool:

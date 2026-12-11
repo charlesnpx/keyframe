@@ -216,7 +216,7 @@ $keyframe ~/Downloads/meeting-recording.mp4
 
 1. **Pass 1 (streaming CLIP + dHash):** Sample frames at 0.5s intervals, compute compact dHash/metric metadata and CLIP vectors in bounded batches, allocate more clusters to visually novel scenes, and pick scored representatives. Source-resolution frames are released immediately.
 
-2. **Pass 2 (candidate cache + Florence-2 + OCR):** Re-decode only the finite candidate union into a private, lossless cache under the OS temporary directory (or `--frame-cache-dir`), verify it against the first-pass SHA-256 metadata, then caption and OCR in bounded batches before deterministic dedupe. Linux passes the selected `gpu:N` or `cpu` device explicitly to PaddleOCR. If GPU initialization or its first prediction fails and the same operation succeeds on CPU, that frame is retried once and the run continues on CPU.
+2. **Pass 2 (candidate cache + Florence-2 + OCR):** Re-decode only the finite candidate union into a private, lossless cache under the OS temporary directory (or `--frame-cache-dir`), verify it against the first-pass blake2b metadata, then caption and OCR in bounded batches before deterministic dedupe. Linux passes the selected `gpu:N` or `cpu` device explicitly to PaddleOCR. If GPU initialization or its first prediction fails and the same operation succeeds on CPU, that frame is retried once and the run continues on CPU.
 
 Scrolling a data table (visually different but semantically identical) gets collapsed, while a dropdown opening (visually similar but semantically distinct) gets preserved.
 

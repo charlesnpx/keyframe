@@ -17,6 +17,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from keyframe.paddle_runtime import match_visible_device, visible_cuda_tokens
+
 
 LOGGER = logging.getLogger(__name__)
 
@@ -141,7 +143,7 @@ class RuntimeResources:
         return None
 
 
-def _normalize_device_accelerator(device: str) -> str | None:
+def normalize_device_accelerator(device: str) -> str | None:
     normalized = device.strip().lower()
     if normalized in {"mlx", "mps"} or normalized.startswith("mps:"):
         return "apple:0"
@@ -184,7 +186,7 @@ class PhaseDemand:
 
     @property
     def accelerator(self) -> str | None:
-        return _normalize_device_accelerator(self.device)
+        return normalize_device_accelerator(self.device)
 
     @property
     def is_cpu(self) -> bool:
@@ -251,14 +253,7 @@ class StageDemand:
     def accelerator(self) -> str | None:
         """Return the exclusive physical accelerator owned by this stage."""
 
-        device = self.device.strip().lower()
-        if device in {"mlx", "mps"} or device.startswith("mps:"):
-            return "apple:0"
-        if device == "cuda":
-            return "cuda:0"
-        if device.startswith("cuda:"):
-            return device
-        return None
+        return normalize_device_accelerator(self.device)
 
     @property
     def owned_accelerators(self) -> frozenset[str]:
@@ -371,21 +366,19 @@ def diarization_demand(device: str) -> StageDemand:
 
 def frame_demand(device: str, *, ocr_device: str = "cpu") -> StageDemand:
     effective_device = device.strip().lower()
-    if (
-        effective_device != "cpu"
-        and effective_device != "mps"
-        and not effective_device.startswith("mps:")
-        and effective_device != "cuda"
-        and not effective_device.startswith("cuda:")
+    if effective_device != "cpu" and (
+        effective_device == "mlx"
+        or effective_device.startswith("gpu:")
+        or normalize_device_accelerator(effective_device) is None
     ):
         raise ValueError("frame device must be cpu, mps, or cuda")
     effective_ocr_device = ocr_device.strip().lower()
     if effective_ocr_device == "cpu":
         ocr_accelerators: tuple[str, ...] = ()
     elif re.fullmatch(r"gpu:\d+", effective_ocr_device):
-        ocr_accelerators = (
-            f"cuda:{int(effective_ocr_device.split(':', 1)[1])}",
-        )
+        ocr_accel = normalize_device_accelerator(effective_ocr_device)
+        assert ocr_accel is not None
+        ocr_accelerators = (ocr_accel,)
     else:
         raise ValueError("Paddle OCR device must be cpu or gpu:N")
     primary = StageDemand("frames", effective_device, FRAME_MEMORY_GIB * GIB)
@@ -413,7 +406,7 @@ def transcription_phase_demand(
 
     stage_demand = transcription_demand(model_name, backend=backend, device=device)
     effective_device = stage_demand.device
-    accel = _normalize_device_accelerator(effective_device)
+    accel = normalize_device_accelerator(effective_device)
     if backend == "faster-whisper":
         framework = "ct2"
         key = "transcription.faster-whisper"
@@ -445,7 +438,7 @@ def diarization_phase_demand(
     """Build a phase-level demand for speaker diarization."""
 
     stage_demand = diarization_demand(device)
-    accel = _normalize_device_accelerator(stage_demand.device)
+    accel = normalize_device_accelerator(stage_demand.device)
     vram_mib = (
         PHASE_VRAM_MIB["diarization"]
         if accel is not None and accel.startswith("cuda:")
@@ -485,7 +478,7 @@ def frame_phase_demand(
         "frames.dedupe_and_export",
     }
     effective_device = "cpu" if cpu_only else device.strip().lower()
-    accel = _normalize_device_accelerator(effective_device)
+    accel = normalize_device_accelerator(effective_device)
     is_cuda = accel is not None and accel.startswith("cuda:")
     if cpu_only:
         framework = "none"
@@ -512,16 +505,6 @@ def frame_phase_demand(
     )
 
 
-def _visible_cuda_tokens(environ: Mapping[str, str]) -> tuple[str, ...] | None:
-    if "CUDA_VISIBLE_DEVICES" not in environ:
-        return None
-    raw = environ.get("CUDA_VISIBLE_DEVICES", "")
-    tokens = tuple(token.strip() for token in raw.split(",") if token.strip())
-    if not tokens or tokens == ("-1",):
-        return ()
-    return tokens
-
-
 def parse_nvidia_smi_vram_devices(
     output: str,
     *,
@@ -530,16 +513,25 @@ def parse_nvidia_smi_vram_devices(
 ) -> tuple[GpuDeviceResources, ...]:
     """Parse nvidia-smi VRAM CSV rows and apply CUDA_VISIBLE_DEVICES remapping."""
 
-    rows: list[tuple[str, int, int]] = []
+    rows: list[tuple[str, str | None, int, int]] = []
     for raw_row in csv.reader(output.splitlines()):
-        if len(raw_row) != 3:
+        if len(raw_row) == 3:
+            physical_index = raw_row[0].strip()
+            uuid: str | None = None
+            raw_free = raw_row[1].strip()
+            raw_total = raw_row[2].strip()
+        elif len(raw_row) == 4:
+            physical_index = raw_row[0].strip()
+            uuid = raw_row[1].strip() or None
+            raw_free = raw_row[2].strip()
+            raw_total = raw_row[3].strip()
+        else:
             continue
-        physical_index = raw_row[0].strip()
         if not physical_index.isdigit():
             continue
         try:
-            free_mib = float(raw_row[1].strip())
-            total_mib = float(raw_row[2].strip())
+            free_mib = float(raw_free)
+            total_mib = float(raw_total)
         except ValueError:
             continue
         if (
@@ -551,24 +543,23 @@ def parse_nvidia_smi_vram_devices(
             continue
         total_bytes = int(round(total_mib)) * MIB
         free_bytes = min(total_bytes, int(round(free_mib)) * MIB)
-        rows.append((physical_index, total_bytes, free_bytes))
+        rows.append((physical_index, uuid, total_bytes, free_bytes))
 
-    tokens = _visible_cuda_tokens(os.environ if environ is None else environ)
+    tokens = visible_cuda_tokens(os.environ if environ is None else environ)
     if tokens is None:
         visible_rows = rows
     elif not tokens:
         visible_rows = []
     else:
-        rows_by_index = {row[0]: row for row in rows}
+        has_uuids = any(row[1] is not None for row in rows)
         visible_rows = []
         seen_indices: set[str] = set()
         for token in tokens:
             if token.startswith("-"):
                 break
-            if not token.isdigit():
-                # Without a UUID column we cannot safely map non-numeric tokens.
+            if not token.isdigit() and not has_uuids:
                 return ()
-            matched = rows_by_index.get(token)
+            matched = match_visible_device(token, rows)
             if matched is None:
                 break
             if matched[0] not in seen_indices:
@@ -582,7 +573,7 @@ def parse_nvidia_smi_vram_devices(
             free_vram_bytes=free_bytes,
             source=source,
         )
-        for logical_index, (_physical_index, total_bytes, free_bytes) in enumerate(
+        for logical_index, (_physical_index, _uuid, total_bytes, free_bytes) in enumerate(
             visible_rows
         )
     )
@@ -596,7 +587,7 @@ def probe_gpu_vram_resources(
     """Query live NVIDIA GPU VRAM via nvidia-smi without importing Torch."""
 
     env = os.environ if environ is None else environ
-    tokens = _visible_cuda_tokens(env)
+    tokens = visible_cuda_tokens(env)
     if tokens is not None and not tokens:
         return ()
     run = subprocess.run if runner is None else runner
@@ -604,7 +595,7 @@ def probe_gpu_vram_resources(
         result = run(
             [
                 "nvidia-smi",
-                "--query-gpu=index,memory.free,memory.total",
+                "--query-gpu=index,uuid,memory.free,memory.total",
                 "--format=csv,noheader,nounits",
             ],
             check=True,
@@ -1083,9 +1074,37 @@ class GpuScheduler:
             try:
                 while True:
                     active_snapshot = tuple(self._active_leases)
+                    pending_exclusive = (
+                        0
+                        if exclusive or accelerator is None
+                        else self._exclusive_waiters.get(accelerator, 0)
+                    )
+                    if not active_snapshot and pending_exclusive == 0:
+                        cpu_threads = max(1, os.cpu_count() or 1)
+                        lease = PhaseLease(
+                            demand=demand,
+                            cpu_threads=cpu_threads,
+                            coscheduled_at_launch=False,
+                            concurrent_gpu_leases_at_launch=0,
+                            free_vram_at_launch=None,
+                            exclusive=exclusive,
+                        )
+                        self._active_leases.append(lease)
+                        self.logger.info(
+                            "Phase lease acquired: stage=%s device=%s coscheduled=%s reason=%s",
+                            demand.stage,
+                            demand.device,
+                            lease.coscheduled_at_launch,
+                            "solo phase admitted",
+                        )
+                        return lease
+
+                    probe_cuda = needs_cuda and any(
+                        entry.accelerator == accelerator for entry in active_snapshot
+                    )
                     self._condition.release()
                     try:
-                        resources = self._probe_resources(needs_cuda=needs_cuda)
+                        resources = self._probe_resources(needs_cuda=probe_cuda)
                     finally:
                         self._condition.acquire()
 
@@ -1401,15 +1420,18 @@ def configure_worker_thread_budget(cpu_threads: int | None, *, torch_threads: bo
         pass
 
 
-def _handle_is_running(handle: Any) -> bool:
+def handle_is_running(handle: Any) -> bool:
     is_running = getattr(handle, "is_running", None)
     if callable(is_running):
         return bool(is_running())
-    process = handle.process
-    return process.pid is not None and process.is_alive()
+    process = getattr(handle, "process", None)
+    return process is not None and process.pid is not None and process.is_alive()
 
 
-def _handle_ended_at(handle: Any, clock: Callable[[], float]) -> float:
+def handle_ended_at(
+    handle: Any,
+    clock: Callable[[], float] | None = None,
+) -> float | None:
     ended_at = getattr(handle, "ended_at", None)
     if (
         isinstance(ended_at, (int, float))
@@ -1418,7 +1440,7 @@ def _handle_ended_at(handle: Any, clock: Callable[[], float]) -> float:
         and float(ended_at) >= 0
     ):
         return float(ended_at)
-    return clock()
+    return clock() if clock is not None else None
 
 
 def complete_transcription_with_auto_fallback(
@@ -1432,6 +1454,7 @@ def complete_transcription_with_auto_fallback(
     effective_backend: str,
     active_stages: Iterable[ActiveStage] = (),
     final_output_paths: Iterable[str | Path] = (),
+    torch_cuda_available: bool | None = None,
     clock: Callable[[], float] = time.monotonic,
 ) -> TranscriptionExecution:
     """Complete auto mode, relaunching eligible MLX or faster-whisper failures.
@@ -1443,7 +1466,6 @@ def complete_transcription_with_auto_fallback(
 
     from keyframe.stage_supervisor import (
         StageProtocolError,
-        StageSupervisorError,
         StageWorkerError,
     )
 
@@ -1464,10 +1486,12 @@ def complete_transcription_with_auto_fallback(
             ) from exc
 
         still_running = tuple(
-            active for active in active_stages if _handle_is_running(active.handle)
+            active for active in active_stages if handle_is_running(active.handle)
         )
         fallback_device = (
-            "cuda" if effective_backend == "faster-whisper" else "cpu"
+            "cuda"
+            if effective_backend == "faster-whisper" and torch_cuda_available is not False
+            else "cpu"
         )
         fallback = transcription_demand(
             model_name,
@@ -1484,16 +1508,21 @@ def complete_transcription_with_auto_fallback(
                 outcome = "completed"
                 try:
                     active.handle.wait()
-                except StageSupervisorError:
+                except SystemExit as wait_exc:
+                    if wait_exc.code in (None, 0):
+                        raise
+                    outcome = "failed"
+                except Exception:
                     outcome = "failed"
                     # Preserve the companion's cached failure for its owner. A
-                    # diarization failure must not suppress a valid transcript.
-                    pass
+                    # diarization or frame-decode failure must not suppress a valid transcript.
                 finally:
+                    ended_at = handle_ended_at(active.handle, clock)
+                    assert ended_at is not None
                     settled_active_stages.append(
                         (
                             active.demand.stage,
-                            _handle_ended_at(active.handle, clock),
+                            ended_at,
                             outcome,
                         )
                     )

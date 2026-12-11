@@ -173,7 +173,7 @@ def _normalize_python_executable(executable: str) -> str:
 def _normalize_cuda_visible_devices(environ: Mapping[str, str]) -> str:
     if "CUDA_VISIBLE_DEVICES" not in environ:
         return "<unset>"
-    tokens = _visible_tokens(environ)
+    tokens = visible_cuda_tokens(environ)
     if not tokens:
         return "<none>"
     return ",".join(tokens)
@@ -213,27 +213,36 @@ def _parse_runtime_fingerprint(raw: Any) -> dict[str, str] | None:
     return parsed
 
 
-def _visible_tokens(environ: Mapping[str, str]) -> tuple[str, ...] | None:
-    if "CUDA_VISIBLE_DEVICES" not in environ:
+def visible_cuda_tokens(
+    environ: Mapping[str, str] | None = None,
+) -> tuple[str, ...] | None:
+    env = os.environ if environ is None else environ
+    if "CUDA_VISIBLE_DEVICES" not in env:
         return None
-    raw = environ.get("CUDA_VISIBLE_DEVICES", "")
+    raw = env.get("CUDA_VISIBLE_DEVICES", "")
     tokens = tuple(token.strip() for token in raw.split(",") if token.strip())
     if not tokens or tokens == ("-1",):
         return ()
     return tokens
 
 
-def _match_visible_device(
+def match_visible_device(
     token: str,
-    rows: Sequence[tuple[str, str, str, tuple[int, int], str | None]],
-) -> tuple[str, str, str, tuple[int, int], str | None] | None:
+    rows: Sequence[Any],
+    *,
+    index_getter: Callable[[Any], str] = lambda row: row[0],
+    uuid_getter: Callable[[Any], str | None] = lambda row: row[1],
+) -> Any | None:
+    if token.startswith("-"):
+        return None
     if token.isdigit():
-        return next((row for row in rows if row[0] == token), None)
+        return next((row for row in rows if index_getter(row) == token), None)
     token_lower = token.lower()
     matches = tuple(
         row
         for row in rows
-        if row[1].lower() == token_lower or row[1].lower().startswith(token_lower)
+        if (uuid := uuid_getter(row))
+        and (uuid.lower() == token_lower or uuid.lower().startswith(token_lower))
     )
     return matches[0] if len(matches) == 1 else None
 
@@ -261,13 +270,13 @@ def parse_nvidia_smi_devices(
             continue
         rows.append((physical_index, uuid, name, capability, driver_version))
 
-    tokens = _visible_tokens(os.environ if environ is None else environ)
+    tokens = visible_cuda_tokens(os.environ if environ is None else environ)
     if tokens is None:
         visible_rows = rows
     else:
         visible_rows = []
         for token in tokens:
-            matched = _match_visible_device(token, rows)
+            matched = match_visible_device(token, rows)
             if matched is not None and matched not in visible_rows:
                 visible_rows.append(matched)
     return tuple(
@@ -326,13 +335,14 @@ def _run_probe(
         return None
 
 
-def _probe_nvidia_smi_lightweight(
+def query_nvidia_smi_devices(
     *,
-    runner: Callable[..., subprocess.CompletedProcess],
-    environ: Mapping[str, str],
+    runner: Callable[..., subprocess.CompletedProcess] = _default_runner,
+    environ: Mapping[str, str] | None = None,
     timeout: float = 5.0,
 ) -> tuple[NvidiaDevice, ...]:
-    if _visible_tokens(environ) == ():
+    env = os.environ if environ is None else environ
+    if visible_cuda_tokens(env) == ():
         return ()
     query = _run_probe(
         runner,
@@ -345,7 +355,7 @@ def _probe_nvidia_smi_lightweight(
     )
     if query is None or query.returncode != 0:
         return ()
-    return parse_nvidia_smi_devices(query.stdout, environ=environ)
+    return parse_nvidia_smi_devices(query.stdout, environ=env)
 
 
 def probe_nvidia(
@@ -358,10 +368,10 @@ def probe_nvidia(
     """Probe NVIDIA visibility without importing Torch or Paddle in this process."""
 
     environ = os.environ if environ is None else environ
-    if _visible_tokens(environ) == ():
+    if visible_cuda_tokens(environ) == ():
         return NvidiaProbe(reason="CUDA_VISIBLE_DEVICES hides all NVIDIA devices")
 
-    smi_devices = _probe_nvidia_smi_lightweight(
+    smi_devices = query_nvidia_smi_devices(
         runner=runner,
         environ=environ,
         timeout=timeout,
@@ -681,7 +691,7 @@ class PaddleRuntimeManager:
         if self._has_rocm_signal(environ):
             return None
 
-        smi_devices = _probe_nvidia_smi_lightweight(
+        smi_devices = query_nvidia_smi_devices(
             runner=self.runner,
             environ=environ,
         )
