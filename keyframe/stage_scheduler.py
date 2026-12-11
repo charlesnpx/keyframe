@@ -931,10 +931,13 @@ class GpuScheduler:
         if self.policy == "serial" and active:
             return False, "stage-concurrency=serial allows at most one active phase"
 
+        candidate_accel = demand.accelerator
+        if candidate_accel is not None and not exclusive and pending_exclusive_waiters > 0:
+            return False, f"{candidate_accel} has an exclusive OOM retry waiting"
+
         if not active:
             return True, "solo phase admitted"
 
-        candidate_accel = demand.accelerator
         if exclusive and candidate_accel is not None:
             if any(entry.accelerator == candidate_accel for entry in active):
                 return (
@@ -950,8 +953,6 @@ class GpuScheduler:
                 for entry in active
             ):
                 return False, f"{candidate_accel} is held exclusively for OOM retry"
-            if pending_exclusive_waiters > 0:
-                return False, f"{candidate_accel} has an exclusive OOM retry waiting"
 
         if candidate_accel == "apple:0":
             if any(entry.accelerator == "apple:0" for entry in active):
