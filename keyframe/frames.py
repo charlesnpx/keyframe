@@ -346,21 +346,6 @@ def _empty_device_cache(device):
 _WARM_IDLE_VRAM_RESERVE_BYTES = 6 * 1024**3
 
 
-def _normalize_preloader_accelerator(device):
-    dev = str(device or "").strip().lower()
-    if dev == "mps" or dev.startswith("mps:"):
-        return "apple:0"
-    if dev == "cuda":
-        return "cuda:0"
-    if dev.startswith("cuda:"):
-        return dev
-    if dev.startswith("gpu:"):
-        suffix = dev.split(":", 1)[1]
-        if suffix.isdigit():
-            return f"cuda:{int(suffix)}"
-    return None
-
-
 def _move_torch_module(model, target_device):
     moved = model.to(target_device)
     return model if moved is None else moved
@@ -404,10 +389,6 @@ class ModelPreloader:
         self._florence_resident_device = None
 
     @property
-    def keep_warm(self):
-        return self._keep_warm
-
-    @property
     def clip_device(self):
         return self._clip_resident_device
 
@@ -419,8 +400,7 @@ class ModelPreloader:
         if not accelerator or not accelerator.startswith("cuda:"):
             return None
         from keyframe.stage_scheduler import (
-            GPU_VRAM_MIN_SAFETY_MARGIN_BYTES,
-            GPU_VRAM_SAFETY_MARGIN_RATIO,
+            gpu_vram_safety_margin_bytes,
             probe_gpu_vram_resources,
         )
 
@@ -431,17 +411,15 @@ class ModelPreloader:
             return None
         for gpu in devices or ():
             if getattr(gpu, "accelerator", None) == accelerator:
-                total = int(gpu.total_vram_bytes)
-                free = int(gpu.free_vram_bytes)
-                safety_margin = max(
-                    GPU_VRAM_MIN_SAFETY_MARGIN_BYTES,
-                    int(total * GPU_VRAM_SAFETY_MARGIN_RATIO),
+                return int(gpu.free_vram_bytes) - gpu_vram_safety_margin_bytes(
+                    int(gpu.total_vram_bytes)
                 )
-                return free - safety_margin
         return None
 
     def _can_retain_on_gpu(self, reserve_bytes, *, accelerator=None):
-        target_accel = accelerator or _normalize_preloader_accelerator(self._device)
+        from keyframe.stage_scheduler import _normalize_device_accelerator
+
+        target_accel = accelerator or _normalize_device_accelerator(str(self._device or ""))
         if target_accel is None:
             return True
         if not target_accel.startswith("cuda:"):
@@ -451,95 +429,114 @@ class ModelPreloader:
             return False
         return usable >= int(reserve_bytes)
 
-    def offload_clip(self):
-        if self._clip is None:
+    def _move_torch_bundle(self, slot, target_device):
+        bundle = getattr(self, f"_{slot}")
+        if bundle is None:
+            return
+        model, *rest = bundle
+        model = _move_torch_module(model, target_device)
+        setattr(self, f"_{slot}", (model, *rest))
+        setattr(self, f"_{slot}_resident_device", str(target_device))
+
+    def _offload_torch_model(self, slot):
+        if getattr(self, f"_{slot}") is None:
             return False
-        if str(self._device) == "cpu" or self._clip_resident_device == "cpu":
+        if str(self._device) == "cpu" or getattr(self, f"_{slot}_resident_device") == "cpu":
             return False
-        model, preprocess, tokenizer = self._clip
-        model = _move_torch_module(model, "cpu")
-        self._clip = (model, preprocess, tokenizer)
-        self._clip_resident_device = "cpu"
+        self._move_torch_bundle(slot, "cpu")
         gc.collect()
         _empty_device_cache(self._device)
         return True
 
-    def offload_florence(self):
-        if self._florence is None:
-            return False
-        if str(self._device) == "cpu" or self._florence_resident_device == "cpu":
-            return False
-        model, processor = self._florence
-        model = _move_torch_module(model, "cpu")
-        self._florence = (model, processor)
-        self._florence_resident_device = "cpu"
+    def _get_torch_model(self, slot, *, other_slot, phase_key, label, loader):
+        if self._keep_warm:
+            from keyframe.stage_scheduler import (
+                MIB,
+                PHASE_VRAM_MIB,
+                _normalize_device_accelerator,
+            )
+
+            phase_bytes = PHASE_VRAM_MIB[phase_key] * MIB
+            if (
+                getattr(self, f"_{other_slot}") is not None
+                and getattr(self, f"_{other_slot}_resident_device") not in (None, "cpu")
+                and not self._can_retain_on_gpu(phase_bytes)
+            ):
+                self._offload_torch_model(other_slot)
+            if self._ocr is not None and self.ocr_device.startswith("gpu:"):
+                frame_accel = _normalize_device_accelerator(str(self._device or ""))
+                ocr_accel = _normalize_device_accelerator(self.ocr_device)
+                if (
+                    frame_accel is not None
+                    and frame_accel == ocr_accel
+                    and not self._can_retain_on_gpu(
+                        phase_bytes * 2,
+                        accelerator=ocr_accel,
+                    )
+                ):
+                    self.release_ocr_engine(force=True)
+
+        if getattr(self, f"_{slot}") is None:
+            print(f"  Loading {label}...")
+            setattr(self, f"_{slot}", loader(self._device))
+            setattr(self, f"_{slot}_resident_device", str(self._device))
+        elif getattr(self, f"_{slot}_resident_device") != str(self._device):
+            self._move_torch_bundle(slot, self._device)
+        return getattr(self, f"_{slot}")
+
+    def _release_torch_model(self, slot, *, force=False):
+        if getattr(self, f"_{slot}") is None:
+            return
+        if self._keep_warm and not force:
+            if str(self._device) == "cpu":
+                return
+            if self._can_retain_on_gpu(_WARM_IDLE_VRAM_RESERVE_BYTES):
+                return
+            self._offload_torch_model(slot)
+            return
+        setattr(self, f"_{slot}", None)
+        setattr(self, f"_{slot}_resident_device", None)
         gc.collect()
         _empty_device_cache(self._device)
-        return True
-
-    def offload_all(self):
-        self.offload_clip()
-        self.offload_florence()
 
     def get_clip(self):
-        if (
-            self._keep_warm
-            and self._florence is not None
-            and self._florence_resident_device not in (None, "cpu")
-        ):
-            from keyframe.stage_scheduler import MIB, PHASE_VRAM_MIB
-
-            if not self._can_retain_on_gpu(PHASE_VRAM_MIB["frames.clip_embed"] * MIB):
-                self.offload_florence()
-        if self._clip is None:
-            print("  Loading CLIP...")
-            self._clip = _load_clip(self._device)
-            self._clip_resident_device = str(self._device)
-        elif self._clip_resident_device != str(self._device):
-            model, preprocess, tokenizer = self._clip
-            model = _move_torch_module(model, self._device)
-            self._clip = (model, preprocess, tokenizer)
-            self._clip_resident_device = str(self._device)
-        return self._clip
+        return self._get_torch_model(
+            "clip",
+            other_slot="florence",
+            phase_key="frames.clip_embed",
+            label="CLIP",
+            loader=_load_clip,
+        )
 
     def get_florence(self):
         if not self._need_florence:
             raise RuntimeError("Florence-2 was not requested")
-        if (
-            self._keep_warm
-            and self._clip is not None
-            and self._clip_resident_device not in (None, "cpu")
-        ):
-            from keyframe.stage_scheduler import MIB, PHASE_VRAM_MIB
-
-            if not self._can_retain_on_gpu(
-                PHASE_VRAM_MIB["frames.florence_caption"] * MIB
-            ):
-                self.offload_clip()
-        if self._florence is None:
-            print("  Loading Florence-2...")
-            self._florence = _load_florence(self._device)
-            self._florence_resident_device = str(self._device)
-        elif self._florence_resident_device != str(self._device):
-            model, processor = self._florence
-            model = _move_torch_module(model, self._device)
-            self._florence = (model, processor)
-            self._florence_resident_device = str(self._device)
-        return self._florence
+        return self._get_torch_model(
+            "florence",
+            other_slot="clip",
+            phase_key="frames.florence_caption",
+            label="Florence-2",
+            loader=_load_florence,
+        )
 
     def get_ocr_engine(self, *, propagate_cuda_oom=False):
         if not self._need_ocr:
             return None
-        if self._ocr is None:
-            if self._keep_warm and self._ocr_device.startswith("gpu:"):
-                from keyframe.stage_scheduler import MIB, PHASE_VRAM_MIB
+        if self._keep_warm and self.ocr_device.startswith("gpu:"):
+            from keyframe.stage_scheduler import (
+                MIB,
+                PHASE_VRAM_MIB,
+                _normalize_device_accelerator,
+            )
 
-                ocr_accel = _normalize_preloader_accelerator(self._ocr_device)
-                if not self._can_retain_on_gpu(
-                    PHASE_VRAM_MIB["frames.rescue_ocr"] * MIB * 2,
-                    accelerator=ocr_accel,
-                ):
-                    self.offload_all()
+            ocr_accel = _normalize_device_accelerator(self.ocr_device)
+            if not self._can_retain_on_gpu(
+                PHASE_VRAM_MIB["frames.rescue_ocr"] * MIB * 2,
+                accelerator=ocr_accel,
+            ):
+                self._offload_torch_model("clip")
+                self._offload_torch_model("florence")
+        if self._ocr is None:
             print(f"  Loading PaddleOCR on {self._ocr_device}...")
             self._ocr = _load_ocr_engine(
                 self._ocr_device,
@@ -563,34 +560,10 @@ class ModelPreloader:
         return self._paddle_runtime
 
     def release_clip(self, *, force=False):
-        if self._clip is None:
-            return
-        if self._keep_warm and not force:
-            if str(self._device) == "cpu":
-                return
-            if self._can_retain_on_gpu(_WARM_IDLE_VRAM_RESERVE_BYTES):
-                return
-            self.offload_clip()
-            return
-        self._clip = None
-        self._clip_resident_device = None
-        gc.collect()
-        _empty_device_cache(self._device)
+        self._release_torch_model("clip", force=force)
 
     def release_florence(self, *, force=False):
-        if self._florence is None:
-            return
-        if self._keep_warm and not force:
-            if str(self._device) == "cpu":
-                return
-            if self._can_retain_on_gpu(_WARM_IDLE_VRAM_RESERVE_BYTES):
-                return
-            self.offload_florence()
-            return
-        self._florence = None
-        self._florence_resident_device = None
-        gc.collect()
-        _empty_device_cache(self._device)
+        self._release_torch_model("florence", force=force)
 
     def release_ocr_engine(self, *, force=False):
         if self._ocr is None:
@@ -604,7 +577,9 @@ class ModelPreloader:
         if self._keep_warm and not force:
             if not self._ocr_device.startswith("gpu:"):
                 return
-            ocr_accel = _normalize_preloader_accelerator(self._ocr_device)
+            from keyframe.stage_scheduler import _normalize_device_accelerator
+
+            ocr_accel = _normalize_device_accelerator(self._ocr_device)
             if self._can_retain_on_gpu(
                 _WARM_IDLE_VRAM_RESERVE_BYTES,
                 accelerator=ocr_accel,
@@ -613,16 +588,10 @@ class ModelPreloader:
         self._ocr = None
         gc.collect()
 
-    def release_all(self):
+    def shutdown(self):
         self.release_clip(force=True)
         self.release_florence(force=True)
         self.release_ocr_engine(force=True)
-
-    def close(self):
-        self.release_all()
-
-    def shutdown(self):
-        self.release_all()
 
 
 # ── CLIP model (shared across passes) ──────────────────────────────────────

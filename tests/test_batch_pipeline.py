@@ -83,29 +83,35 @@ def _write_staged_frame_result(output_dir: Path, label: str) -> KeyframeExtracti
 
 
 class _TrackingDecoded:
-    def __init__(self, video: Path, spill_dir: Path) -> None:
+    def __init__(
+        self,
+        video: Path,
+        spill_dir: Path,
+        *,
+        on_cleanup=None,
+    ) -> None:
         self.video = video
         self.spill_dir = spill_dir
         self.spill_file = spill_dir / "crops.bin"
         self.spill_file.write_bytes(b"crops")
         self.cleaned = False
+        self._on_cleanup = on_cleanup
 
     def cleanup(self) -> None:
+        if self.cleaned:
+            return
         self.cleaned = True
         self.spill_file.unlink(missing_ok=True)
+        if self._on_cleanup is not None:
+            self._on_cleanup()
 
 
 class _StubWarmPreloader:
     def __init__(self) -> None:
-        self.keep_warm = True
-        self.release_all_calls = 0
-        self.close_calls = 0
+        self.shutdown_calls = 0
 
-    def release_all(self) -> None:
-        self.release_all_calls += 1
-
-    def close(self) -> None:
-        self.close_calls += 1
+    def shutdown(self) -> None:
+        self.shutdown_calls += 1
 
 
 def _assert_clean_output_dir(out_dir: Path) -> None:
@@ -225,7 +231,7 @@ def test_multi_video_batch_reuses_warm_preloader_and_runs_preflight_once(
     assert preflight_calls == 1
     assert preloader_creations == 1
     assert seen_preloaders == [stub_preloader, stub_preloader]
-    assert stub_preloader.close_calls == 1
+    assert stub_preloader.shutdown_calls == 1
     assert all(item.cleaned for item in created_decoded)
     assert list(spill_root.glob("keyframe-prefetch-*")) == []
 
@@ -289,8 +295,7 @@ def test_single_video_failure_is_isolated_and_resets_tainted_gpu_state(
     assert run_result.exit_code == 1
     assert [r.status for r in run_result.results] == ["error", "ok"]
     assert "CUDA out of memory" in (run_result.results[0].error or "")
-    assert stub_preloader.release_all_calls == 1
-    assert stub_preloader.close_calls == 1
+    assert stub_preloader.shutdown_calls == 2
     assert all(item.cleaned for item in created_decoded)
     assert list(spill_root.glob("keyframe-prefetch-*")) == []
 
@@ -312,41 +317,52 @@ def test_prefetch_queue_bounds_in_flight_crop_buffers_to_at_most_one(
 
     state_lock = threading.Lock()
     prefetched_order: list[str] = []
-    unconsumed_prefetched = 0
-    max_unconsumed_prefetched = 0
+    live_buffers = 0
+    max_live_buffers = 0
     v2_prefetched = threading.Event()
+    v3_prefetched = threading.Event()
     v3_started_while_v1_active = False
-    v1_active = False
+    v4_started_while_v2_active = False
+    active_video: str | None = None
+
+    def _on_decoded_cleanup() -> None:
+        nonlocal live_buffers
+        with state_lock:
+            live_buffers -= 1
 
     def fake_prefetch_decode(video, _video_args, *, frame_device, spill_dir, stop_event):
-        nonlocal unconsumed_prefetched, max_unconsumed_prefetched, v3_started_while_v1_active
+        nonlocal live_buffers, max_live_buffers
+        nonlocal v3_started_while_v1_active, v4_started_while_v2_active
         del frame_device, stop_event
         name = Path(video).name
         with state_lock:
             prefetched_order.append(name)
-            if name == "v3.mp4" and v1_active:
+            if name == "v3.mp4" and active_video == "v1.mp4":
                 v3_started_while_v1_active = True
-            unconsumed_prefetched += 1
-            max_unconsumed_prefetched = max(
-                max_unconsumed_prefetched, unconsumed_prefetched
-            )
-        decoded = _TrackingDecoded(video, spill_dir)
+            if name == "v4.mp4" and active_video == "v2.mp4":
+                v4_started_while_v2_active = True
+            live_buffers += 1
+            max_live_buffers = max(max_live_buffers, live_buffers)
+        decoded = _TrackingDecoded(video, spill_dir, on_cleanup=_on_decoded_cleanup)
         if name == "v2.mp4":
             v2_prefetched.set()
+        elif name == "v3.mp4":
+            v3_prefetched.set()
         return decoded
 
     def fake_extract_keyframes(video, output_dir, _cfg, **_kwargs):
-        nonlocal unconsumed_prefetched, v1_active
+        nonlocal active_video
         name = Path(video).name
         with state_lock:
-            unconsumed_prefetched -= 1
-            if name == "v1.mp4":
-                v1_active = True
+            active_video = name
         if name == "v1.mp4":
             assert v2_prefetched.wait(timeout=2.0), "v2 should overlap v1 execution"
-            time.sleep(0.08)
-            with state_lock:
-                v1_active = False
+            time.sleep(0.05)
+        elif name == "v2.mp4":
+            assert v3_prefetched.wait(timeout=2.0), "v3 should overlap v2 execution"
+            time.sleep(0.05)
+        with state_lock:
+            active_video = None
         return _write_staged_frame_result(Path(output_dir), Path(video).stem)
 
     monkeypatch.setattr(
@@ -379,7 +395,10 @@ def test_prefetch_queue_bounds_in_flight_crop_buffers_to_at_most_one(
     assert run_result.exit_code == 0
     assert prefetched_order == ["v1.mp4", "v2.mp4", "v3.mp4", "v4.mp4"]
     assert v3_started_while_v1_active is False
-    assert max_unconsumed_prefetched == 1
+    assert v4_started_while_v2_active is False
+    # At most 1 active consumer buffer + 1 queued prefetch buffer in flight.
+    assert max_live_buffers == 2
+    assert live_buffers == 0
     assert list(spill_root.glob("keyframe-prefetch-*")) == []
 
 
@@ -456,7 +475,7 @@ def test_sigint_clean_shutdown_leaves_no_orphan_threads_or_stale_locks(
     assert len(run_result.results) == 1
     assert run_result.results[0].status == "cancelled"
     assert v3_touched is False
-    assert stub_preloader.close_calls == 1
+    assert stub_preloader.shutdown_calls == 1
     assert all(t.name != "keyframe-batch-prefetch" for t in threading.enumerate())
     assert list(spill_root.glob("keyframe-prefetch-*")) == []
 
@@ -645,6 +664,467 @@ def test_warm_model_preloader_cpu_offload_and_reactivation_across_videos(monkeyp
     preloader.release_florence()
     assert preloader.florence_device == "cuda:0"
 
-    preloader.close()
+    preloader.shutdown()
     assert preloader.clip_device is None
     assert preloader.florence_device is None
+
+
+def test_batch_output_dir_deduplicates_colliding_stems_with_and_without_output(
+    tmp_path,
+    monkeypatch,
+):
+    mp4 = _make_media_file(tmp_path, "meeting.mp4")
+    mkv = _make_media_file(tmp_path, "meeting.mkv")
+    dir_a = tmp_path / "a"
+    dir_b = tmp_path / "b"
+    dir_a.mkdir()
+    dir_b.mkdir()
+    nested_a = _make_media_file(dir_a, "meeting.mp4")
+    nested_b = _make_media_file(dir_b, "meeting.mp4")
+    out_parent = tmp_path / "explicit_out"
+
+    monkeypatch.setattr(
+        frame_preflight,
+        "preflight_frame_runtime",
+        lambda: frame_preflight.FrameRuntimePlatform("Darwin", "arm64"),
+    )
+    monkeypatch.setattr(frame_preflight, "resolve_frame_execution_device", lambda _r: "cpu")
+    monkeypatch.setattr(media_preflight, "probe_media", lambda _p: _video_only_probe())
+    monkeypatch.setattr(
+        "keyframe.pipeline.extract_keyframes",
+        lambda video, output_dir, _cfg, **_kw: _write_staged_frame_result(
+            Path(output_dir), Path(video).name
+        ),
+    )
+
+    def fake_prefetch_decode(video, _video_args, *, frame_device, spill_dir, stop_event):
+        del frame_device, stop_event
+        return _TrackingDecoded(video, spill_dir)
+
+    default_args = cli._parse_batch_args([str(mp4), str(mkv), "--frames-only"])
+    default_result = batch.run_batch(
+        default_args,
+        videos=default_args.videos,
+        preloader=_StubWarmPreloader(),
+        prefetch_decode=fake_prefetch_decode,
+        install_signal_handlers=False,
+    )
+    assert default_result.exit_code == 0
+    assert [r.output_dir for r in default_result.results] == [
+        str((tmp_path / "meeting_extracted").resolve()),
+        str((tmp_path / "meeting_2_extracted").resolve()),
+    ]
+    m1 = json.loads((tmp_path / "meeting_extracted" / "frames" / "manifest.json").read_text())
+    m2 = json.loads((tmp_path / "meeting_2_extracted" / "frames" / "manifest.json").read_text())
+    assert m1["metadata"]["generation"] == "meeting.mp4"
+    assert m2["metadata"]["generation"] == "meeting.mkv"
+
+    explicit_args = cli._parse_batch_args(
+        [str(nested_a), str(nested_b), "-o", str(out_parent), "--frames-only"]
+    )
+    explicit_result = batch.run_batch(
+        explicit_args,
+        videos=explicit_args.videos,
+        preloader=_StubWarmPreloader(),
+        prefetch_decode=fake_prefetch_decode,
+        install_signal_handlers=False,
+    )
+    assert explicit_result.exit_code == 0
+    assert [r.output_dir for r in explicit_result.results] == [
+        str((out_parent / "meeting_extracted").resolve()),
+        str((out_parent / "meeting_2_extracted").resolve()),
+    ]
+
+
+def test_warm_preloader_gpu_ocr_eviction_mid_pipeline_release_and_oom_shutdown(
+    tmp_path,
+    monkeypatch,
+):
+    from keyframe.pipeline import orchestrator
+    from keyframe.pipeline.config import KeyframeExtractionConfig
+    from keyframe.pipeline.context import make_context
+    from keyframe.pipeline.trace import NoOpTraceSink
+    from keyframe.stage_scheduler import GpuScheduler, RuntimeResources, transcription_phase_demand
+
+    class _FakeTorchModule:
+        def __init__(self, device: str) -> None:
+            self.device = str(device)
+
+        def to(self, target_device: str):
+            self.device = str(target_device)
+            return self
+
+    class _FakeOcrEngine:
+        def __init__(self, device: str) -> None:
+            self.device = device
+            self.runtime_selection = None
+            self.propagate_cuda_oom = False
+
+    ocr_loads = 0
+
+    def fake_load_ocr(ocr_device="cpu", _runtime=None, *, propagate_cuda_oom=False):
+        nonlocal ocr_loads
+        ocr_loads += 1
+        engine = _FakeOcrEngine(ocr_device)
+        engine.propagate_cuda_oom = propagate_cuda_oom
+        return engine
+
+    monkeypatch.setattr(frames_mod, "_is_macos", lambda: False)
+    monkeypatch.setattr(
+        frames_mod, "_load_clip", lambda dev: (_FakeTorchModule(dev), object(), object())
+    )
+    monkeypatch.setattr(
+        frames_mod, "_load_florence", lambda dev: (_FakeTorchModule(dev), object())
+    )
+    monkeypatch.setattr(frames_mod, "_load_ocr_engine", fake_load_ocr)
+    monkeypatch.setattr(frames_mod, "_empty_device_cache", lambda _d: None)
+
+    ample_24gb = (
+        GpuDeviceResources(
+            accelerator="cuda:0",
+            total_vram_bytes=24 * GIB,
+            free_vram_bytes=20 * GIB,
+            source="injected",
+        ),
+    )
+    # 24 GiB safety margin = 3.6 GiB; 5.5 GiB free => 1.9 GiB usable (< 2 GiB clip x2)
+    clip_cross_tight = (
+        GpuDeviceResources(
+            accelerator="cuda:0",
+            total_vram_bytes=24 * GIB,
+            free_vram_bytes=int(5.5 * GIB),
+            source="injected",
+        ),
+    )
+    # 7.0 GiB free => 3.4 GiB usable (< 4 GiB florence x2 / ocr x2)
+    florence_cross_tight = (
+        GpuDeviceResources(
+            accelerator="cuda:0",
+            total_vram_bytes=24 * GIB,
+            free_vram_bytes=7 * GIB,
+            source="injected",
+        ),
+    )
+
+    preloader = frames_mod.ModelPreloader(
+        device="cuda:0",
+        need_florence=True,
+        need_ocr=True,
+        ocr_device="gpu:0",
+        keep_warm=True,
+        vram_probe=lambda: ample_24gb,
+    )
+
+    # 1. Cross-framework VRAM pressure evicts warm GPU PaddleOCR on get_clip().
+    preloader.get_ocr_engine()
+    assert ocr_loads == 1
+    assert preloader._ocr is not None
+    preloader._vram_probe = lambda: clip_cross_tight
+    preloader.get_clip()
+    assert preloader._ocr is None
+    assert preloader.clip_device == "cuda:0"
+
+    # 2. Cross-framework VRAM pressure evicts warm GPU PaddleOCR on get_florence().
+    preloader._vram_probe = lambda: ample_24gb
+    preloader.get_ocr_engine()
+    assert ocr_loads == 2
+    preloader._vram_probe = lambda: florence_cross_tight
+    preloader.get_florence()
+    assert preloader._ocr is None
+    assert preloader.florence_device == "cuda:0"
+
+    # 3. Already-loaded GPU PaddleOCR still runs tight-VRAM offload guard on get_ocr_engine().
+    preloader._vram_probe = lambda: ample_24gb
+    preloader.get_clip()
+    preloader.get_florence()
+    ocr_engine = preloader.get_ocr_engine()
+    assert ocr_loads == 3
+    assert preloader.clip_device == "cuda:0"
+    assert preloader.florence_device == "cuda:0"
+    preloader._vram_probe = lambda: florence_cross_tight
+    assert preloader.get_ocr_engine() is ocr_engine
+    assert ocr_loads == 3
+    assert preloader.clip_device == "cpu"
+    assert preloader.florence_device == "cpu"
+
+    # 4. Co-scheduled OOM in ClipEmbedPhase force-evicts ALL warm models via shutdown().
+    preloader._vram_probe = lambda: ample_24gb
+    preloader.get_clip()
+    preloader.get_florence()
+    preloader.get_ocr_engine()
+    assert preloader.clip_device == "cuda:0"
+    assert preloader.florence_device == "cuda:0"
+    assert preloader._ocr is not None
+
+    resources = RuntimeResources(
+        cpu_count=8,
+        available_memory_bytes=32 * GIB,
+        source="injected",
+        gpu_devices=ample_24gb,
+    )
+    gpu_scheduler = GpuScheduler("auto", resource_probe=lambda: resources)
+    other_lease = gpu_scheduler.acquire_lease(
+        transcription_phase_demand("medium", backend="faster-whisper", device="cuda:0")
+    )
+
+    shutdown_before_retry = False
+    attempts = 0
+
+    class _FakeStreamed:
+        timestamps = [0.0, 0.5, 1.0, 1.5]
+        frame_indices = [0, 1, 2, 3]
+        dhashes = [0, 1, 2, 3]
+        clip_embeddings = SimpleNamespace(shape=(4, 4))
+        frame_metrics = None
+        source_sharpness = None
+        pixel_digests = None
+        frame_sizes = None
+        sampling_timing = {}
+        detected_scenes = None
+
+    class _FakeDecoded:
+        def cleanup(self) -> None:
+            pass
+
+    def fake_run_embed_once(_self, _decoded):
+        nonlocal attempts, shutdown_before_retry
+        attempts += 1
+        if attempts == 1:
+            gpu_scheduler.release_lease(other_lease)
+            raise RuntimeError("CUDA out of memory")
+        shutdown_before_retry = (
+            preloader.clip_device is None
+            and preloader.florence_device is None
+            and preloader._ocr is None
+        )
+        return _FakeStreamed()
+
+    monkeypatch.setattr(orchestrator.ClipEmbedPhase, "_run_embed_once", fake_run_embed_once)
+    ctx = make_context(KeyframeExtractionConfig(device="cuda:0"), NoOpTraceSink())
+    orchestrator.ClipEmbedPhase(
+        preloader, "cuda:0", gpu_scheduler=gpu_scheduler
+    ).run(_FakeDecoded(), ctx)
+    assert attempts == 2
+    assert shutdown_before_retry is True
+
+    # 5. Mid-pipeline non-GPU error in extract_keyframes still releases GPU OCR when not owns_preloader.
+    preloader._vram_probe = lambda: ample_24gb
+    preloader.get_ocr_engine()
+    assert preloader._ocr is not None
+    preloader._vram_probe = lambda: florence_cross_tight
+
+    def boom_stage(*_args, **_kwargs):
+        raise RuntimeError("mid-pipeline non-GPU failure")
+
+    monkeypatch.setattr(orchestrator.StreamingAnalysisStage, "run", boom_stage)
+    with pytest.raises(RuntimeError, match="mid-pipeline non-GPU failure"):
+        orchestrator.extract_keyframes(
+            tmp_path / "video.mp4",
+            tmp_path / "out",
+            KeyframeExtractionConfig(device="cuda:0", ocr_device="gpu:0"),
+            preloader=preloader,
+        )
+    assert preloader._ocr is None
+
+
+def test_second_sigint_during_teardown_still_joins_shuts_down_and_restores_signals(
+    tmp_path,
+    monkeypatch,
+):
+    v1 = _make_media_file(tmp_path, "v1.mp4")
+    v2 = _make_media_file(tmp_path, "v2.mp4")
+    v3 = _make_media_file(tmp_path, "v3.mp4")
+    out_parent = tmp_path / "batch_out"
+    spill_root = tmp_path / "spills"
+
+    orig_sigint = signal.getsignal(signal.SIGINT)
+    orig_sigterm = signal.getsignal(signal.SIGTERM)
+    stub_preloader = _StubWarmPreloader()
+    v2_decoding = threading.Event()
+    second_sigint_sent = threading.Event()
+
+    def fake_prefetch_decode(video, _video_args, *, frame_device, spill_dir, stop_event):
+        del frame_device
+        decoded = _TrackingDecoded(video, spill_dir)
+        if Path(video).name == "v2.mp4":
+            v2_decoding.set()
+            while not stop_event.is_set():
+                time.sleep(0.01)
+            # Fire a second SIGINT while run_batch's finally block is joining this thread.
+            os.kill(os.getpid(), signal.SIGINT)
+            second_sigint_sent.set()
+            time.sleep(0.03)
+            decoded.cleanup()
+            from keyframe.pipeline.streaming import FrameDecodeCancelled
+
+            raise FrameDecodeCancelled("cancelled by SIGINT")
+        return decoded
+
+    def fake_extract_keyframes(video, output_dir, _cfg, **_kwargs):
+        del output_dir
+        assert Path(video).name == "v1.mp4"
+        assert v2_decoding.wait(timeout=2.0)
+        os.kill(os.getpid(), signal.SIGINT)
+        time.sleep(0.2)
+        raise AssertionError("first SIGINT should have interrupted v1")
+
+    monkeypatch.setattr(
+        frame_preflight,
+        "preflight_frame_runtime",
+        lambda: frame_preflight.FrameRuntimePlatform("Darwin", "arm64"),
+    )
+    monkeypatch.setattr(frame_preflight, "resolve_frame_execution_device", lambda _r: "cpu")
+    monkeypatch.setattr(media_preflight, "probe_media", lambda _p: _video_only_probe())
+    monkeypatch.setattr("keyframe.pipeline.extract_keyframes", fake_extract_keyframes)
+
+    args = cli._parse_batch_args(
+        [
+            str(v1),
+            str(v2),
+            str(v3),
+            "-o",
+            str(out_parent),
+            "--frames-only",
+            "--frame-cache-dir",
+            str(spill_root),
+        ]
+    )
+    run_result = batch.run_batch(
+        args,
+        videos=args.videos,
+        preloader=stub_preloader,
+        prefetch_decode=fake_prefetch_decode,
+        install_signal_handlers=True,
+    )
+
+    assert run_result.interrupted is True
+    assert run_result.exit_code == 128 + int(signal.SIGINT)
+    assert second_sigint_sent.is_set()
+    assert stub_preloader.shutdown_calls == 1
+    assert all(t.name != "keyframe-batch-prefetch" for t in threading.enumerate())
+    assert signal.getsignal(signal.SIGINT) == orig_sigint
+    assert signal.getsignal(signal.SIGTERM) == orig_sigterm
+    assert list(spill_root.glob("keyframe-prefetch-*")) == []
+
+
+def test_full_mode_batch_with_real_pipe_stdin_streams_json_lines(
+    tmp_path,
+    monkeypatch,
+):
+    from keyframe import full_pipeline
+    from keyframe.stage_supervisor import StageSupervisor
+
+    v1 = _make_media_file(tmp_path, "full_one.mp4")
+    v2 = _make_media_file(tmp_path, "full_two.mp4")
+    out_parent = tmp_path / "batch_out"
+    spill_root = tmp_path / "spills"
+
+    av_probe = media_preflight.MediaProbeResult(
+        streams=(
+            media_preflight.MediaStream(
+                codec_type="video", codec_name="h264", width=640, height=360
+            ),
+            media_preflight.MediaStream(codec_type="audio", codec_name="aac", channels=2),
+        )
+    )
+    transcript_preflight_calls = 0
+    frame_preflight_calls = 0
+    stub_preloader = _StubWarmPreloader()
+    seen_full_calls: list[tuple[str, bool, object]] = []
+
+    def fake_transcript_preflight(_args):
+        nonlocal transcript_preflight_calls
+        transcript_preflight_calls += 1
+        return SimpleNamespace(config=SimpleNamespace(stage_concurrency="auto"))
+
+    def fake_frame_preflight():
+        nonlocal frame_preflight_calls
+        frame_preflight_calls += 1
+        return frame_preflight.FrameRuntimePlatform("Darwin", "arm64")
+
+    def fake_prefetch_decode(video, _video_args, *, frame_device, spill_dir, stop_event):
+        del frame_device, stop_event
+        return _TrackingDecoded(video, spill_dir)
+
+    def fake_run_full_pipeline(
+        video,
+        out_dir,
+        _video_args,
+        _transcript_preflight,
+        session,
+        *,
+        predecoded=None,
+        preloader=None,
+    ):
+        assert isinstance(session, StageSupervisor)
+        assert isinstance(predecoded, _TrackingDecoded)
+        seen_full_calls.append((Path(video).name, predecoded.video == Path(video), preloader))
+        frames_result = _write_staged_frame_result(Path(out_dir) / "frames", Path(video).stem)
+        return SimpleNamespace(frames=frames_result)
+
+    monkeypatch.setattr(cli, "_preflight_transcript", fake_transcript_preflight)
+    monkeypatch.setattr(frame_preflight, "preflight_frame_runtime", fake_frame_preflight)
+    monkeypatch.setattr(full_pipeline, "resolve_frame_device", lambda _p: "cpu")
+    monkeypatch.setattr(media_preflight, "probe_media", lambda _p: av_probe)
+    monkeypatch.setattr(batch, "_create_warm_preloader", lambda **_kw: stub_preloader)
+    monkeypatch.setattr(cli, "_run_full_pipeline", fake_run_full_pipeline)
+
+    r_fd, w_fd = os.pipe()
+    stdin_stream = os.fdopen(r_fd, "r", encoding="utf-8", buffering=1)
+    stdout_buf = io.StringIO()
+    stderr_buf = io.StringIO()
+
+    def _pipe_writer() -> None:
+        try:
+            first_line = f"{v1}\n".encode("utf-8")
+            midpoint = len(first_line) // 2
+            os.write(w_fd, first_line[:midpoint])
+            time.sleep(0.02)
+            os.write(w_fd, first_line[midpoint:])
+            time.sleep(0.02)
+            os.write(w_fd, f"{v2}\n".encode("utf-8"))
+        finally:
+            os.close(w_fd)
+
+    writer_thread = threading.Thread(target=_pipe_writer, daemon=True)
+    writer_thread.start()
+
+    try:
+        args = cli._parse_batch_args(
+            [
+                "--from-stdin",
+                "-o",
+                str(out_parent),
+                "--frame-cache-dir",
+                str(spill_root),
+            ]
+        )
+        run_result = batch.run_batch(
+            args,
+            from_stdin=True,
+            stdin_stream=stdin_stream,
+            stdout_stream=stdout_buf,
+            stderr_stream=stderr_buf,
+            prefetch_decode=fake_prefetch_decode,
+            install_signal_handlers=False,
+        )
+    finally:
+        writer_thread.join(timeout=2.0)
+        stdin_stream.close()
+
+    assert run_result.exit_code == 0
+    assert transcript_preflight_calls == 1
+    assert frame_preflight_calls == 1
+    assert stub_preloader.shutdown_calls == 1
+    assert seen_full_calls == [
+        ("full_one.mp4", True, stub_preloader),
+        ("full_two.mp4", True, stub_preloader),
+    ]
+    records = [json.loads(line) for line in stdout_buf.getvalue().splitlines()]
+    assert len(records) == 2
+    assert [r["mode"] for r in records] == ["full", "full"]
+    assert [r["status"] for r in records] == ["ok", "ok"]
+    assert [r["final_frame_count"] for r in records] == [1, 1]
+    assert list(spill_root.glob("keyframe-prefetch-*")) == []
+    for stem in ("full_one", "full_two"):
+        _assert_clean_output_dir(out_parent / f"{stem}_extracted")

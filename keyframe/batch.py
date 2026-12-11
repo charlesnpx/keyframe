@@ -3,7 +3,7 @@
 Runs startup preflight once, reuses a single warm ``ModelPreloader`` across
 consecutive videos, and overlaps CPU media probing / Pass 1 frame decode for
 Video N+1 with GPU execution for Video N through a bounded depth-1 prefetch
-queue.
+handoff.
 """
 
 from __future__ import annotations
@@ -12,11 +12,9 @@ import argparse
 from collections.abc import Callable, Iterable, Iterator, Sequence
 from contextlib import nullcontext, redirect_stdout
 from dataclasses import dataclass
-import gc
 import json
 import os
 from pathlib import Path
-import queue
 import select
 import shutil
 import signal
@@ -28,22 +26,7 @@ import time
 from typing import Any, TextIO
 
 
-_SENTINEL = object()
 _POLL_INTERVAL_SECONDS = 0.05
-
-
-class BatchInterrupted(BaseException):
-    """SIGTERM or external cancellation unwinding batch execution cleanly."""
-
-    def __init__(self, signum: int | None = None, message: str | None = None) -> None:
-        self.signum = signum
-        if message is None:
-            message = (
-                f"keyframe batch interrupted by signal {signum}"
-                if signum is not None
-                else "keyframe batch interrupted"
-            )
-        super().__init__(message)
 
 
 @dataclass(frozen=True)
@@ -135,34 +118,6 @@ class _PrefetchedItem:
                 pass
 
 
-class _PrefetchSlot:
-    """Single-slot gate ensuring at most one prefetched item is in flight."""
-
-    def __init__(self, stop_event: threading.Event) -> None:
-        self._stop_event = stop_event
-        self._condition = threading.Condition()
-        self._available = 1
-
-    def acquire(self) -> bool:
-        with self._condition:
-            while self._available <= 0 and not self._stop_event.is_set():
-                self._condition.wait(timeout=_POLL_INTERVAL_SECONDS)
-            if self._stop_event.is_set():
-                return False
-            self._available -= 1
-            return True
-
-    def release(self) -> None:
-        with self._condition:
-            if self._available < 1:
-                self._available += 1
-            self._condition.notify_all()
-
-    def notify_stop(self) -> None:
-        with self._condition:
-            self._condition.notify_all()
-
-
 def _is_selectable_non_regular_fd(stream: TextIO) -> int | None:
     fileno = getattr(stream, "fileno", None)
     if not callable(fileno):
@@ -246,6 +201,19 @@ def _iter_video_paths(
             yield cleaned
 
 
+def _pick_unused_out_dir(
+    parent: Path,
+    stem: str,
+    used_output_dirs: set[Path],
+) -> Path:
+    candidate = parent / f"{stem}_extracted"
+    suffix = 2
+    while candidate.resolve() in used_output_dirs:
+        candidate = parent / f"{stem}_{suffix}_extracted"
+        suffix += 1
+    return candidate
+
+
 def _resolve_batch_out_dir(
     video: Path,
     output_parent: str | None,
@@ -253,22 +221,26 @@ def _resolve_batch_out_dir(
 ) -> Path:
     """Resolve and create a per-video output directory for a batch item."""
 
-    from keyframe import cli
+    if output_parent:
+        candidate = _pick_unused_out_dir(
+            Path(output_parent),
+            video.stem,
+            used_output_dirs,
+        )
+        candidate.mkdir(parents=True, exist_ok=True)
+        used_output_dirs.add(candidate.resolve())
+        return candidate
 
-    if not output_parent:
-        out_dir = cli._resolve_out_dir(video, None)
-        used_output_dirs.add(out_dir.resolve())
-        return out_dir
-
-    parent = Path(output_parent)
-    candidate = parent / f"{video.stem}_extracted"
-    suffix = 2
-    while candidate.resolve() in used_output_dirs:
-        candidate = parent / f"{video.stem}_{suffix}_extracted"
-        suffix += 1
-    candidate.mkdir(parents=True, exist_ok=True)
-    used_output_dirs.add(candidate.resolve())
-    return candidate
+    preferred = _pick_unused_out_dir(video.parent, video.stem, used_output_dirs)
+    try:
+        preferred.mkdir(parents=True, exist_ok=True)
+        used_output_dirs.add(preferred.resolve())
+        return preferred
+    except OSError:
+        fallback = _pick_unused_out_dir(Path("/tmp"), video.stem, used_output_dirs)
+        fallback.mkdir(parents=True, exist_ok=True)
+        used_output_dirs.add(fallback.resolve())
+        return fallback
 
 
 def _clone_args_for_video(
@@ -327,27 +299,6 @@ def _mode_label(mode: Any) -> str:
     return "transcript_only"
 
 
-def _default_decode_for_prefetch(
-    video: Path,
-    video_args: argparse.Namespace,
-    *,
-    frame_device: str | None,
-    spill_dir: Path,
-    stop_event: threading.Event,
-) -> Any:
-    from keyframe import cli
-    from keyframe.pipeline.context import make_context
-    from keyframe.pipeline.orchestrator import DecodeAndMetricsPhase
-    from keyframe.pipeline.trace import NoOpTraceSink
-
-    cfg = cli._frame_config(video_args, device=frame_device)
-    phase = DecodeAndMetricsPhase(
-        spill_dir=spill_dir,
-        cancel_check=stop_event.is_set,
-    )
-    return phase.run(video, make_context(cfg, NoOpTraceSink()))
-
-
 def _create_warm_preloader(
     *,
     frame_device: str,
@@ -366,32 +317,13 @@ def _create_warm_preloader(
     )
 
 
-def _reset_warm_preloader(preloader: Any | None) -> None:
+def _shutdown_preloader(preloader: Any | None) -> None:
     if preloader is None:
         return
-    for method_name in ("release_all", "close", "shutdown"):
-        method = getattr(preloader, method_name, None)
-        if callable(method):
-            try:
-                method()
-            except Exception:
-                pass
-            break
-    gc.collect()
-
-
-def _close_warm_preloader(preloader: Any | None) -> None:
-    if preloader is None:
-        return
-    for method_name in ("close", "release_all", "shutdown"):
-        method = getattr(preloader, method_name, None)
-        if callable(method):
-            try:
-                method()
-            except Exception:
-                pass
-            break
-    gc.collect()
+    try:
+        preloader.shutdown()
+    except Exception:
+        pass
 
 
 def run_batch(
@@ -402,8 +334,6 @@ def run_batch(
     stdin_stream: TextIO | None = None,
     stdout_stream: TextIO | None = None,
     stderr_stream: TextIO | None = None,
-    emit_json: bool | None = None,
-    cancel_event: threading.Event | None = None,
     preloader: Any | None = None,
     prefetch_decode: Callable[..., Any] | None = None,
     install_signal_handlers: bool = True,
@@ -412,19 +342,16 @@ def run_batch(
 
     from keyframe import cli
     from keyframe.media_preflight import (
-        MediaPreflightError,
         probe_media,
         resolve_extraction_mode,
         resolve_readable_media_file,
     )
-    from keyframe.output_session import OutputSessionError
     from keyframe.stage_supervisor import SupervisorSignal
 
     in_stream = sys.stdin if stdin_stream is None else stdin_stream
     status_stream = sys.stdout if stdout_stream is None else stdout_stream
     err_stream = sys.stderr if stderr_stream is None else stderr_stream
-    json_lines_mode = bool(from_stdin if emit_json is None else emit_json)
-    decode_fn = prefetch_decode or _default_decode_for_prefetch
+    json_lines_mode = bool(from_stdin)
 
     frames_only = bool(getattr(args, "frames_only", False))
     transcript_only = bool(getattr(args, "transcript_only", False))
@@ -461,62 +388,21 @@ def run_batch(
     redirect_cm = redirect_stdout(err_stream) if json_lines_mode else nullcontext()
 
     with redirect_cm:
-        transcript_preflight = None
-        if not frames_only:
-            from keyframe.transcript import TranscriptionError
+        preflight = cli._preflight_runtime(
+            args,
+            do_frames=not transcript_only,
+            do_transcript=not frames_only,
+            err_stream=err_stream,
+        )
+        transcript_preflight = preflight.transcript_preflight
+        paddle_runtime = preflight.paddle_runtime
+        ocr_device = preflight.ocr_device
+        frame_device = preflight.frame_device
 
-            try:
-                transcript_preflight = cli._preflight_transcript(args)
-            except (ValueError, TranscriptionError) as exc:
-                print(f"Error: {exc}", file=err_stream, flush=True)
-                raise SystemExit(2) from None
-
-        paddle_runtime = None
-        ocr_device = "cpu"
-        frame_device: str | None = None
-        if not transcript_only:
-            from keyframe.frame_preflight import (
-                FramePreflightError,
-                preflight_frame_runtime,
-                resolve_frame_execution_device,
-            )
-
-            try:
-                print("Frame runtime: loading dependencies...", flush=True)
-                runtime = preflight_frame_runtime()
-                paddle_runtime = runtime.paddle_runtime
-                ocr_device = (
-                    paddle_runtime.ocr_device
-                    if paddle_runtime is not None
-                    and paddle_runtime.ocr_device is not None
-                    else "cpu"
-                )
-                if transcript_preflight is not None:
-                    from keyframe.full_pipeline import resolve_frame_device
-
-                    frame_device = resolve_frame_device(transcript_preflight)
-                else:
-                    frame_device = resolve_frame_execution_device(runtime)
-                startup_args = _clone_args_for_video(
-                    args,
-                    paddle_runtime=paddle_runtime,
-                    ocr_device=ocr_device,
-                    frame_device=frame_device,
-                )
-                cli._frame_config(startup_args, device=frame_device)
-            except (FramePreflightError, ValueError) as exc:
-                print(f"Error: {exc}", file=err_stream, flush=True)
-                raise SystemExit(2) from None
-        else:
-            try:
-                cli._frame_config(args)
-            except ValueError as exc:
-                print(f"Error: {exc}", file=err_stream, flush=True)
-                raise SystemExit(2) from None
-
-        stop_event = cancel_event if cancel_event is not None else threading.Event()
-        slot = _PrefetchSlot(stop_event)
-        ready_queue: queue.Queue[Any] = queue.Queue(maxsize=1)
+        stop_event = threading.Event()
+        handoff_cond = threading.Condition()
+        pending_item: _PrefetchedItem | None = None
+        producer_done = False
         spill_parent = (
             Path(args.frame_cache_dir)
             if getattr(args, "frame_cache_dir", None)
@@ -525,19 +411,35 @@ def run_batch(
 
         interrupted = False
         interrupted_signal: int | None = None
+        cleaning_up = False
         previous_sigint: Any = None
         previous_sigterm: Any = None
         installed_signals = False
+
+        def _signal_stop() -> None:
+            stop_event.set()
+            with handoff_cond:
+                handoff_cond.notify_all()
+
+        def _clear_pending_item() -> None:
+            nonlocal pending_item
+            with handoff_cond:
+                queued = pending_item
+                pending_item = None
+                handoff_cond.notify_all()
+            if queued is not None:
+                queued.cleanup()
 
         def _handle_signal(signum: int, _frame: Any) -> None:
             nonlocal interrupted, interrupted_signal
             interrupted = True
             interrupted_signal = signum
-            stop_event.set()
-            slot.notify_stop()
+            _signal_stop()
+            if cleaning_up:
+                return
             if signum == signal.SIGINT:
                 raise KeyboardInterrupt()
-            raise BatchInterrupted(signum)
+            raise SupervisorSignal(signum)
 
         if install_signal_handlers and threading.current_thread() is threading.main_thread():
             previous_sigint = signal.getsignal(signal.SIGINT)
@@ -546,18 +448,8 @@ def run_batch(
             signal.signal(signal.SIGTERM, _handle_signal)
             installed_signals = True
 
-        def _put_ready(payload: Any) -> bool:
-            while True:
-                if payload is not _SENTINEL and stop_event.is_set():
-                    return False
-                try:
-                    ready_queue.put(payload, timeout=_POLL_INTERVAL_SECONDS)
-                    return True
-                except queue.Full:
-                    if stop_event.is_set():
-                        return False
-
         def _prefetch_worker() -> None:
+            nonlocal pending_item, producer_done
             try:
                 for raw_path in _iter_video_paths(
                     videos,
@@ -565,18 +457,17 @@ def run_batch(
                     stdin_stream=in_stream,
                     stop_event=stop_event,
                 ):
-                    if not slot.acquire():
-                        break
-                    if stop_event.is_set():
-                        slot.release()
-                        break
+                    with handoff_cond:
+                        while pending_item is not None and not stop_event.is_set():
+                            handoff_cond.wait(timeout=_POLL_INTERVAL_SECONDS)
+                        if stop_event.is_set():
+                            break
                     item = _PrefetchedItem(raw_path=raw_path)
                     try:
                         video = resolve_readable_media_file(raw_path)
                         item.video = video
                         if stop_event.is_set():
                             item.cleanup()
-                            slot.release()
                             break
                         media = probe_media(video)
                         item.media = media
@@ -589,7 +480,6 @@ def run_batch(
                         if mode.do_frames:
                             if stop_event.is_set():
                                 item.cleanup()
-                                slot.release()
                                 break
                             if spill_parent is not None:
                                 spill_parent.mkdir(parents=True, exist_ok=True)
@@ -611,31 +501,43 @@ def run_batch(
                                 ocr_device=ocr_device,
                                 frame_device=frame_device,
                             )
-                            item.decoded = decode_fn(
-                                video,
-                                prefetch_args,
-                                frame_device=frame_device,
-                                spill_dir=spill_dir,
-                                stop_event=stop_event,
-                            )
+                            if prefetch_decode is not None:
+                                item.decoded = prefetch_decode(
+                                    video,
+                                    prefetch_args,
+                                    frame_device=frame_device,
+                                    spill_dir=spill_dir,
+                                    stop_event=stop_event,
+                                )
+                            else:
+                                item.decoded = cli._run_decode_phase(
+                                    video,
+                                    prefetch_args,
+                                    frame_device=frame_device,
+                                    spill_dir=spill_dir,
+                                    cancel_event=stop_event,
+                                )
                     except BaseException as exc:
                         if stop_event.is_set() or type(exc).__name__ == "FrameDecodeCancelled":
                             item.cleanup()
-                            slot.release()
                             break
                         item.cleanup()
                         item.error = exc
 
-                    if stop_event.is_set():
+                    drop_item = False
+                    with handoff_cond:
+                        if stop_event.is_set():
+                            drop_item = True
+                        else:
+                            pending_item = item
+                            handoff_cond.notify_all()
+                    if drop_item:
                         item.cleanup()
-                        slot.release()
-                        break
-                    if not _put_ready(item):
-                        item.cleanup()
-                        slot.release()
                         break
             finally:
-                _put_ready(_SENTINEL)
+                with handoff_cond:
+                    producer_done = True
+                    handoff_cond.notify_all()
 
         prefetch_thread = threading.Thread(
             target=_prefetch_worker,
@@ -659,33 +561,23 @@ def run_batch(
                 )
             return warm_preloader
 
-        def _drain_ready_queue() -> None:
-            while True:
-                try:
-                    queued = ready_queue.get_nowait()
-                except queue.Empty:
-                    return
-                if isinstance(queued, _PrefetchedItem):
-                    queued.cleanup()
-                    slot.release()
-
         try:
             while True:
-                if stop_event.is_set():
-                    interrupted = True
-                    break
-                try:
-                    fetched = ready_queue.get(timeout=_POLL_INTERVAL_SECONDS)
-                except queue.Empty:
-                    if not prefetch_thread.is_alive() and ready_queue.empty():
+                with handoff_cond:
+                    while (
+                        pending_item is None
+                        and not producer_done
+                        and not stop_event.is_set()
+                    ):
+                        handoff_cond.wait(timeout=_POLL_INTERVAL_SECONDS)
+                    if stop_event.is_set():
+                        interrupted = True
                         break
-                    continue
-
-                if fetched is _SENTINEL:
-                    break
-
-                active_item = fetched
-                slot.release()
+                    if pending_item is None:
+                        break
+                    active_item = pending_item
+                    pending_item = None
+                    handoff_cond.notify_all()
 
                 item_started = time.monotonic()
                 display_video = (
@@ -795,14 +687,14 @@ def run_batch(
                     )
                     results.append(item_result)
                     emit_item_status(item_result)
-                except (KeyboardInterrupt, BatchInterrupted, SupervisorSignal) as exc:
+                except (KeyboardInterrupt, SupervisorSignal) as exc:
+                    cleaning_up = True
                     interrupted = True
-                    if isinstance(exc, (BatchInterrupted, SupervisorSignal)):
+                    if isinstance(exc, SupervisorSignal):
                         interrupted_signal = exc.signum
                     elif interrupted_signal is None:
                         interrupted_signal = int(signal.SIGINT)
-                    stop_event.set()
-                    slot.notify_stop()
+                    _signal_stop()
                     cancelled_result = BatchItemResult(
                         video=display_video,
                         status="cancelled",
@@ -815,10 +707,17 @@ def run_batch(
                     results.append(cancelled_result)
                     emit_item_status(cancelled_result)
                     break
-                except SystemExit as exc:
-                    if exc.code in (None, 0):
-                        raise
-                    err = RuntimeError(f"extraction exited with status {exc.code}")
+                except (SystemExit, Exception) as exc:
+                    if isinstance(exc, SystemExit):
+                        if exc.code in (None, 0):
+                            raise
+                        err: BaseException = RuntimeError(
+                            f"extraction exited with status {exc.code}"
+                        )
+                    else:
+                        err = exc
+                        if _is_tainted_gpu_error(err):
+                            _shutdown_preloader(warm_preloader)
                     item_result = BatchItemResult(
                         video=display_video,
                         status="error",
@@ -830,74 +729,36 @@ def run_batch(
                     )
                     results.append(item_result)
                     emit_item_status(item_result)
-                except (MediaPreflightError, OutputSessionError, Exception) as exc:
-                    if _is_tainted_gpu_error(exc):
-                        _reset_warm_preloader(warm_preloader)
-                    item_result = BatchItemResult(
-                        video=display_video,
-                        status="error",
-                        output_dir=str(out_dir.resolve()) if out_dir is not None else None,
-                        mode=mode_name,
-                        error_type=type(exc).__name__,
-                        error=str(exc),
-                        duration_seconds=time.monotonic() - item_started,
-                    )
-                    results.append(item_result)
-                    emit_item_status(item_result)
                 finally:
                     if active_item is not None:
                         active_item.cleanup()
                         active_item = None
-        except (KeyboardInterrupt, BatchInterrupted, SupervisorSignal) as exc:
+        except (KeyboardInterrupt, SupervisorSignal) as exc:
+            cleaning_up = True
             interrupted = True
-            if isinstance(exc, (BatchInterrupted, SupervisorSignal)):
+            if isinstance(exc, SupervisorSignal):
                 interrupted_signal = exc.signum
             elif interrupted_signal is None:
                 interrupted_signal = int(signal.SIGINT)
-            stop_event.set()
-            slot.notify_stop()
+            _signal_stop()
         finally:
-            stop_event.set()
-            slot.notify_stop()
-            _drain_ready_queue()
-            prefetch_thread.join()
-            _drain_ready_queue()
-            if active_item is not None:
-                active_item.cleanup()
-                active_item = None
-            _close_warm_preloader(warm_preloader)
-            if installed_signals:
-                signal.signal(signal.SIGINT, previous_sigint)
-                signal.signal(signal.SIGTERM, previous_sigterm)
+            cleaning_up = True
+            try:
+                _signal_stop()
+                _clear_pending_item()
+                prefetch_thread.join()
+                _clear_pending_item()
+                if active_item is not None:
+                    active_item.cleanup()
+                    active_item = None
+                _shutdown_preloader(warm_preloader)
+            finally:
+                if installed_signals:
+                    signal.signal(signal.SIGINT, previous_sigint)
+                    signal.signal(signal.SIGTERM, previous_sigterm)
 
         return BatchRunResult(
             results=tuple(results),
             interrupted=interrupted,
             interrupted_signal=interrupted_signal,
         )
-
-
-def run_batch_cli(args: argparse.Namespace) -> int:
-    """CLI entrypoint for `keyframe batch`."""
-
-    videos = list(getattr(args, "videos", ()) or ())
-    from_stdin = bool(getattr(args, "from_stdin", False))
-    if not from_stdin and not videos:
-        print(
-            "Error: keyframe batch requires at least one VIDEO path or --from-stdin",
-            file=sys.stderr,
-        )
-        return 2
-    if from_stdin and videos:
-        print(
-            "Error: keyframe batch cannot combine positional VIDEO paths with --from-stdin",
-            file=sys.stderr,
-        )
-        return 2
-
-    run_result = run_batch(
-        args,
-        videos=videos,
-        from_stdin=from_stdin,
-    )
-    return run_result.exit_code

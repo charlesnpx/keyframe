@@ -44,49 +44,6 @@ def _default_device() -> str:
     return "cpu"
 
 
-def _empty_cache(device: str) -> None:
-    import torch
-
-    if device == "mps":
-        if (
-            hasattr(torch, "mps")
-            and hasattr(torch.backends, "mps")
-            and torch.backends.mps.is_available()
-        ):
-            torch.mps.empty_cache()
-    elif str(device).startswith("cuda"):
-        is_initialized = getattr(torch.cuda, "is_initialized", None)
-        if is_initialized is None or is_initialized():
-            torch.cuda.empty_cache()
-
-
-def _force_release(preloader: Any, method_name: str) -> None:
-    method = getattr(preloader, method_name, None)
-    if not callable(method):
-        return
-    accepts_force = False
-    try:
-        params = inspect.signature(method).parameters.values()
-        accepts_force = any(
-            param.kind == inspect.Parameter.VAR_KEYWORD
-            or (
-                param.name == "force"
-                and param.kind
-                in (
-                    inspect.Parameter.POSITIONAL_OR_KEYWORD,
-                    inspect.Parameter.KEYWORD_ONLY,
-                )
-            )
-            for param in params
-        )
-    except (TypeError, ValueError):
-        accepts_force = False
-    if accepts_force:
-        method(force=True)
-    else:
-        method()
-
-
 def _get_ocr_engine(preloader: Any, *, propagate_cuda_oom: bool = False) -> Any:
     getter = preloader.get_ocr_engine
     accepts_flag = False
@@ -366,6 +323,7 @@ class ClipEmbedPhase:
             self.preloader.release_clip()
 
     def run(self, decoded: Any, ctx: RunContext) -> tuple[SamplingOutput, FeatureOutput]:
+        from keyframe.frames import _empty_device_cache
         from keyframe.stage_scheduler import frame_phase_demand
 
         print("\n── Pass 1: streaming CLIP visual embedding ──")
@@ -377,9 +335,9 @@ class ClipEmbedPhase:
                     demand,
                     lambda _lease: self._run_embed_once(decoded),
                     cleanup_on_oom=lambda: (
-                        _force_release(self.preloader, "release_clip"),
+                        self.preloader.shutdown(),
                         gc.collect(),
-                        _empty_cache(self.device),
+                        _empty_device_cache(self.device),
                     ),
                 )
             else:
@@ -746,7 +704,7 @@ class RescueEvidenceStage:
                     coscheduled=bool(getattr(lease, "coscheduled_at_launch", False)),
                 ),
                 cleanup_on_oom=lambda: (
-                    _force_release(self.preloader, "release_ocr_engine"),
+                    self.preloader.shutdown(),
                     gc.collect(),
                 ),
             )
@@ -993,6 +951,7 @@ class FinalEvidenceStage:
         from keyframe.frames import (
             _build_hybrid_captions,
             _build_ocr_token_sets,
+            _empty_device_cache,
             _filter_ocr_tokens,
             attach_ocr_token_attribution,
             caption_candidates,
@@ -1019,9 +978,9 @@ class FinalEvidenceStage:
                 frame_phase_demand("frames.florence_caption", device=self.device),
                 _run_florence,
                 cleanup_on_oom=lambda: (
-                    _force_release(self.preloader, "release_florence"),
+                    self.preloader.shutdown(),
                     gc.collect(),
-                    _empty_cache(self.device),
+                    _empty_device_cache(self.device),
                 ),
             )
         else:
@@ -1057,8 +1016,9 @@ class FinalEvidenceStage:
                 frame_phase_demand("frames.rescue_ocr", device=ocr_device),
                 _run_final_ocr,
                 cleanup_on_oom=lambda: (
-                    _force_release(self.preloader, "release_ocr_engine"),
+                    self.preloader.shutdown(),
                     gc.collect(),
+                    _empty_device_cache(self.device),
                 ),
             )
         else:
@@ -1383,7 +1343,7 @@ def extract_keyframes(
     preloader: Any | None = None,
 ) -> KeyframeExtractionResult:
     """Run the shared key-frame extraction pipeline and write frame artifacts."""
-    from keyframe.frames import ModelPreloader
+    from keyframe.frames import ModelPreloader, _empty_device_cache
 
     cfg = config or KeyframeExtractionConfig()
     video_path = Path(video_path)
@@ -1590,4 +1550,6 @@ def extract_keyframes(
         if owns_preloader:
             preloader.shutdown()
             gc.collect()
-            _empty_cache(device)
+            _empty_device_cache(device)
+        else:
+            preloader.release_ocr_engine()
