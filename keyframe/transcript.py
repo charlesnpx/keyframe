@@ -1409,6 +1409,42 @@ def _load_faster_whisper_model_class() -> Callable[..., Any]:
     return WhisperModel
 
 
+def _load_audio_for_faster_whisper(video: Path, sample_rate: int = 16000) -> Any:
+    """Decode audio to 16 kHz mono float32 via ffmpeg so faster-whisper never invokes PyAV."""
+    import numpy as np
+
+    cmd = [
+        "ffmpeg",
+        "-nostdin",
+        "-threads",
+        "0",
+        "-i",
+        str(video),
+        "-f",
+        "s16le",
+        "-ac",
+        "1",
+        "-acodec",
+        "pcm_s16le",
+        "-ar",
+        str(sample_rate),
+        "-",
+    ]
+    try:
+        completed = subprocess.run(
+            cmd,
+            capture_output=True,
+            check=True,
+        )
+    except subprocess.CalledProcessError as exc:
+        stderr_detail = exc.stderr.decode("utf-8", errors="replace").strip() if exc.stderr else ""
+        message = f"ffmpeg failed to decode audio for faster-whisper (exit {exc.returncode})"
+        if stderr_detail:
+            message = f"{message}: {stderr_detail}"
+        raise RuntimeError(message) from exc
+    return np.frombuffer(completed.stdout, np.int16).flatten().astype(np.float32) / 32768.0
+
+
 def _extract_with_faster_whisper(
     video: Path,
     model_name: str,
@@ -1444,8 +1480,9 @@ def _extract_with_faster_whisper(
 
     print("Transcribing with faster-whisper (CUDA float16)...")
     try:
+        audio = _load_audio_for_faster_whisper(video)
         transcribe_result = model.transcribe(
-            str(video),
+            audio,
             beam_size=5,
             vad_filter=False,
             word_timestamps=False,

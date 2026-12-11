@@ -814,15 +814,19 @@ def test_faster_whisper_uses_fp16_accuracy_parameters_and_checkpoint_schema_pari
     tmp_path,
     capsys,
 ):
+    import numpy as np
+
     init_calls = []
+    decode_calls = []
     transcribe_calls = []
+    decoded_audio = np.array([0.0, 0.25, -0.5], dtype=np.float32)
 
     class FakeWhisperModel:
         def __init__(self, model_name, **kwargs):
             init_calls.append((model_name, kwargs))
 
-        def transcribe(self, path, **kwargs):
-            transcribe_calls.append((path, kwargs))
+        def transcribe(self, audio, **kwargs):
+            transcribe_calls.append((audio, kwargs))
 
             def _segments():
                 yield SimpleNamespace(start=0.0, end=2.0, text="  Hello world  ")
@@ -838,6 +842,11 @@ def test_faster_whisper_uses_fp16_accuracy_parameters_and_checkpoint_schema_pari
         "_load_faster_whisper_model_class",
         lambda: FakeWhisperModel,
     )
+    monkeypatch.setattr(
+        transcript,
+        "_load_audio_for_faster_whisper",
+        lambda path: (decode_calls.append(path), decoded_audio)[1],
+    )
 
     video = tmp_path / "recording.mp4"
     result = transcript._extract_with_transcription_backend(
@@ -850,17 +859,18 @@ def test_faster_whisper_uses_fp16_accuracy_parameters_and_checkpoint_schema_pari
     assert init_calls == [
         ("medium", {"device": "cuda", "compute_type": "float16"}),
     ]
-    assert transcribe_calls == [
-        (
-            str(video),
-            {
-                "beam_size": 5,
-                "vad_filter": False,
-                "word_timestamps": False,
-                "condition_on_previous_text": True,
-            },
-        )
-    ]
+    assert decode_calls == [video]
+    assert len(transcribe_calls) == 1
+    received_audio, received_kwargs = transcribe_calls[0]
+    assert isinstance(received_audio, np.ndarray)
+    assert received_audio.dtype == np.float32
+    assert np.array_equal(received_audio, decoded_audio)
+    assert received_kwargs == {
+        "beam_size": 5,
+        "vad_filter": False,
+        "word_timestamps": False,
+        "condition_on_previous_text": True,
+    }
     assert result.language == "en"
     assert result.metadata["device"] == "cuda"
     assert result.metadata["compute_type"] == "float16"
@@ -880,12 +890,61 @@ def test_faster_whisper_uses_fp16_accuracy_parameters_and_checkpoint_schema_pari
     assert transcript.read_raw_transcript_checkpoint(checkpoint) == result.segments
 
 
+def test_load_audio_for_faster_whisper_decodes_16khz_mono_float32_and_surfaces_ffmpeg_errors(
+    monkeypatch,
+    tmp_path,
+):
+    import numpy as np
+
+    video = tmp_path / "clip.mp4"
+    pcm = np.array([0, 16384, -32768], dtype=np.int16).tobytes()
+    recorded_cmds = []
+
+    def fake_run(cmd, *, capture_output, check):
+        assert capture_output is True
+        assert check is True
+        recorded_cmds.append(cmd)
+        return subprocess.CompletedProcess(cmd, 0, stdout=pcm, stderr=b"")
+
+    monkeypatch.setattr(transcript.subprocess, "run", fake_run)
+    audio = transcript._load_audio_for_faster_whisper(video)
+    assert recorded_cmds == [
+        [
+            "ffmpeg",
+            "-nostdin",
+            "-threads",
+            "0",
+            "-i",
+            str(video),
+            "-f",
+            "s16le",
+            "-ac",
+            "1",
+            "-acodec",
+            "pcm_s16le",
+            "-ar",
+            "16000",
+            "-",
+        ]
+    ]
+    assert audio.dtype == np.float32
+    assert np.allclose(audio, np.array([0.0, 0.5, -1.0], dtype=np.float32))
+
+    def fake_run_fail(cmd, *, capture_output, check):
+        raise subprocess.CalledProcessError(1, cmd, stderr=b"Invalid data found")
+
+    monkeypatch.setattr(transcript.subprocess, "run", fake_run_fail)
+    with pytest.raises(RuntimeError, match="Invalid data found"):
+        transcript._load_audio_for_faster_whisper(video)
+
+
 @pytest.mark.parametrize(
     ("failing_stage", "expected_message"),
     [
         ("import", "could not be imported"),
         ("acquire", "failed to load"),
         ("load", "failed to load"),
+        ("decode", "inference failed"),
         ("infer", "inference failed"),
         ("stream", "inference failed"),
         ("malformed", "inference failed"),
@@ -899,6 +958,8 @@ def test_faster_whisper_failures_are_typed_and_auto_fallback_eligible(
     failing_stage,
     expected_message,
 ):
+    import numpy as np
+
     if failing_stage == "import":
         monkeypatch.setattr(
             transcript,
@@ -917,7 +978,7 @@ def test_faster_whisper_failures_are_typed_and_auto_fallback_eligible(
                 if failing_stage == "load":
                     raise RuntimeError("CUDA failed with error out of memory")
 
-            def transcribe(self, _path, **_kwargs):
+            def transcribe(self, _audio, **_kwargs):
                 if failing_stage == "infer":
                     raise RuntimeError("CTranslate2 CUDA compute failure")
                 if failing_stage == "stream":
@@ -946,6 +1007,20 @@ def test_faster_whisper_failures_are_typed_and_auto_fallback_eligible(
             "_load_faster_whisper_model_class",
             lambda: FakeWhisperModel,
         )
+        if failing_stage == "decode":
+            monkeypatch.setattr(
+                transcript,
+                "_load_audio_for_faster_whisper",
+                lambda _path: (_ for _ in ()).throw(
+                    RuntimeError("ffmpeg failed to decode audio")
+                ),
+            )
+        else:
+            monkeypatch.setattr(
+                transcript,
+                "_load_audio_for_faster_whisper",
+                lambda _path: np.zeros(16, dtype=np.float32),
+            )
 
     with pytest.raises(
         transcript.FasterWhisperBackendError,
@@ -964,19 +1039,26 @@ def test_faster_whisper_cancellation_is_not_auto_fallback_eligible(
     monkeypatch,
     tmp_path,
 ):
+    import numpy as np
+
     cancelled = transcript.TranscriptionCancelled("stop")
 
     class FakeWhisperModel:
         def __init__(self, _model_name, **_kwargs):
             pass
 
-        def transcribe(self, _path, **_kwargs):
+        def transcribe(self, _audio, **_kwargs):
             raise cancelled
 
     monkeypatch.setattr(
         transcript,
         "_load_faster_whisper_model_class",
         lambda: FakeWhisperModel,
+    )
+    monkeypatch.setattr(
+        transcript,
+        "_load_audio_for_faster_whisper",
+        lambda _path: np.zeros(16, dtype=np.float32),
     )
 
     with pytest.raises(transcript.TranscriptionCancelled) as raised:

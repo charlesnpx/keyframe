@@ -1100,17 +1100,9 @@ def cache_candidate_frames(
         cap.release()
 
 
-def _cluster_worker(embeddings: np.ndarray, n_clusters: int, memory_limit_bytes: int, queue: Any) -> None:
+def _cluster_worker(embeddings: np.ndarray, n_clusters: int, queue: Any) -> None:
     """Run sklearn in a disposable process so a native allocation cannot kill parent state."""
     try:
-        try:
-            import resource
-
-            # RLIMIT_AS is defence in depth.  The analytic admission below is
-            # the portable guard; some platforms do not enforce RSS limits.
-            resource.setrlimit(resource.RLIMIT_AS, (memory_limit_bytes, memory_limit_bytes))
-        except (ImportError, AttributeError, OSError, ValueError):
-            pass
         from sklearn.cluster import AgglomerativeClustering
 
         labels = AgglomerativeClustering(
@@ -1169,7 +1161,7 @@ def average_linkage_labels(
     queue = context.Queue(maxsize=1)
     worker = context.Process(
         target=_cluster_worker,
-        args=(np.asarray(embeddings, dtype=np.float32), int(n_clusters), limit, queue),
+        args=(np.asarray(embeddings, dtype=np.float32), int(n_clusters), queue),
         daemon=True,
     )
     worker.start()
