@@ -843,6 +843,8 @@ class CancellableStageHandle:
                 if self._failure is None:
                     self._failure = exc
             self._cleanup_payload(None)
+            with self._lock:
+                self._cleaned = True
         finally:
             with self._lock:
                 if self._ended_at is None:
@@ -872,11 +874,14 @@ class CancellableStageHandle:
         return result
 
     def cancel(self, grace_seconds: float = 1.0) -> None:
+        del grace_seconds
         with self._lock:
             self._cancelled = True
         self.cancellation_event.set()
-        self._done.wait(timeout=max(0.0, float(grace_seconds)))
-        if self._done.is_set() and self._thread.ident is not None:
+        if (
+            self._thread.ident is not None
+            and threading.current_thread() is not self._thread
+        ):
             self._thread.join()
         payload = None
         should_cleanup = False

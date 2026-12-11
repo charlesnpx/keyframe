@@ -891,19 +891,56 @@ def test_paddle_ocr_constructor_caps_omp_threads_and_falls_back_cleanly(monkeypa
 
 def test_decode_and_clip_embed_phases_parity_and_spill_to_disk(tmp_path, monkeypatch):
     import keyframe.frames as frames_mod
+    import keyframe.pipeline.streaming as streaming_mod
     from keyframe.pipeline.context import make_context
     from keyframe.pipeline.orchestrator import ClipEmbedPhase, DecodeAndMetricsPhase
     from keyframe.pipeline.streaming import (
         CLIP_CROP_SIZE,
         FrameDecodeCancelled,
+        _prepare_clip_crop,
         decode_video_metrics,
     )
     from keyframe.pipeline.trace import NoOpTraceSink
 
+    def _reference_pil_clip_crop(rgb: np.ndarray, size: int = CLIP_CROP_SIZE) -> np.ndarray:
+        h, w = rgb.shape[:2]
+        if w <= h:
+            new_w, new_h = size, int(size * h / w)
+        else:
+            new_h, new_w = size, int(size * w / h)
+        img = Image.fromarray(rgb, mode="RGB")
+        try:
+            resized = img.resize((new_w, new_h), Image.BICUBIC)
+            try:
+                top = int(round((new_h - size) / 2.0))
+                left = int(round((new_w - size) / 2.0))
+                cropped = resized.crop((left, top, left + size, top + size))
+                try:
+                    return np.ascontiguousarray(np.asarray(cropped, dtype=np.uint8))
+                finally:
+                    cropped.close()
+            finally:
+                resized.close()
+        finally:
+            img.close()
+
+    # Verify bit-for-bit PIL BICUBIC resize + center crop parity across aspect ratios.
+    rng = np.random.default_rng(7)
+    for h, w in ((32, 48), (48, 32), (101, 33), (33, 101), (1080, 1920), (224, 224)):
+        sample_rgb = rng.integers(0, 256, size=(h, w, 3), dtype=np.uint8)
+        assert np.array_equal(
+            _prepare_clip_crop(sample_rgb),
+            _reference_pil_clip_crop(sample_rgb),
+        ), f"PIL BICUBIC parity mismatch for {(h, w)}"
+
     video = _make_cfr_video(tmp_path / "parity.mp4", frames=20, fps=10.0)
+    _ref_ts, _ref_idx, ref_pixels = _reference_full_read_samples(video, 0.2)
+    expected_crops = [_reference_pil_clip_crop(rgb) for rgb in ref_pixels]
+
     cfg = KeyframeExtractionConfig(sample_interval=0.2, pass1_clusters=2, device="cpu")
     seen_batch_sizes = []
     seen_crop_sizes = set()
+    captured_crops: list[np.ndarray] = []
 
     class _FakePreloader:
         def get_clip(self):
@@ -921,7 +958,9 @@ def test_decode_and_clip_embed_phases_parity_and_spill_to_disk(tmp_path, monkeyp
             rows = []
             for img in batch:
                 seen_crop_sizes.add(img.size)
-                arr = np.asarray(img, dtype=np.float32)
+                arr_u8 = np.asarray(img, dtype=np.uint8).copy()
+                captured_crops.append(arr_u8)
+                arr = arr_u8.astype(np.float32)
                 rows.append(
                     np.array(
                         [arr[:, :, 0].mean(), arr[:, :, 1].mean(), arr[:, :, 2].mean()],
@@ -943,6 +982,8 @@ def test_decode_and_clip_embed_phases_parity_and_spill_to_disk(tmp_path, monkeyp
     sampling_mem, features_mem = ClipEmbedPhase(
         _FakePreloader(), "cpu", batch_size=4
     ).run(decoded_mem, ctx_mem)
+    mem_crops = list(captured_crops)
+    captured_crops.clear()
 
     # 2. Spill-to-disk path (small limit forces spill file inside staging dir).
     spill_dir = tmp_path / "staging-spill"
@@ -961,11 +1002,18 @@ def test_decode_and_clip_embed_phases_parity_and_spill_to_disk(tmp_path, monkeyp
     sampling_spill, features_spill = ClipEmbedPhase(
         _FakePreloader(), "cpu", batch_size=4
     ).run(decoded_spill, ctx_spill)
+    spill_crops = list(captured_crops)
 
     # Spill file must be cleaned up after ClipEmbedPhase finishes.
     assert not spill_path.exists()
 
-    # Verify exact parity between in-memory and spill-to-disk paths.
+    # Verify exact bit-for-bit parity against direct PIL BICUBIC resize + center crop.
+    assert len(mem_crops) == len(expected_crops)
+    assert len(spill_crops) == len(expected_crops)
+    for idx, expected in enumerate(expected_crops):
+        assert np.array_equal(mem_crops[idx], expected), f"mem crop {idx} mismatch"
+        assert np.array_equal(spill_crops[idx], expected), f"spill crop {idx} mismatch"
+
     assert seen_crop_sizes == {(CLIP_CROP_SIZE, CLIP_CROP_SIZE)}
     assert max(seen_batch_sizes) <= 4
     assert sampling_spill.samples.timestamps == sampling_mem.samples.timestamps
@@ -994,3 +1042,20 @@ def test_decode_and_clip_embed_phases_parity_and_spill_to_disk(tmp_path, monkeyp
         )
     if cancel_spill_dir.exists():
         assert list(cancel_spill_dir.iterdir()) == []
+
+    # 4. Post-loop error cleans up spill file without leaking.
+    post_err_spill_dir = tmp_path / "post-err-spill"
+    monkeypatch.setattr(
+        streaming_mod,
+        "build_compact_frame_metric_table",
+        lambda *_a, **_kw: (_ for _ in ()).throw(RuntimeError("post-loop boom")),
+    )
+    with pytest.raises(RuntimeError, match="post-loop boom"):
+        decode_video_metrics(
+            video,
+            0.2,
+            max_clip_crop_buffer_mb=0.1,
+            spill_dir=post_err_spill_dir,
+        )
+    if post_err_spill_dir.exists():
+        assert list(post_err_spill_dir.iterdir()) == []

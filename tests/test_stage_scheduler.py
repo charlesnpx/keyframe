@@ -1393,3 +1393,184 @@ def test_gpu_oom_during_coschedule_drains_and_retries_serially_once(caplog):
         solo_scheduler.run_phase(clip, always_oom)
     assert solo_attempts == 1
     assert solo_scheduler.gpu_oom_serial_retry is False
+
+
+def test_stage_scheduler_decide_never_spawns_nvidia_smi(monkeypatch):
+    monkeypatch.setattr(scheduler_module.sys, "platform", "linux")
+    monkeypatch.setattr(scheduler_module, "_linux_available_memory", lambda: 64 * GIB)
+    monkeypatch.setattr(
+        scheduler_module,
+        "probe_gpu_vram_resources",
+        lambda **_kw: pytest.fail("StageScheduler.decide must not probe nvidia-smi"),
+    )
+
+    decision = StageScheduler("auto").decide(
+        (
+            transcription_demand("medium", backend="faster-whisper", device="cuda"),
+            diarization_demand("cuda"),
+        )
+    )
+
+    assert not decision.parallel
+    assert decision.resources.gpu_devices == ()
+
+
+def test_gpu_scheduler_acquire_lease_respects_exclusive_waiter_registered_during_probe():
+    import threading
+
+    resources = RuntimeResources(
+        16,
+        64 * GIB,
+        gpu_devices=(
+            scheduler_module.GpuDeviceResources("cuda:0", 24 * GIB, 20 * GIB, "injected"),
+        ),
+    )
+    whisper = scheduler_module.transcription_phase_demand(
+        "medium", backend="faster-whisper", device="cuda:0"
+    )
+    clip = scheduler_module.frame_phase_demand("frames.clip_embed", device="cuda:0")
+    florence = scheduler_module.frame_phase_demand(
+        "frames.florence_caption", device="cuda:0"
+    )
+
+    clip_in_probe = threading.Event()
+    exclusive_registered = threading.Event()
+    order: list[str] = []
+
+    def synchronized_probe():
+        if threading.current_thread().name == "clip-waiter" and not exclusive_registered.is_set():
+            clip_in_probe.set()
+            assert exclusive_registered.wait(timeout=5.0)
+        return resources
+
+    gpu_scheduler = scheduler_module.GpuScheduler(resource_probe=synchronized_probe)
+    whisper_lease = gpu_scheduler.acquire_lease(whisper)
+
+    def run_clip_waiter():
+        lease = gpu_scheduler.acquire_lease(clip, timeout=5.0)
+        order.append("clip-acquired")
+        gpu_scheduler.release_lease(lease)
+
+    def run_exclusive_waiter():
+        assert clip_in_probe.wait(timeout=5.0)
+        # Wait briefly until exclusive waiter registers under _condition, then release clip probe
+        # and drain whisper_lease so exclusive waiter must win before clip.
+        def notify_after_register():
+            while gpu_scheduler._exclusive_waiters.get("cuda:0", 0) == 0:
+                threading.Event().wait(0.005)
+            exclusive_registered.set()
+            threading.Event().wait(0.03)
+            gpu_scheduler.release_lease(whisper_lease)
+
+        notifier = threading.Thread(target=notify_after_register, daemon=True)
+        notifier.start()
+        lease = gpu_scheduler.acquire_lease(florence, exclusive=True, timeout=5.0)
+        order.append("exclusive-acquired")
+        gpu_scheduler.release_lease(lease)
+        notifier.join(timeout=5.0)
+
+    t_clip = threading.Thread(target=run_clip_waiter, name="clip-waiter", daemon=True)
+    t_excl = threading.Thread(target=run_exclusive_waiter, name="excl-waiter", daemon=True)
+    t_clip.start()
+    t_excl.start()
+    t_clip.join(timeout=5.0)
+    t_excl.join(timeout=5.0)
+
+    assert order == ["exclusive-acquired", "clip-acquired"]
+
+
+def test_managed_paddle_ocr_coscheduled_oom_propagates_without_persisting_failure(tmp_path):
+    import threading
+    from keyframe.frames import ManagedPaddleOCR
+    from keyframe.paddle_runtime import PaddleRuntimeSelection, load_paddle_runtime_state
+
+    state_path = tmp_path / "paddle-runtime.json"
+    selection = PaddleRuntimeSelection(
+        schema_version=1,
+        status="gpu",
+        distribution="paddlepaddle-gpu",
+        version="3.3.1",
+        ocr_device="gpu:0",
+        cuda_flavor="cu126",
+        reason="ready",
+        state_path=state_path,
+    )
+    resources = RuntimeResources(
+        16,
+        64 * GIB,
+        gpu_devices=(
+            scheduler_module.GpuDeviceResources("cuda:0", 24 * GIB, 20 * GIB, "injected"),
+        ),
+    )
+    gpu_scheduler = scheduler_module.GpuScheduler(resource_probe=lambda: resources)
+    whisper = scheduler_module.transcription_phase_demand(
+        "medium", backend="faster-whisper", device="cuda:0"
+    )
+    ocr_demand = scheduler_module.frame_phase_demand("frames.rescue_ocr", device="gpu:0")
+
+    whisper_lease = gpu_scheduler.acquire_lease(whisper)
+    oom_seen = threading.Event()
+    calls = []
+
+    def release_whisper():
+        assert oom_seen.wait(timeout=5.0)
+        gpu_scheduler.release_lease(whisper_lease)
+
+    releaser = threading.Thread(target=release_whisper, daemon=True)
+    releaser.start()
+
+    class _Engine:
+        def __init__(self, fail_oom):
+            self.fail_oom = fail_oom
+
+        def predict(self, _img):
+            if self.fail_oom:
+                oom_seen.set()
+                raise RuntimeError("CUDA out of memory in PaddleOCR")
+            return [{"rec_texts": ["ok"], "rec_scores": [0.99]}]
+
+    def run_ocr(lease):
+        coscheduled = lease.coscheduled_at_launch
+        calls.append(("attempt", coscheduled, lease.exclusive))
+        managed = ManagedPaddleOCR(
+            "gpu:0",
+            selection,
+            constructor=lambda dev: _Engine(fail_oom=coscheduled and dev == "gpu:0"),
+            propagate_cuda_oom=coscheduled,
+        )
+        return managed.predict(object()), managed.device
+
+    output, final_device = gpu_scheduler.run_phase(ocr_demand, run_ocr)
+    releaser.join(timeout=5.0)
+
+    assert output == [{"rec_texts": ["ok"], "rec_scores": [0.99]}]
+    assert final_device == "gpu:0"
+    assert calls == [("attempt", True, False), ("attempt", False, True)]
+    assert gpu_scheduler.gpu_oom_serial_retry is True
+    assert not state_path.exists()
+
+    # Co-scheduled init CUDA OOM also propagates without writing paddle-runtime.json.
+    with pytest.raises(RuntimeError, match="CUDA out of memory"):
+        ManagedPaddleOCR(
+            "gpu:0",
+            selection,
+            constructor=lambda _dev: (_ for _ in ()).throw(
+                RuntimeError("CUDA out of memory during Paddle init")
+            ),
+            propagate_cuda_oom=True,
+        )
+    assert not state_path.exists()
+
+    # Solo/exclusive CUDA OOM still falls back to CPU and persists gpu_failure.
+    solo_managed = ManagedPaddleOCR(
+        "gpu:0",
+        selection,
+        constructor=lambda dev: _Engine(fail_oom=(dev == "gpu:0")),
+        propagate_cuda_oom=False,
+    )
+    assert solo_managed.predict(object()) == [{"rec_texts": ["ok"], "rec_scores": [0.99]}]
+    assert solo_managed.device == "cpu"
+    recorded = load_paddle_runtime_state(state_path)
+    assert recorded is not None
+    assert recorded.status == "cpu"
+    assert "CUDA out of memory" in (recorded.gpu_failure or "")

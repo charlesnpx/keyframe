@@ -4,6 +4,7 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 import gc
+import inspect
 import sys
 import time
 
@@ -48,8 +49,37 @@ def _empty_cache(device: str) -> None:
 
     if device == "mps":
         torch.mps.empty_cache()
-    elif device == "cuda":
+    elif str(device).startswith("cuda"):
         torch.cuda.empty_cache()
+
+
+def _get_ocr_engine(preloader: Any, *, propagate_cuda_oom: bool = False) -> Any:
+    getter = preloader.get_ocr_engine
+    accepts_flag = False
+    try:
+        params = inspect.signature(getter).parameters.values()
+        accepts_flag = any(
+            param.kind == inspect.Parameter.VAR_KEYWORD
+            or (
+                param.name == "propagate_cuda_oom"
+                and param.kind
+                in (
+                    inspect.Parameter.POSITIONAL_OR_KEYWORD,
+                    inspect.Parameter.KEYWORD_ONLY,
+                )
+            )
+            for param in params
+        )
+    except (TypeError, ValueError):
+        accepts_flag = False
+    engine = (
+        getter(propagate_cuda_oom=propagate_cuda_oom)
+        if accepts_flag
+        else getter()
+    )
+    if engine is not None and hasattr(engine, "propagate_cuda_oom"):
+        engine.propagate_cuda_oom = bool(propagate_cuda_oom)
+    return engine
 
 
 def _candidate_batch(stage: str, candidates, metadata: dict[str, Any] | None = None) -> CandidateBatch:
@@ -674,7 +704,13 @@ class RescueEvidenceStage:
             demand = frame_phase_demand("frames.rescue_ocr", device=ocr_device)
             self.gpu_scheduler.run_phase(
                 demand,
-                lambda _lease: self._run_once(proposal, sampling, ctx, features=features),
+                lambda lease: self._run_once(
+                    proposal,
+                    sampling,
+                    ctx,
+                    features=features,
+                    coscheduled=bool(getattr(lease, "coscheduled_at_launch", False)),
+                ),
                 cleanup_on_oom=lambda: (
                     self.preloader.release_ocr_engine(),
                     gc.collect(),
@@ -689,6 +725,8 @@ class RescueEvidenceStage:
         sampling: SamplingOutput,
         ctx: RunContext,
         features: FeatureOutput | None = None,
+        *,
+        coscheduled: bool = False,
     ) -> None:
         import numpy as np
 
@@ -727,7 +765,10 @@ class RescueEvidenceStage:
             for sample_idx in sorted(comparison_idxs)
             if sample_idx in candidate_by_idx
         ]
-        ocr_engine = self.preloader.get_ocr_engine()
+        ocr_engine = _get_ocr_engine(
+            self.preloader,
+            propagate_cuda_oom=coscheduled,
+        )
         primary_ocr_texts: list[str] = []
         ocrd_primaries: tuple[CandidateRecord, ...] = ()
         if comparison_primaries:
@@ -962,12 +1003,16 @@ class FinalEvidenceStage:
 
             ocr_device = str(getattr(self.preloader, "ocr_device", "cpu") or "cpu")
 
-            def _run_final_ocr(_lease: Any) -> tuple[list[str], tuple[CandidateRecord, ...]]:
+            def _run_final_ocr(lease: Any) -> tuple[list[str], tuple[CandidateRecord, ...]]:
+                coscheduled = bool(getattr(lease, "coscheduled_at_launch", False))
                 try:
                     return ocr_candidates(
                         candidates,
                         frames,
-                        preloaded_engine=self.preloader.get_ocr_engine(),
+                        preloaded_engine=_get_ocr_engine(
+                            self.preloader,
+                            propagate_cuda_oom=coscheduled,
+                        ),
                     )
                 finally:
                     self.preloader.release_ocr_engine()

@@ -55,7 +55,6 @@ _CLUSTER_WORKER_OVERHEAD_BYTES = 256 * 1024 * 1024
 _MIN_CLUSTER_WORKER_TIMEOUT_SECONDS = 30.0
 _MAX_CLUSTER_WORKER_TIMEOUT_SECONDS = 600.0
 CLIP_CROP_SIZE = 224
-CLIP_CROP_BYTES = CLIP_CROP_SIZE * CLIP_CROP_SIZE * 3
 DEFAULT_MAX_CLIP_CROP_BUFFER_MB = 512
 DEFAULT_CLIP_BATCH_SIZE = 32
 
@@ -81,17 +80,27 @@ def _prepare_clip_crop(rgb: np.ndarray, size: int = CLIP_CROP_SIZE) -> np.ndarra
     height, width = rgb.shape[:2]
     if height == size and width == size:
         return np.ascontiguousarray(rgb, dtype=np.uint8)
-    if height <= width:
-        new_h = size
-        new_w = max(size, int(round(width * size / height)))
-    else:
+    if width <= height:
         new_w = size
-        new_h = max(size, int(round(height * size / width)))
-    resized = cv2.resize(rgb, (new_w, new_h), interpolation=cv2.INTER_CUBIC)
-    top = (new_h - size) // 2
-    left = (new_w - size) // 2
-    crop = resized[top : top + size, left : left + size]
-    return np.ascontiguousarray(crop, dtype=np.uint8)
+        new_h = int(size * height / width)
+    else:
+        new_h = size
+        new_w = int(size * width / height)
+    image = Image.fromarray(rgb, mode="RGB")
+    try:
+        resized = image.resize((new_w, new_h), Image.BICUBIC)
+        try:
+            top = int(round((new_h - size) / 2.0))
+            left = int(round((new_w - size) / 2.0))
+            cropped = resized.crop((left, top, left + size, top + size))
+            try:
+                return np.ascontiguousarray(np.asarray(cropped, dtype=np.uint8))
+            finally:
+                cropped.close()
+        finally:
+            resized.close()
+    finally:
+        image.close()
 
 
 class ClipCropBuffer:
@@ -103,6 +112,7 @@ class ClipCropBuffer:
         max_buffer_bytes: int = DEFAULT_MAX_CLIP_CROP_BUFFER_MB * 1024 * 1024,
         spill_dir: str | Path | None = None,
         crop_size: int = CLIP_CROP_SIZE,
+        cancel_check: Callable[[], bool] | None = None,
     ) -> None:
         if max_buffer_bytes < 0:
             raise ValueError("max_buffer_bytes cannot be negative")
@@ -112,6 +122,7 @@ class ClipCropBuffer:
         self.crop_size = int(crop_size)
         self._crop_bytes = self.crop_size * self.crop_size * 3
         self._spill_dir = Path(spill_dir) if spill_dir is not None else None
+        self._cancel_check = cancel_check
         self._memory_crops: list[np.ndarray] = []
         self._spill_path: Path | None = None
         self._spill_handle: Any | None = None
@@ -134,6 +145,8 @@ class ClipCropBuffer:
         return len(self._memory_crops) * self._crop_bytes
 
     def _open_spill_file(self) -> None:
+        if self._cancel_check is not None and self._cancel_check():
+            raise FrameDecodeCancelled("frame decode cancelled before spilling CLIP crops")
         target_dir = self._spill_dir if self._spill_dir is not None else Path(tempfile.gettempdir())
         target_dir.mkdir(parents=True, exist_ok=True)
         fd, raw_path = tempfile.mkstemp(
@@ -220,12 +233,6 @@ class ClipCropBuffer:
             except OSError:
                 pass
             self._spill_path = None
-
-    def __enter__(self) -> ClipCropBuffer:
-        return self
-
-    def __exit__(self, _exc_type: Any, _exc: Any, _tb: Any) -> None:
-        self.cleanup()
 
 
 @dataclass
@@ -402,6 +409,7 @@ def _decode_video_pass(
             ClipCropBuffer(
                 max_buffer_bytes=max_crop_buffer_bytes,
                 spill_dir=spill_dir,
+                cancel_check=cancel_check,
             )
             if embed_images is None
             else None
@@ -596,82 +604,103 @@ def _decode_video_pass(
             if not succeeded and crop_buffer is not None:
                 crop_buffer.cleanup()
 
-        detected_scenes: list[tuple[int, int]] | None = None
-        if scene_detector is not None:
-            if last_scene_ts is not None:
-                scene_cuts.extend(
-                    scene_detector.post_process(
-                        FrameTimecode(float(last_scene_ts), scene_fps)
+        try:
+            detected_scenes: list[tuple[int, int]] | None = None
+            if scene_detector is not None:
+                if last_scene_ts is not None:
+                    scene_cuts.extend(
+                        scene_detector.post_process(
+                            FrameTimecode(float(last_scene_ts), scene_fps)
+                        )
                     )
-                )
-            if timestamps:
-                end_sec = max(
-                    float(timestamps[-1]),
-                    float(last_scene_ts) if last_scene_ts is not None else 0.0,
-                )
-                scene_list = get_scenes_from_cuts(
-                    cut_list=scene_cuts,
-                    start_pos=FrameTimecode(0.0, scene_fps),
-                    end_pos=FrameTimecode(end_sec, scene_fps),
-                )
-                detected_scenes = scene_list_to_sample_ranges(scene_list, timestamps)
-            else:
-                detected_scenes = []
+                if timestamps:
+                    end_sec = max(
+                        float(timestamps[-1]),
+                        float(last_scene_ts) if last_scene_ts is not None else 0.0,
+                    )
+                    scene_list = get_scenes_from_cuts(
+                        cut_list=scene_cuts,
+                        start_pos=FrameTimecode(0.0, scene_fps),
+                        end_pos=FrameTimecode(end_sec, scene_fps),
+                    )
+                    detected_scenes = scene_list_to_sample_ranges(scene_list, timestamps)
+                else:
+                    detected_scenes = []
 
-        content_next_delta = [0.0] * len(content_prev_delta)
-        if len(content_prev_delta) > 1:
-            content_next_delta[:-1] = content_prev_delta[1:]
-        metrics = build_compact_frame_metric_table(
-            metric_rows,
-            timestamps=timestamps,
-            frame_indices=frame_indices,
-            content_prev_delta=content_prev_delta,
-            content_next_delta=content_next_delta,
-            content_signature_stack=(
-                np.stack(content_signatures, axis=0)
-                if content_signatures
-                else np.empty((0, 0, 0), dtype=np.uint8)
-            ),
-        )
-        print(f"  Sampled {len(timestamps)} frames at {interval_seconds}s intervals")
-        probe_metadata = (
-            video_timing.to_dict()
-            if video_timing is not None
-            else {
-                "classification": "unknown",
-                "reason": "no ffprobe timing metadata was supplied",
-                "avg_frame_rate": None,
-                "r_frame_rate": None,
-                "time_base": None,
-                "stream_start_seconds": None,
-                "duration_seconds": duration,
-                "duration_source": None,
-                "duration_ts": None,
-                "nb_frames": total_frames if total_frames > 0 else None,
-                "nominal_frame_rate": fps if fps > 0 else None,
-                "expected_duration_seconds": None,
-                "duration_delta_seconds": None,
-                "duration_tolerance_seconds": None,
+            content_next_delta = [0.0] * len(content_prev_delta)
+            if len(content_prev_delta) > 1:
+                content_next_delta[:-1] = content_prev_delta[1:]
+            metrics = build_compact_frame_metric_table(
+                metric_rows,
+                timestamps=timestamps,
+                frame_indices=frame_indices,
+                content_prev_delta=content_prev_delta,
+                content_next_delta=content_next_delta,
+                content_signature_stack=(
+                    np.stack(content_signatures, axis=0)
+                    if content_signatures
+                    else np.empty((0, 0, 0), dtype=np.uint8)
+                ),
+            )
+            print(f"  Sampled {len(timestamps)} frames at {interval_seconds}s intervals")
+            probe_metadata = (
+                video_timing.to_dict()
+                if video_timing is not None
+                else {
+                    "classification": "unknown",
+                    "reason": "no ffprobe timing metadata was supplied",
+                    "avg_frame_rate": None,
+                    "r_frame_rate": None,
+                    "time_base": None,
+                    "stream_start_seconds": None,
+                    "duration_seconds": duration,
+                    "duration_source": None,
+                    "duration_ts": None,
+                    "nb_frames": total_frames if total_frames > 0 else None,
+                    "nominal_frame_rate": fps if fps > 0 else None,
+                    "expected_duration_seconds": None,
+                    "duration_delta_seconds": None,
+                    "duration_tolerance_seconds": None,
+                }
+            )
+            sampling_timing = {
+                **probe_metadata,
+                "source": timing_source,
+                "decode_mode": "cv2_grab",
+                "scene_detect_mode": "inline_pass1" if detected_scenes is not None else None,
+                "scene_detect_stride": scene_stride,
+                "interval_seconds": interval_seconds,
+                "epsilon_seconds": PRESENTATION_TIME_EPSILON_SECONDS,
+                "decoder_origin_seconds": decoder_timing.origin_seconds,
+                "fallback_reason": fallback_reason,
+                "decoder_diagnostic_error": decoder_diagnostic_error,
+                "decoded_frame_count": frame_idx,
+                "sample_count": len(timestamps),
+                "second_pass": None,
             }
-        )
-        sampling_timing = {
-            **probe_metadata,
-            "source": timing_source,
-            "decode_mode": "cv2_grab",
-            "scene_detect_mode": "inline_pass1" if detected_scenes is not None else None,
-            "scene_detect_stride": scene_stride,
-            "interval_seconds": interval_seconds,
-            "epsilon_seconds": PRESENTATION_TIME_EPSILON_SECONDS,
-            "decoder_origin_seconds": decoder_timing.origin_seconds,
-            "fallback_reason": fallback_reason,
-            "decoder_diagnostic_error": decoder_diagnostic_error,
-            "decoded_frame_count": frame_idx,
-            "sample_count": len(timestamps),
-            "second_pass": None,
-        }
-        if embed_images is None:
-            assert crop_buffer is not None
-            return DecodedVideoMetrics(
+            if embed_images is None:
+                assert crop_buffer is not None
+                return DecodedVideoMetrics(
+                    timestamps=timestamps,
+                    frame_indices=frame_indices,
+                    consumed_targets=consumed_targets,
+                    next_targets=next_targets,
+                    dhashes=dhashes,
+                    pixel_digests=pixel_digests,
+                    frame_sizes=frame_sizes,
+                    source_sharpness=source_sharpness,
+                    frame_metrics=metrics,
+                    sampling_timing=sampling_timing,
+                    detected_scenes=detected_scenes,
+                    crop_buffer=crop_buffer,
+                    decode_seconds=time.monotonic() - t_decode_start,
+                )
+
+            if not embeddings:
+                clip_embeddings = np.empty((0, 0), dtype=np.float32)
+            else:
+                clip_embeddings = np.vstack(embeddings).astype(np.float32, copy=False)
+            return StreamedFeatures(
                 timestamps=timestamps,
                 frame_indices=frame_indices,
                 consumed_targets=consumed_targets,
@@ -680,31 +709,15 @@ def _decode_video_pass(
                 pixel_digests=pixel_digests,
                 frame_sizes=frame_sizes,
                 source_sharpness=source_sharpness,
+                clip_embeddings=clip_embeddings,
                 frame_metrics=metrics,
                 sampling_timing=sampling_timing,
                 detected_scenes=detected_scenes,
-                crop_buffer=crop_buffer,
-                decode_seconds=time.monotonic() - t_decode_start,
             )
-
-        if not embeddings:
-            clip_embeddings = np.empty((0, 0), dtype=np.float32)
-        else:
-            clip_embeddings = np.vstack(embeddings).astype(np.float32, copy=False)
-        return StreamedFeatures(
-            timestamps=timestamps,
-            frame_indices=frame_indices,
-            consumed_targets=consumed_targets,
-            next_targets=next_targets,
-            dhashes=dhashes,
-            pixel_digests=pixel_digests,
-            frame_sizes=frame_sizes,
-            source_sharpness=source_sharpness,
-            clip_embeddings=clip_embeddings,
-            frame_metrics=metrics,
-            sampling_timing=sampling_timing,
-            detected_scenes=detected_scenes,
-        )
+        except BaseException:
+            if crop_buffer is not None:
+                crop_buffer.cleanup()
+            raise
 
     try:
         return decode_once(

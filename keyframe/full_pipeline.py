@@ -285,12 +285,29 @@ def _callable_accepts_positional_arg(fn: Callable[..., Any]) -> bool:
     return False
 
 
+def _callable_accepts_kwarg(fn: Callable[..., Any], name: str) -> bool:
+    try:
+        signature = inspect.signature(fn)
+    except (TypeError, ValueError):
+        return False
+    for param in signature.parameters.values():
+        if param.kind == inspect.Parameter.VAR_KEYWORD:
+            return True
+        if param.name == name and param.kind in (
+            inspect.Parameter.POSITIONAL_OR_KEYWORD,
+            inspect.Parameter.KEYWORD_ONLY,
+        ):
+            return True
+    return False
+
+
 def _critical_path_for_split_frames(
     transcription_interval: StageInterval,
     frames_cpu: StageInterval | None,
     frames_gpu: StageInterval | None,
     diarization_interval: StageInterval | None,
     *,
+    retry_interval: StageInterval | None = None,
     fallback_waited_for_diarization: bool,
 ) -> str:
     if transcription_interval.launch_wave != "initial":
@@ -303,6 +320,123 @@ def _critical_path_for_split_frames(
     if frames_cpu is not None and frames_cpu.launch_wave == "post-transcription":
         if transcription_interval.ended_at > frames_cpu.started_at:
             raise RuntimeError("post-transcription frames_cpu started before transcription completed")
+
+    if retry_interval is not None:
+        if retry_interval.outcome != "failed":
+            raise RuntimeError(
+                "automatic MPS retry evidence must describe a failed attempt"
+            )
+        if fallback_waited_for_diarization:
+            raise RuntimeError(
+                "MLX fallback wait evidence cannot also contain an MPS "
+                "diarization retry"
+            )
+        if retry_interval.launch_wave == "initial":
+            if retry_interval.started_at > transcription_interval.ended_at:
+                raise RuntimeError(
+                    "initial-wave MPS attempt started after transcription completed"
+                )
+            retry_barrier = max(
+                transcription_interval.ended_at,
+                retry_interval.ended_at,
+            )
+        else:
+            if retry_interval.started_at < transcription_interval.ended_at:
+                raise RuntimeError(
+                    "post-transcription MPS attempt started before transcription "
+                    "completed"
+                )
+            retry_barrier = retry_interval.ended_at
+        if diarization_interval is not None:
+            if diarization_interval.launch_wave != "post-transcription":
+                raise RuntimeError("CPU diarization retry has an invalid launch wave")
+            if diarization_interval.started_at < retry_barrier:
+                raise RuntimeError(
+                    "CPU diarization retry started before the MPS attempt settled"
+                )
+
+        no_active_diarization = (
+            diarization_interval is None
+            or diarization_interval.outcome == "cancelled"
+        )
+        if frames_cpu is not None and frames_cpu.launch_wave == "initial":
+            prefix = (
+                "max(T, R, F_cpu)"
+                if retry_interval.launch_wave == "initial"
+                else "max(T, F_cpu) + R"
+            )
+            if frames_gpu is None:
+                if no_active_diarization:
+                    return f"{prefix} + M + E"
+                return f"{prefix} + D + M + E"
+            if frames_gpu.started_at < retry_barrier:
+                if not retry_interval.overlaps(frames_gpu):
+                    raise RuntimeError(
+                        "frames_gpu started before the failed MPS attempt without overlap"
+                    )
+                if (
+                    not no_active_diarization
+                    and diarization_interval is not None
+                    and diarization_interval.started_at < frames_gpu.ended_at
+                ):
+                    raise RuntimeError(
+                        "late CPU diarization retry started before frame work settled"
+                    )
+                late_prefix = (
+                    "max(max(T, F_cpu) + F_gpu, R)"
+                    if retry_interval.launch_wave == "initial"
+                    else "max(T, F_cpu) + max(R, F_gpu)"
+                )
+                if no_active_diarization:
+                    return f"{late_prefix} + M + E"
+                return f"{late_prefix} + D + M + E"
+            if no_active_diarization:
+                return f"{prefix} + F_gpu + M + E"
+            assert diarization_interval is not None
+            if diarization_interval.overlaps(frames_gpu):
+                return f"{prefix} + max(D, F_gpu) + M + E"
+            return f"{prefix} + D + F_gpu + M + E"
+
+        frame_expr = (
+            "F_cpu + F_gpu"
+            if frames_cpu is not None and frames_gpu is not None
+            else "F_cpu"
+            if frames_cpu is not None
+            else "F_gpu"
+        )
+        post_intervals = tuple(
+            interval for interval in (frames_cpu, frames_gpu) if interval is not None
+        )
+        frame_started_at = min(interval.started_at for interval in post_intervals)
+        frame_ended_at = max(interval.ended_at for interval in post_intervals)
+        if frame_started_at < retry_barrier:
+            if not any(retry_interval.overlaps(interval) for interval in post_intervals):
+                raise RuntimeError(
+                    "frames started before the failed MPS attempt without overlap"
+                )
+            if (
+                not no_active_diarization
+                and diarization_interval is not None
+                and diarization_interval.started_at < frame_ended_at
+            ):
+                raise RuntimeError(
+                    "late CPU diarization retry started before frame work settled"
+                )
+            late_prefix = (
+                f"max(T + {frame_expr}, R)"
+                if retry_interval.launch_wave == "initial"
+                else f"T + max(R, {frame_expr})"
+            )
+            if no_active_diarization:
+                return f"{late_prefix} + M + E"
+            return f"{late_prefix} + D + M + E"
+        prefix = "max(T, R)" if retry_interval.launch_wave == "initial" else "T + R"
+        if no_active_diarization:
+            return f"{prefix} + {frame_expr} + M + E"
+        assert diarization_interval is not None
+        if any(diarization_interval.overlaps(interval) for interval in post_intervals):
+            return f"{prefix} + max(D, {frame_expr}) + M + E"
+        return f"{prefix} + D + {frame_expr} + M + E"
 
     no_diarization = (
         diarization_interval is None
@@ -367,6 +501,7 @@ def critical_path_from_pipeline_evidence(
             frames_cpu,
             frames_gpu,
             diarization_interval,
+            retry_interval=retry_interval,
             fallback_waited_for_diarization=fallback_waited_for_diarization,
         )
     if transcription_interval is None or frame_interval is None:
@@ -995,6 +1130,22 @@ def run_supervised_full_pipeline(
 
     frame_generation = None
     frame_error: BaseException | None = None
+
+    def _invoke_frame_runner(
+        *,
+        decoded: Any = None,
+        has_decoded: bool = False,
+    ) -> Any:
+        runner_kwargs: dict[str, Any] = {}
+        if (
+            effective_gpu_scheduler is not None
+            and _callable_accepts_kwarg(frame_runner, "gpu_scheduler")
+        ):
+            runner_kwargs["gpu_scheduler"] = effective_gpu_scheduler
+        if has_decoded and _callable_accepts_positional_arg(frame_runner):
+            return frame_runner(decoded, **runner_kwargs)
+        return frame_runner(**runner_kwargs)
+
     if frame_decode_runner is None:
         frame_started = clock()
         evidence_builder.start("frames", "post-transcription", frame_started)
@@ -1005,7 +1156,7 @@ def run_supervised_full_pipeline(
                     frame_schedule.cpu_threads_for("frames"),
                     torch_threads=True,
                 )
-                frame_generation = frame_runner()
+                frame_generation = _invoke_frame_runner(has_decoded=False)
             except SystemExit as exc:
                 if exc.code in (None, 0):
                     frame_outcome = "cancelled"
@@ -1104,16 +1255,14 @@ def run_supervised_full_pipeline(
                 frame_gpu_started = clock()
                 evidence_builder.start("frames_gpu", "post-transcription", frame_gpu_started)
                 frame_gpu_outcome = "completed"
-                accepts_decoded = _callable_accepts_positional_arg(frame_runner)
                 try:
                     configure_worker_thread_budget(
                         frame_schedule.cpu_threads_for("frames"),
                         torch_threads=True,
                     )
-                    frame_generation = (
-                        frame_runner(decoded_frames)
-                        if accepts_decoded
-                        else frame_runner()
+                    frame_generation = _invoke_frame_runner(
+                        decoded=decoded_frames,
+                        has_decoded=True,
                     )
                 except SystemExit as exc:
                     if exc.code in (None, 0):

@@ -164,7 +164,6 @@ class PhaseDemand:
     vram_bytes: int = 0
     framework: str = "none"
     priority: int = 0
-    expected_duration_seconds: float = 0.0
 
     def __post_init__(self) -> None:
         if not self.stage.strip():
@@ -899,11 +898,6 @@ class GpuScheduler:
         with self._lock:
             return self._oom_retry_count
 
-    @property
-    def active_leases(self) -> tuple[PhaseLease, ...]:
-        with self._lock:
-            return tuple(self._active_leases)
-
     def _probe_resources(self, *, needs_cuda: bool) -> RuntimeResources:
         try:
             if self.resource_probe is probe_runtime_resources:
@@ -1069,37 +1063,6 @@ class GpuScheduler:
             pending_exclusive_waiters=pending_exclusive,
         )
 
-    def select_runnable(
-        self,
-        candidates: Sequence[PhaseDemand],
-        *,
-        active: Sequence[PhaseDemand | PhaseLease] | None = None,
-        resources: RuntimeResources | None = None,
-    ) -> list[PhaseDemand]:
-        if not candidates:
-            return []
-        ordered = sorted(
-            candidates,
-            key=lambda item: (-item.priority, -item.expected_duration_seconds),
-        )
-        with self._lock:
-            simulated: list[PhaseDemand | PhaseLease] = (
-                list(self._active_leases) if active is None else list(active)
-            )
-        if resources is None:
-            needs_cuda = any(
-                item.accelerator is not None and item.accelerator.startswith("cuda:")
-                for item in ordered
-            )
-            resources = self._probe_resources(needs_cuda=needs_cuda)
-        admitted: list[PhaseDemand] = []
-        for candidate in ordered:
-            ok, _reason = self._evaluate_admission(candidate, simulated, resources)
-            if ok:
-                admitted.append(candidate)
-                simulated.append(candidate)
-        return admitted
-
     def acquire_lease(
         self,
         demand: PhaseDemand,
@@ -1119,11 +1082,6 @@ class GpuScheduler:
             try:
                 while True:
                     active_snapshot = tuple(self._active_leases)
-                    pending_exclusive = (
-                        self._exclusive_waiters.get(accelerator, 0)
-                        if accelerator is not None
-                        else 0
-                    )
                     self._condition.release()
                     try:
                         resources = self._probe_resources(needs_cuda=needs_cuda)
@@ -1132,12 +1090,17 @@ class GpuScheduler:
 
                     if tuple(self._active_leases) != active_snapshot:
                         continue
+                    pending_exclusive = (
+                        0
+                        if exclusive or accelerator is None
+                        else self._exclusive_waiters.get(accelerator, 0)
+                    )
                     admitted, reason = self._evaluate_admission(
                         demand,
                         self._active_leases,
                         resources,
                         exclusive=exclusive,
-                        pending_exclusive_waiters=0 if exclusive else pending_exclusive,
+                        pending_exclusive_waiters=pending_exclusive,
                     )
                     if admitted:
                         active_gpu_count = sum(
@@ -1203,25 +1166,6 @@ class GpuScheduler:
                     self._active_leases.pop(index)
                     break
             self._condition.notify_all()
-
-    def wait_for_gpu_drain(
-        self,
-        accelerator: str,
-        *,
-        timeout: float | None = None,
-    ) -> None:
-        deadline = None if timeout is None else time.monotonic() + max(0.0, timeout)
-        with self._condition:
-            while any(entry.accelerator == accelerator for entry in self._active_leases):
-                if deadline is not None:
-                    remaining = deadline - time.monotonic()
-                    if remaining <= 0:
-                        raise TimeoutError(
-                            f"timed out waiting for active leases on {accelerator} to drain"
-                        )
-                    self._condition.wait(timeout=remaining)
-                else:
-                    self._condition.wait(timeout=0.25)
 
     def run_phase(
         self,
@@ -1306,14 +1250,9 @@ class StageScheduler:
             raise ValueError("stage names must be unique within one scheduling decision")
 
         probe_warning: str | None = None
-        needs_cuda = any(
-            accelerator.startswith("cuda:")
-            for stage in stage_tuple
-            for accelerator in stage.owned_accelerators
-        )
         try:
             if self.resource_probe is probe_runtime_resources:
-                resources = probe_runtime_resources(probe_cuda=needs_cuda)
+                resources = probe_runtime_resources(probe_cuda=False)
             else:
                 resources = self.resource_probe()
             if not isinstance(resources, RuntimeResources):
