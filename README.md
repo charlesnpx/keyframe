@@ -74,10 +74,17 @@ run does not wait on online model resolution.
 On Linux x86-64, the first frame-capable run probes `nvidia-smi` and Torch in
 bounded child processes, respects `CUDA_VISIBLE_DEVICES`, and selects the
 highest compatible official Paddle wheel (`cu130`, `cu129`, `cu126`, or
-`cu118`). The wheel is downloaded before an existing Paddle distribution is
-removed, then verified with a real tensor allocation. If GPU setup fails,
-Keyframe restores and verifies `paddlepaddle==3.3.1` on CPU and records the
-failure so ordinary runs do not repeatedly retry it. Retry manually with:
+`cu118`). Wheels are cached under `$XDG_CACHE_HOME/keyframe/paddle/<flavor>/`
+(default `~/.cache/keyframe/paddle/<flavor>/`) and installed into an isolated
+target directory under `$XDG_DATA_HOME/keyframe/paddle/<py-abi>/<version>-<flavor>/`
+(default `~/.local/share/keyframe/paddle/...`) appended after `site-packages` on
+`sys.path` so venv packages such as `torch` and `nvidia-nccl-cu12` are never
+mutated and the runtime survives `pipx reinstall`. Verification imports `torch`
+and `paddle` in the same process before accepting the runtime. If GPU setup
+fails, Keyframe removes the failed GPU target directory, falls back to verified
+`paddlepaddle==3.3.1` on CPU, and records the failure so ordinary runs do not
+repeatedly retry it. On Linux x86-64, `keyframe install-skills` also offers to
+run `keyframe setup-paddle` right away. Retry manually with:
 
 ```bash
 keyframe setup-paddle --force

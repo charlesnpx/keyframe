@@ -18,6 +18,7 @@ import hashlib
 import json
 import math
 import os
+import platform
 import shutil
 import sys
 import time
@@ -119,6 +120,28 @@ def install_skills(target: str = "all", *, json_mode: bool = False, install_root
     return installed
 
 
+def _offer_paddle_setup() -> None:
+    if platform.system() != "Linux" or platform.machine().lower() != "x86_64":
+        return
+    is_tty = bool(getattr(sys.stdin, "isatty", lambda: False)())
+    if is_tty:
+        try:
+            answer = input(
+                "Run `keyframe setup-paddle` now to prepare Linux Paddle OCR? [y/N] "
+            )
+        except (EOFError, KeyboardInterrupt):
+            return
+        if answer.strip().lower() in {"y", "yes"}:
+            cmd_setup_paddle(
+                argparse.Namespace(force=False, json=False, timeout=None)
+            )
+    else:
+        print(
+            "Tip: run `keyframe setup-paddle` to prepare the Linux Paddle OCR "
+            "runtime before your first video job."
+        )
+
+
 def cmd_install_skills(args):
     target = getattr(args, "target", "all") if args is not None else "all"
     operation = "install"
@@ -127,12 +150,13 @@ def cmd_install_skills(args):
     elif getattr(args, "uninstall", False):
         operation = "uninstall"
     json_mode = bool(getattr(args, "json", False))
+    install_root = getattr(args, "install_root", None)
     if operation != "install" or json_mode:
         result = delegated_result(
             operation,
             target,
             perform=operation != "plan",
-            install_root=getattr(args, "install_root", None),
+            install_root=install_root,
         )
         if json_mode:
             print(json.dumps(result, indent=2))
@@ -143,13 +167,16 @@ def cmd_install_skills(args):
                     print(f"  {f['path']}")
         return
 
-    installed = install_skills(target, install_root=getattr(args, "install_root", None))
+    installed = install_skills(target, install_root=install_root)
     if installed:
         for msg in installed:
             print(f"  ✓ {msg}")
     else:
         print("  No supported CLIs found (claude, codex).")
         print("  Install Claude Code or Codex CLI first.")
+
+    if not install_root:
+        _offer_paddle_setup()
 
 
 def _resolve_out_dir(video: Path, output: str | None) -> Path:
@@ -762,6 +789,8 @@ def cmd_setup_paddle(args) -> int:
         print(f"  Distribution: {distribution}")
         print(f"  OCR device: {result.ocr_device or 'not applicable'}")
         print(f"  CUDA flavor: {result.cuda_flavor or 'none'}")
+        if result.runtime_dir:
+            print(f"  Runtime dir: {result.runtime_dir}")
         print(f"  Changed: {'yes' if result.changed else 'no'}")
         print(f"  Reason: {result.reason}")
         if exit_code:
