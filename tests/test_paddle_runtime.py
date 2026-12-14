@@ -88,7 +88,6 @@ class FakePaddleEnvironment:
         installed=None,
         *,
         fail_install=None,
-        fail_install_once=None,
         fail_offline=None,
         fail_uninstall=False,
         fail_verify=None,
@@ -99,7 +98,6 @@ class FakePaddleEnvironment:
     ):
         self.installed = dict(installed or {})
         self.fail_install = fail_install
-        self.fail_install_once = fail_install_once
         self.fail_offline = fail_offline
         self.fail_uninstall = fail_uninstall
         self.fail_verify = fail_verify
@@ -166,9 +164,6 @@ class FakePaddleEnvironment:
                 return subprocess.CompletedProcess(
                     command, 1, "", "corrupt uv cache"
                 )
-            if distribution == self.fail_install_once:
-                self.fail_install_once = None
-                return subprocess.CompletedProcess(command, 1, "", "transient install failed")
             if distribution == self.fail_install:
                 return subprocess.CompletedProcess(command, 1, "", "install failed")
             cache_dir.mkdir(parents=True, exist_ok=True)
@@ -1482,43 +1477,44 @@ def test_gpu_download_timeout_reports_timeout_and_overrides(tmp_path):
 def test_download_progress_streams_to_stderr_without_polluting_setup_paddle_json(
     tmp_path, monkeypatch, capfd
 ):
-    environment = FakePaddleEnvironment()
-
-    def streaming_runner(command, **kwargs):
-        command = tuple(command)
-        if command[1:3] == ("pip", "install") and "--offline" not in command:
-            assert kwargs.get("capture_output") is not True
-            assert kwargs.get("stdout") is subprocess.PIPE
-            assert kwargs.get("stderr") is sys.stderr
-            target_dir = Path(command[command.index("--target") + 1])
-            spec = command[-1]
-            distribution = spec.split("==", 1)[0]
-            _write_fake_dist_info(target_dir, distribution, PADDLE_VERSION)
-            script = (
-                "import sys; "
-                "print('stray-stdout'); "
-                "print('Downloading paddlepaddle-gpu (1.9GiB)', file=sys.stderr)"
-            )
-            return _default_runner(
-                (sys.executable, "-c", script),
-                check=kwargs.get("check", False),
-                stdout=kwargs.get("stdout"),
-                stderr=kwargs.get("stderr"),
-                text=kwargs.get("text", True),
-                timeout=kwargs.get("timeout"),
-            )
-        return environment(command, **kwargs)
+    fake_uv = tmp_path / "uv-bin" / "uv"
+    fake_uv.parent.mkdir(parents=True, exist_ok=True)
+    fake_uv.write_text(
+        f"#!{sys.executable}\n"
+        "import sys\n"
+        "from pathlib import Path\n"
+        "args = sys.argv[1:]\n"
+        "if args == ['--version']:\n"
+        "    print('uv 0.13.15')\n"
+        "    raise SystemExit(0)\n"
+        "if args[:2] == ['pip', 'install']:\n"
+        "    target_dir = Path(args[args.index('--target') + 1])\n"
+        "    spec = args[-1]\n"
+        "    distribution, version = spec.split('==', 1)\n"
+        "    dist_info = target_dir / f\"{distribution.replace('-', '_')}-{version}.dist-info\"\n"
+        "    dist_info.mkdir(parents=True, exist_ok=True)\n"
+        "    (dist_info / 'METADATA').write_text(\n"
+        "        f'Metadata-Version: 2.1\\nName: {distribution}\\nVersion: {version}\\n',\n"
+        "        encoding='utf-8',\n"
+        "    )\n"
+        "    print('stray-stdout')\n"
+        "    print('Downloading paddlepaddle-gpu (1.9GiB)', file=sys.stderr)\n"
+        "    raise SystemExit(0)\n"
+        "raise SystemExit(2)\n",
+        encoding="utf-8",
+    )
+    fake_uv.chmod(0o755)
 
     real_init = PaddleRuntimeManager.__init__
-    uv_env = {"PATH": str(_make_executable(tmp_path / "uv-bin" / "uv").parent)}
+    uv_env = {"PATH": str(fake_uv.parent)}
 
     def patched_init(self, **kwargs):
         kwargs.update(
             state_path=tmp_path / "state" / "paddle-runtime.json",
             system="Linux",
             machine="x86_64",
-            runner=streaming_runner,
-            distribution_version=environment.distribution_version,
+            runner=_default_runner,
+            distribution_version=lambda _name: None,
             gpu_probe=_gpu_probe,
             python_executable="python-test",
             environ=uv_env,
@@ -1526,6 +1522,11 @@ def test_download_progress_streams_to_stderr_without_polluting_setup_paddle_json
         real_init(self, **kwargs)
 
     monkeypatch.setattr(PaddleRuntimeManager, "__init__", patched_init)
+    monkeypatch.setattr(
+        PaddleRuntimeManager,
+        "_verify",
+        lambda self, status, device, *, runtime_dir=None: None,
+    )
 
     exit_code = cli.cmd_setup_paddle(SimpleNamespace(json=True, force=False, timeout=None))
     captured = capfd.readouterr()

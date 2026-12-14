@@ -1219,14 +1219,10 @@ class PaddleRuntimeManager:
                     "check": False,
                     "text": True,
                     "timeout": timeout,
+                    "capture_output": True,
                 }
                 if env is not None:
                     run_kwargs["env"] = dict(env)
-                if stream_output:
-                    run_kwargs["stdout"] = subprocess.PIPE
-                    run_kwargs["stderr"] = sys.stderr
-                else:
-                    run_kwargs["capture_output"] = True
                 result = self.runner(tuple(command), **run_kwargs)
         except (subprocess.TimeoutExpired, TimeoutError) as exc:
             seconds = getattr(exc, "timeout", None)
@@ -1245,8 +1241,7 @@ class PaddleRuntimeManager:
         if result.returncode != 0:
             cleaned_stderr = _ANSI_ESCAPE_RE.sub("", result.stderr or "").strip()
             cleaned_stdout = _ANSI_ESCAPE_RE.sub("", result.stdout or "").strip()
-            fallback_detail = "see output above" if stream_output else "no command output"
-            detail = cleaned_stderr or cleaned_stdout or fallback_detail
+            detail = cleaned_stderr or cleaned_stdout or "no command output"
             if (
                 stream_output
                 and timeout_action is not None
