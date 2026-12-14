@@ -6,10 +6,12 @@ from __future__ import annotations
 import argparse
 import importlib
 import json
+import os
 import platform
 import re
 import sys
 from importlib import metadata as importlib_metadata
+from pathlib import Path
 from typing import Any
 
 
@@ -19,6 +21,7 @@ EXPECTED_MLX_VERSIONS = {
     "mlx-whisper": "0.4.3",
 }
 EXPECTED_LINUX_X86_64_PADDLE_OCR = "paddleocr"
+EXPECTED_LINUX_X86_64_UV = "uv"
 PADDLE_ENGINES = ("paddlepaddle", "paddlepaddle-gpu")
 IMPORT_SMOKE_MODULES = (
     "keyframe",
@@ -174,6 +177,26 @@ def validate_install(
             "installed paddleocr requirement is missing the Linux x86_64 platform gate"
         )
 
+    if EXPECTED_LINUX_X86_64_UV not in requirements_by_name:
+        raise InstallValidationError(
+            "installed keyframe metadata is missing the uv dependency"
+        )
+    uv_markers = [
+        requirement.partition(";")[2].lower()
+        for requirement in requirements_by_name[EXPECTED_LINUX_X86_64_UV]
+    ]
+    if not any(
+        "sys_platform" in marker
+        and "linux" in marker
+        and "platform_machine" in marker
+        and "x86_64" in marker
+        and "extra" not in marker
+        for marker in uv_markers
+    ):
+        raise InstallValidationError(
+            "installed uv requirement is missing the unconditional Linux x86_64 platform gate"
+        )
+
     paddle_engine_requirements = requirements_by_name.get("paddlepaddle", [])
     if not any(
         "paddlepaddle==3.3.1" in requirement.replace(" ", "").lower()
@@ -198,6 +221,7 @@ def validate_install(
         name: _distribution_version(name) for name in PADDLE_ENGINES
     }
     installed_paddleocr = _distribution_version("paddleocr")
+    installed_uv = _distribution_version("uv")
     paddle_setup = None
     actual_platform = (platform.system(), platform.machine().lower())
     if actual_platform == ("Darwin", "arm64"):
@@ -213,10 +237,30 @@ def validate_install(
             raise InstallValidationError(
                 f"macOS clean install contains unexpected Paddle engines: {unexpected_engines}"
             )
+        if installed_uv is not None:
+            raise InstallValidationError(
+                f"macOS clean install contains unexpected uv distribution: {installed_uv}"
+            )
     if setup_paddle and actual_platform == ("Linux", "x86_64"):
         if installed_paddleocr is None:
             raise InstallValidationError(
                 "clean Linux install is missing the gated PaddleOCR distribution"
+            )
+        if installed_uv is None:
+            raise InstallValidationError(
+                "clean Linux install is missing the gated uv distribution"
+            )
+        try:
+            import uv
+
+            uv_bin = uv.find_uv_bin()
+        except Exception as exc:
+            raise InstallValidationError(
+                f"clean Linux install could not resolve uv binary: {exc}"
+            ) from exc
+        if not uv_bin or not Path(uv_bin).is_file() or not os.access(uv_bin, os.X_OK):
+            raise InstallValidationError(
+                f"clean Linux install resolved unusable uv binary: {uv_bin!r}"
             )
         unexpected = {
             name: version
@@ -261,8 +305,10 @@ def validate_install(
         "supports_mlx": supports_mlx,
         "installed_mlx": installed_mlx,
         "linux_x86_64_paddleocr_requirement": EXPECTED_LINUX_X86_64_PADDLE_OCR,
+        "linux_x86_64_uv_requirement": EXPECTED_LINUX_X86_64_UV,
         "initial_paddle_engines": initial_paddle_engines,
         "installed_paddleocr": installed_paddleocr,
+        "installed_uv": installed_uv,
         "paddle_setup": paddle_setup,
         "imports": list(IMPORT_SMOKE_MODULES),
         "model_acquisition_attempted": bool(setup_paddle and paddle_setup is not None),
