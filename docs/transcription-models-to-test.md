@@ -190,7 +190,7 @@ thresholds below) is pending.
   - `WhisperModel(model_name, device="cuda", compute_type="float16")`
     (explicitly `float16`, never `int8`, to avoid degrading proper nouns and
     technical terms).
-  - `model.transcribe(str(video), beam_size=5, vad_filter=False, word_timestamps=False, condition_on_previous_text=True)`.
+  - `BatchedInferencePipeline(model).transcribe(audio, batch_size=16, beam_size=5, vad_filter=True, without_timestamps=False, word_timestamps=False)` (with CUDA OOM backoff `16 -> 8 -> 4 -> unbatched`, and unbatched fallback `model.transcribe(audio, beam_size=5, vad_filter=False, word_timestamps=False, condition_on_previous_text=True)` if `BatchedInferencePipeline` is unavailable or all batched sizes hit CUDA OOM).
 - Checkpoint parity: yielded segments pass through
   `_normalize_inference_segments(..., backend="faster-whisper")` and emit the
   exact `transcript.raw.json` schema (`start`, `end`, `text`) with the same

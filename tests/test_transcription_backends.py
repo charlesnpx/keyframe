@@ -767,7 +767,7 @@ def test_explicit_faster_whisper_rejects_unsupported_platform_without_importing_
     monkeypatch.delitem(sys.modules, "faster_whisper", raising=False)
     monkeypatch.setattr(
         transcript,
-        "_load_faster_whisper_model_class",
+        "_load_faster_whisper_classes",
         lambda: pytest.fail("faster_whisper must not be imported on Darwin"),
     )
 
@@ -818,12 +818,20 @@ def test_faster_whisper_uses_fp16_accuracy_parameters_and_checkpoint_schema_pari
 
     init_calls = []
     decode_calls = []
+    pipeline_models = []
     transcribe_calls = []
     decoded_audio = np.array([0.0, 0.25, -0.5], dtype=np.float32)
 
     class FakeWhisperModel:
         def __init__(self, model_name, **kwargs):
             init_calls.append((model_name, kwargs))
+
+        def transcribe(self, _audio, **_kwargs):
+            pytest.fail("unbatched transcribe should not run when batched succeeds")
+
+    class FakeBatchedPipeline:
+        def __init__(self, model):
+            pipeline_models.append(model)
 
         def transcribe(self, audio, **kwargs):
             transcribe_calls.append((audio, kwargs))
@@ -839,8 +847,8 @@ def test_faster_whisper_uses_fp16_accuracy_parameters_and_checkpoint_schema_pari
     monkeypatch.setattr(transcript, "faster_whisper_is_available", lambda: True)
     monkeypatch.setattr(
         transcript,
-        "_load_faster_whisper_model_class",
-        lambda: FakeWhisperModel,
+        "_load_faster_whisper_classes",
+        lambda: (FakeWhisperModel, FakeBatchedPipeline),
     )
     monkeypatch.setattr(
         transcript,
@@ -859,6 +867,8 @@ def test_faster_whisper_uses_fp16_accuracy_parameters_and_checkpoint_schema_pari
     assert init_calls == [
         ("medium", {"device": "cuda", "compute_type": "float16"}),
     ]
+    assert len(pipeline_models) == 1
+    assert isinstance(pipeline_models[0], FakeWhisperModel)
     assert decode_calls == [video]
     assert len(transcribe_calls) == 1
     received_audio, received_kwargs = transcribe_calls[0]
@@ -866,14 +876,16 @@ def test_faster_whisper_uses_fp16_accuracy_parameters_and_checkpoint_schema_pari
     assert received_audio.dtype == np.float32
     assert np.array_equal(received_audio, decoded_audio)
     assert received_kwargs == {
+        "batch_size": 16,
         "beam_size": 5,
-        "vad_filter": False,
+        "vad_filter": True,
+        "without_timestamps": False,
         "word_timestamps": False,
-        "condition_on_previous_text": True,
     }
     assert result.language == "en"
     assert result.metadata["device"] == "cuda"
     assert result.metadata["compute_type"] == "float16"
+    assert result.metadata["batch_size"] == 16
     assert result.segments == (
         transcript.TranscriptSegment(0.0, 2.0, "Hello world"),
         transcript.TranscriptSegment(2.0, 3.5, "second line"),
@@ -963,7 +975,7 @@ def test_faster_whisper_failures_are_typed_and_auto_fallback_eligible(
     if failing_stage == "import":
         monkeypatch.setattr(
             transcript,
-            "_load_faster_whisper_model_class",
+            "_load_faster_whisper_classes",
             lambda: (_ for _ in ()).throw(
                 transcript.FasterWhisperBackendError(
                     "the faster-whisper runtime could not be imported"
@@ -977,6 +989,10 @@ def test_faster_whisper_failures_are_typed_and_auto_fallback_eligible(
                     raise ConnectionError("failed to download model from huggingface")
                 if failing_stage == "load":
                     raise RuntimeError("CUDA failed with error out of memory")
+
+        class FakeBatchedPipeline:
+            def __init__(self, _model):
+                pass
 
             def transcribe(self, _audio, **_kwargs):
                 if failing_stage == "infer":
@@ -1004,8 +1020,8 @@ def test_faster_whisper_failures_are_typed_and_auto_fallback_eligible(
 
         monkeypatch.setattr(
             transcript,
-            "_load_faster_whisper_model_class",
-            lambda: FakeWhisperModel,
+            "_load_faster_whisper_classes",
+            lambda: (FakeWhisperModel, FakeBatchedPipeline),
         )
         if failing_stage == "decode":
             monkeypatch.setattr(
@@ -1047,13 +1063,17 @@ def test_faster_whisper_cancellation_is_not_auto_fallback_eligible(
         def __init__(self, _model_name, **_kwargs):
             pass
 
+    class FakeBatchedPipeline:
+        def __init__(self, _model):
+            pass
+
         def transcribe(self, _audio, **_kwargs):
             raise cancelled
 
     monkeypatch.setattr(
         transcript,
-        "_load_faster_whisper_model_class",
-        lambda: FakeWhisperModel,
+        "_load_faster_whisper_classes",
+        lambda: (FakeWhisperModel, FakeBatchedPipeline),
     )
     monkeypatch.setattr(
         transcript,
@@ -1070,3 +1090,107 @@ def test_faster_whisper_cancellation_is_not_auto_fallback_eligible(
 
     assert raised.value is cancelled
     assert not transcript.is_auto_fallback_eligible(raised.value)
+
+
+def test_faster_whisper_batched_oom_backs_off_to_smaller_batch_and_unbatched(
+    monkeypatch,
+    tmp_path,
+):
+    import numpy as np
+
+    audio_samples = np.zeros(16, dtype=np.float32)
+    monkeypatch.setattr(
+        transcript,
+        "_load_audio_for_faster_whisper",
+        lambda _path: audio_samples,
+    )
+
+    # 1. Mid-stream CUDA OOM at batch_size=16 steps down to batch_size=8.
+    attempted_batches = []
+
+    class FakeWhisperModel1:
+        def __init__(self, _model_name, **_kwargs):
+            pass
+
+        def transcribe(self, _audio, **_kwargs):
+            pytest.fail("unbatched fallback should not run when batch_size=8 succeeds")
+
+    class FakeBatchedOom16:
+        def __init__(self, _model):
+            pass
+
+        def transcribe(self, _audio, **kwargs):
+            attempted_batches.append(kwargs["batch_size"])
+            if kwargs["batch_size"] == 16:
+                def _oom_midstream():
+                    yield SimpleNamespace(start=0.0, end=1.0, text="partial")
+                    raise RuntimeError("CUDA failed with error out of memory")
+                return _oom_midstream(), SimpleNamespace(language="en")
+            return (
+                iter([SimpleNamespace(start=0.0, end=2.0, text="recovered at 8")]),
+                SimpleNamespace(language="en"),
+            )
+
+    monkeypatch.setattr(
+        transcript,
+        "_load_faster_whisper_classes",
+        lambda: (FakeWhisperModel1, FakeBatchedOom16),
+    )
+    res_8 = transcript._extract_with_faster_whisper(tmp_path / "a.mp4", "medium", LINUX)
+    assert attempted_batches == [16, 8]
+    assert res_8.metadata["batch_size"] == 8
+    assert res_8.segments == (transcript.TranscriptSegment(0.0, 2.0, "recovered at 8"),)
+
+    # 2. CUDA OOM across all batched sizes (16, 8, 4) falls back to unbatched transcribe.
+    all_oom_batches = []
+    unbatched_kwargs = []
+
+    class FakeWhisperModel2:
+        def __init__(self, _model_name, **_kwargs):
+            pass
+
+        def transcribe(self, _audio, **kwargs):
+            unbatched_kwargs.append(kwargs)
+            return (
+                iter([SimpleNamespace(start=0.0, end=2.0, text="recovered unbatched")]),
+                SimpleNamespace(language="en"),
+            )
+
+    class FakeBatchedAlwaysOom:
+        def __init__(self, _model):
+            pass
+
+        def transcribe(self, _audio, **kwargs):
+            all_oom_batches.append(kwargs["batch_size"])
+            raise RuntimeError("CUDA out of memory")
+
+    monkeypatch.setattr(
+        transcript,
+        "_load_faster_whisper_classes",
+        lambda: (FakeWhisperModel2, FakeBatchedAlwaysOom),
+    )
+    res_1 = transcript._extract_with_faster_whisper(tmp_path / "b.mp4", "medium", LINUX)
+    assert all_oom_batches == [16, 8, 4]
+    assert unbatched_kwargs == [
+        {
+            "beam_size": 5,
+            "vad_filter": False,
+            "word_timestamps": False,
+            "condition_on_previous_text": True,
+        }
+    ]
+    assert res_1.metadata["batch_size"] == 1
+    assert res_1.segments == (
+        transcript.TranscriptSegment(0.0, 2.0, "recovered unbatched"),
+    )
+
+    # 3. Missing BatchedInferencePipeline runs unbatched directly.
+    unbatched_kwargs.clear()
+    monkeypatch.setattr(
+        transcript,
+        "_load_faster_whisper_classes",
+        lambda: (FakeWhisperModel2, None),
+    )
+    res_none = transcript._extract_with_faster_whisper(tmp_path / "c.mp4", "medium", LINUX)
+    assert len(unbatched_kwargs) == 1
+    assert res_none.metadata["batch_size"] == 1
