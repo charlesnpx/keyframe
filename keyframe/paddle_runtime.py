@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import csv
 import json
+import math
 import os
 import platform
 import re
@@ -15,12 +16,14 @@ from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from importlib import metadata as importlib_metadata
 from pathlib import Path
-from typing import Any
+from typing import Any, NoReturn
 
 
 PADDLE_VERSION = "3.3.1"
 STATE_SCHEMA_VERSION = 1
 MINIMUM_COMPUTE_CAPABILITY = (7, 5)
+TIMEOUT_ENV_VAR = "KEYFRAME_PADDLE_TIMEOUT"
+DEFAULT_LOCK_TIMEOUT = 600.0
 PADDLE_INDEXES = {
     "cpu": "https://www.paddlepaddle.org.cn/packages/stable/cpu/",
     "cu118": "https://www.paddlepaddle.org.cn/packages/stable/cu118/",
@@ -42,6 +45,48 @@ class PaddleSetupError(RuntimeError):
     def __init__(self, message: str, result: PaddleRuntimeSelection | None = None):
         super().__init__(message)
         self.result = result
+
+
+class _PaddleCommandTimeoutError(PaddleSetupError):
+    """A Paddle setup subprocess exceeded its timeout."""
+
+
+def _resolve_download_timeout(
+    download_timeout: float | int | str | None = None,
+    environ: Mapping[str, str] | None = None,
+) -> float | None:
+    """Resolve download/install timeout from explicit override or KEYFRAME_PADDLE_TIMEOUT."""
+
+    if download_timeout is not None:
+        raw_value: Any = download_timeout
+        source = "download_timeout"
+    else:
+        env = os.environ if environ is None else environ
+        env_raw = env.get(TIMEOUT_ENV_VAR)
+        if env_raw is None or not str(env_raw).strip():
+            return None
+        raw_value = str(env_raw)
+        source = TIMEOUT_ENV_VAR
+
+    if isinstance(raw_value, str) and not raw_value.strip():
+        return None
+
+    parsed: float | None = None
+    if not isinstance(raw_value, bool):
+        if isinstance(raw_value, (int, float)):
+            parsed = float(raw_value)
+        elif isinstance(raw_value, str):
+            try:
+                parsed = float(raw_value.strip())
+            except ValueError:
+                parsed = None
+
+    if parsed is None or not math.isfinite(parsed) or parsed < 0:
+        raise PaddleSetupError(
+            f"invalid {source}={raw_value!r}: expected a finite non-negative number of seconds "
+            "(0 disables the timeout)"
+        )
+    return None if parsed == 0 else parsed
 
 
 @dataclass(frozen=True)
@@ -568,7 +613,7 @@ def _write_state(path: Path, selection: PaddleRuntimeSelection) -> None:
 
 
 class _InterprocessLock:
-    def __init__(self, path: Path, *, timeout: float = 600.0):
+    def __init__(self, path: Path, *, timeout: float | None = DEFAULT_LOCK_TIMEOUT):
         self.path = path
         self.timeout = timeout
         self._handle: Any = None
@@ -578,13 +623,13 @@ class _InterprocessLock:
 
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self._handle = self.path.open("a+")
-        deadline = time.monotonic() + self.timeout
+        deadline = None if self.timeout is None else time.monotonic() + self.timeout
         while True:
             try:
                 fcntl.flock(self._handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
                 return self
             except BlockingIOError:
-                if time.monotonic() >= deadline:
+                if deadline is not None and time.monotonic() >= deadline:
                     self._handle.close()
                     self._handle = None
                     raise PaddleSetupError(
@@ -641,6 +686,7 @@ class PaddleRuntimeManager:
         progress: Callable[[str], None] | None = None,
         python_executable: str = sys.executable,
         environ: Mapping[str, str] | None = None,
+        download_timeout: float | None = None,
     ) -> None:
         self.state_path = state_path or state_file_path(environ)
         self.system = system or platform.system()
@@ -658,6 +704,11 @@ class PaddleRuntimeManager:
         )
         self.progress = progress or (lambda _message: None)
         self.python_executable = python_executable
+        self.download_timeout = _resolve_download_timeout(
+            download_timeout,
+            self._current_environ(),
+        )
+        self._pip_checked = False
 
     def _current_environ(self) -> Mapping[str, str]:
         return os.environ if self._environ is None else self._environ
@@ -725,21 +776,80 @@ class PaddleRuntimeManager:
             if (version := self.distribution_version(name)) is not None
         }
 
-    def _run(self, command: Sequence[str], *, timeout: float = 600.0) -> subprocess.CompletedProcess:
+    def _run(
+        self,
+        command: Sequence[str],
+        *,
+        timeout: float | None = None,
+        stream_output: bool = False,
+        timeout_action: str | None = None,
+    ) -> subprocess.CompletedProcess:
+        run_kwargs: dict[str, Any] = {
+            "check": False,
+            "text": True,
+            "timeout": timeout,
+        }
+        if stream_output:
+            run_kwargs["stdout"] = sys.stderr
+            run_kwargs["stderr"] = subprocess.PIPE
+        else:
+            run_kwargs["capture_output"] = True
         try:
-            result = self.runner(
-                tuple(command),
-                check=False,
-                capture_output=True,
-                text=True,
-                timeout=timeout,
-            )
-        except (OSError, subprocess.SubprocessError, TimeoutError) as exc:
+            result = self.runner(tuple(command), **run_kwargs)
+        except (subprocess.TimeoutExpired, TimeoutError) as exc:
+            seconds = getattr(exc, "timeout", None)
+            if seconds is None:
+                seconds = timeout
+            limit = f" after {seconds:g}s" if isinstance(seconds, (int, float)) else ""
+            if timeout_action is not None:
+                raise _PaddleCommandTimeoutError(
+                    f"timed out {timeout_action}{limit}; retry with "
+                    f"{TIMEOUT_ENV_VAR}=<seconds> keyframe setup-paddle --force "
+                    "(or 0 for no timeout) or `keyframe setup-paddle --timeout <seconds> --force`"
+                ) from exc
+            raise PaddleSetupError(
+                f"command timed out{limit}: {type(exc).__name__}: {exc}"
+            ) from exc
+        except (OSError, subprocess.SubprocessError) as exc:
             raise PaddleSetupError(f"command failed: {type(exc).__name__}: {exc}") from exc
         if result.returncode != 0:
-            detail = (result.stderr or result.stdout or "no command output").strip()
+            fallback_detail = "see output above" if stream_output else "no command output"
+            detail = (result.stderr or result.stdout or fallback_detail).strip()
             raise PaddleSetupError(f"command exited {result.returncode}: {detail}")
         return result
+
+    def _ensure_pip(self) -> None:
+        if self._pip_checked:
+            return
+        try:
+            self._run((self.python_executable, "-m", "pip", "--version"), timeout=60.0)
+            self._pip_checked = True
+            return
+        except PaddleSetupError as first_exc:
+            self.progress(
+                "pip is missing from the Python environment; bootstrapping with ensurepip..."
+            )
+            try:
+                self._run(
+                    (self.python_executable, "-m", "ensurepip", "--default-pip"),
+                    timeout=120.0,
+                )
+            except PaddleSetupError as ensurepip_exc:
+                raise PaddleSetupError(
+                    f"pip is missing from {self.python_executable} and ensurepip failed "
+                    f"({ensurepip_exc}); run `{self.python_executable} -m ensurepip --default-pip` "
+                    "or install pip into this Python environment and retry"
+                ) from ensurepip_exc
+            try:
+                self._run((self.python_executable, "-m", "pip", "--version"), timeout=60.0)
+            except PaddleSetupError as second_exc:
+                raise PaddleSetupError(
+                    f"pip is still unavailable in {self.python_executable} after ensurepip "
+                    f"({second_exc}; initial check: {first_exc}); run "
+                    f"`{self.python_executable} -m ensurepip --default-pip` or install pip "
+                    "into this Python environment and retry"
+                ) from second_exc
+            self._pip_checked = True
 
     def _download(self, distribution: str, flavor: str, directory: Path) -> Path:
         self.progress(
@@ -760,7 +870,10 @@ class PaddleRuntimeManager:
                 "--index-url",
                 PADDLE_INDEXES[flavor],
                 f"{distribution}=={PADDLE_VERSION}",
-            )
+            ),
+            timeout=self.download_timeout,
+            stream_output=True,
+            timeout_action=f"downloading {distribution}=={PADDLE_VERSION} ({flavor})",
         )
         candidates = tuple(path for path in directory.glob("*.whl") if path not in before)
         if len(candidates) != 1:
@@ -786,7 +899,9 @@ class PaddleRuntimeManager:
                 "-y",
                 "paddlepaddle",
                 "paddlepaddle-gpu",
-            )
+            ),
+            timeout=self.download_timeout,
+            timeout_action="uninstalling existing Paddle distributions",
         )
 
     def _install_wheel(self, wheel: Path) -> None:
@@ -802,7 +917,9 @@ class PaddleRuntimeManager:
                 "--find-links",
                 str(wheel.parent),
                 str(wheel),
-            )
+            ),
+            timeout=self.download_timeout,
+            timeout_action=f"installing {wheel.name}",
         )
 
     def _require_single_distribution(self, distribution: str) -> None:
@@ -859,6 +976,28 @@ class PaddleRuntimeManager:
             state_path=self.state_path,
         )
 
+    def _fail_setup(
+        self,
+        exc: PaddleSetupError,
+        previous: PaddleRuntimeSelection | None,
+        *,
+        package_changed: bool = False,
+        gpu_failure: str | None = None,
+    ) -> NoReturn:
+        result = PaddleRuntimeSelection(
+            schema_version=STATE_SCHEMA_VERSION,
+            status="error",
+            distribution=None,
+            version=None,
+            ocr_device=None,
+            cuda_flavor=None,
+            reason=f"no usable Paddle runtime: {exc}",
+            gpu_failure=gpu_failure,
+            state_path=self.state_path,
+        )
+        result = self._persist(result, previous, package_changed=package_changed)
+        raise PaddleSetupError(result.reason, result) from exc
+
     def _ensure_cpu(
         self,
         reason: str,
@@ -872,6 +1011,7 @@ class PaddleRuntimeManager:
         cpu_valid = installed == {"paddlepaddle": PADDLE_VERSION}
         try:
             if not cpu_valid:
+                self._ensure_pip()
                 with tempfile.TemporaryDirectory(prefix="keyframe-paddle-cpu-") as raw_dir:
                     directory = Path(raw_dir)
                     wheel = prepared_wheel or self._download("paddlepaddle", "cpu", directory)
@@ -882,19 +1022,12 @@ class PaddleRuntimeManager:
                     self._require_single_distribution("paddlepaddle")
             self._verify("cpu", "cpu")
         except PaddleSetupError as exc:
-            result = PaddleRuntimeSelection(
-                schema_version=STATE_SCHEMA_VERSION,
-                status="error",
-                distribution=None,
-                version=None,
-                ocr_device=None,
-                cuda_flavor=None,
-                reason=f"no usable Paddle runtime: {exc}",
+            self._fail_setup(
+                exc,
+                previous,
+                package_changed=package_changed,
                 gpu_failure=gpu_failure,
-                state_path=self.state_path,
             )
-            result = self._persist(result, previous, package_changed=package_changed)
-            raise PaddleSetupError(result.reason, result) from exc
         self.progress("Paddle CPU runtime is ready.")
         return self._persist(
             self._cpu_selection(reason, gpu_failure=gpu_failure),
@@ -958,6 +1091,11 @@ class PaddleRuntimeManager:
                     gpu_failure=failure,
                 )
 
+        try:
+            self._ensure_pip()
+        except PaddleSetupError as exc:
+            self._fail_setup(exc, previous)
+
         package_changed = False
         try:
             with tempfile.TemporaryDirectory(prefix="keyframe-paddle-gpu-") as raw_dir:
@@ -974,19 +1112,37 @@ class PaddleRuntimeManager:
                     package_changed = True
                     self._verify("gpu", ocr_device)
                 except PaddleSetupError as exc:
-                    failure = f"GPU installation or verification failed: {exc}"
+                    if isinstance(exc, _PaddleCommandTimeoutError):
+                        failure = f"GPU installation timed out: {exc}"
+                        reason = (
+                            "GPU installation timed out; using verified CPU Paddle. "
+                            f"Retry with {TIMEOUT_ENV_VAR}=<seconds> keyframe setup-paddle --force "
+                            "or `keyframe setup-paddle --timeout <seconds> --force`"
+                        )
+                    else:
+                        failure = f"GPU installation or verification failed: {exc}"
+                        reason = "GPU setup failed; using verified CPU Paddle"
                     self.progress(f"Warning: {failure}; restoring CPU Paddle.")
                     return self._ensure_cpu(
-                        "GPU setup failed; using verified CPU Paddle",
+                        reason,
                         previous,
                         gpu_failure=failure,
                         prepared_wheel=cpu_rollback,
                     )
         except PaddleSetupError as exc:
-            failure = f"GPU setup failed: {exc}"
+            if isinstance(exc, _PaddleCommandTimeoutError):
+                failure = f"GPU download timed out: {exc}"
+                reason = (
+                    "GPU download timed out; using verified CPU Paddle. "
+                    f"Retry with {TIMEOUT_ENV_VAR}=<seconds> keyframe setup-paddle --force "
+                    "or `keyframe setup-paddle --timeout <seconds> --force`"
+                )
+            else:
+                failure = f"GPU setup failed: {exc}"
+                reason = "GPU setup failed; using verified CPU Paddle"
             self.progress(f"Warning: {failure}; using CPU Paddle.")
             return self._ensure_cpu(
-                "GPU setup failed; using verified CPU Paddle",
+                reason,
                 previous,
                 gpu_failure=failure,
             )
@@ -1026,8 +1182,14 @@ class PaddleRuntimeManager:
             )
             raise PaddleSetupError(result.reason, result)
 
+        self._pip_checked = False
         lock_path = self.state_path.with_name("paddle-runtime.lock")
-        with _InterprocessLock(lock_path):
+        lock_timeout = (
+            None
+            if self.download_timeout is None
+            else max(DEFAULT_LOCK_TIMEOUT, self.download_timeout)
+        )
+        with _InterprocessLock(lock_path, timeout=lock_timeout):
             previous = _load_state(self.state_path)
             if previous is not None and previous.gpu_failure and not force:
                 return self._ensure_cpu(
@@ -1053,8 +1215,13 @@ def ensure_paddle_runtime(
     verify_cached: bool = True,
     progress: Callable[[str], None] | None = None,
     state_path: Path | None = None,
+    download_timeout: float | None = None,
 ) -> PaddleRuntimeSelection:
-    return PaddleRuntimeManager(state_path=state_path, progress=progress).ensure(
+    return PaddleRuntimeManager(
+        state_path=state_path,
+        progress=progress,
+        download_timeout=download_timeout,
+    ).ensure(
         force=force,
         verify_cached=verify_cached,
     )

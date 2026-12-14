@@ -83,4 +83,6 @@ Extract key frames and/or a timestamped transcript from a video or audio file.
 If `keyframe` is not found: `pipx install --python python3.12 git+ssh://git@github.com/charlesnpx/keyframe.git && keyframe install-skills`
 
 If Linux Paddle setup fails, run `keyframe setup-paddle --force`; use
-`keyframe setup-paddle --json` for machine-readable diagnostics.
+`keyframe setup-paddle --json` for machine-readable diagnostics, or set
+`KEYFRAME_PADDLE_TIMEOUT` / `--timeout <seconds>` to control download timeouts
+(`0` disables the timeout).

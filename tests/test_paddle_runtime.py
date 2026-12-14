@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import subprocess
+import sys
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -16,7 +17,9 @@ from keyframe.paddle_runtime import (
     PaddleRuntimeManager,
     PaddleRuntimeSelection,
     PaddleSetupError,
+    _default_runner,
     cuda_flavor_for_version,
+    ensure_paddle_runtime,
     load_paddle_runtime_state,
     parse_nvidia_smi_devices,
     probe_nvidia,
@@ -48,22 +51,48 @@ class FakePaddleEnvironment:
         fail_download=None,
         fail_install=None,
         fail_verify=None,
+        pip_available=True,
+        fail_ensurepip=False,
+        timeout_download=None,
     ):
         self.installed = dict(installed or {})
         self.fail_download = fail_download
         self.fail_install = fail_install
         self.fail_verify = fail_verify
+        self.pip_available = pip_available
+        self.fail_ensurepip = fail_ensurepip
+        self.timeout_download = timeout_download
         self.commands = []
+        self.calls = []
 
     def distribution_version(self, name):
         return self.installed.get(name)
 
-    def __call__(self, command, **_kwargs):
+    def __call__(self, command, **kwargs):
         command = tuple(command)
         self.commands.append(command)
+        self.calls.append((command, dict(kwargs)))
+        if "pip" in command and "--version" in command:
+            if not self.pip_available:
+                return subprocess.CompletedProcess(
+                    command, 1, "", "python: No module named pip"
+                )
+            return subprocess.CompletedProcess(command, 0, "pip 25.0", "")
+        if "ensurepip" in command:
+            if self.fail_ensurepip:
+                return subprocess.CompletedProcess(
+                    command, 1, "", "python: No module named ensurepip"
+                )
+            self.pip_available = True
+            return subprocess.CompletedProcess(command, 0, "Successfully installed pip", "")
         if "pip" in command and "download" in command:
             spec = command[-1]
             distribution = spec.split("==", 1)[0]
+            if distribution == self.timeout_download:
+                timeout = kwargs.get("timeout")
+                raise subprocess.TimeoutExpired(
+                    command, 600.0 if timeout is None else timeout
+                )
             if distribution == self.fail_download:
                 return subprocess.CompletedProcess(command, 1, "", "download failed")
             destination = Path(command[command.index("--dest") + 1])
@@ -92,7 +121,17 @@ class FakePaddleEnvironment:
         raise AssertionError(f"unexpected command: {command}")
 
 
-def _manager(tmp_path, environment, *, probe=None, system="Linux", machine="x86_64"):
+def _manager(
+    tmp_path,
+    environment,
+    *,
+    probe=None,
+    system="Linux",
+    machine="x86_64",
+    environ=None,
+    download_timeout=None,
+    progress=None,
+):
     return PaddleRuntimeManager(
         state_path=tmp_path / "state" / "paddle-runtime.json",
         system=system,
@@ -100,7 +139,10 @@ def _manager(tmp_path, environment, *, probe=None, system="Linux", machine="x86_
         runner=environment,
         distribution_version=environment.distribution_version,
         gpu_probe=lambda: probe or NvidiaProbe(reason="no visible NVIDIA GPU"),
+        progress=progress,
         python_executable="python-test",
+        environ={} if environ is None else environ,
+        download_timeout=download_timeout,
     )
 
 
@@ -844,3 +886,245 @@ def test_rocm_never_uses_cached_gpu_fast_path(tmp_path):
     assert rocm_result.status == "cpu"
     assert "ROCm" in rocm_result.reason
     assert any(len(cmd) > 2 and "torch.cuda.is_available" in cmd[2] for cmd in env.commands)
+
+
+def test_missing_pip_bootstraps_via_ensurepip_and_completes_gpu_setup(tmp_path):
+    environment = FakePaddleEnvironment(pip_available=False)
+
+    result = _manager(tmp_path, environment, probe=_gpu_probe()).ensure()
+
+    assert result.status == "gpu"
+    assert environment.installed == {"paddlepaddle-gpu": PADDLE_VERSION}
+    pip_checks = [cmd for cmd in environment.commands if "pip" in cmd and "--version" in cmd]
+    ensurepip_calls = [cmd for cmd in environment.commands if "ensurepip" in cmd]
+    assert pip_checks == [
+        ("python-test", "-m", "pip", "--version"),
+        ("python-test", "-m", "pip", "--version"),
+    ]
+    assert ensurepip_calls == [("python-test", "-m", "ensurepip", "--default-pip")]
+    assert environment.commands.index(ensurepip_calls[0]) < next(
+        idx for idx, cmd in enumerate(environment.commands) if "download" in cmd
+    )
+
+
+def test_missing_pip_with_failed_ensurepip_fails_once_without_cpu_fallback(tmp_path):
+    environment = FakePaddleEnvironment(pip_available=False, fail_ensurepip=True)
+
+    with pytest.raises(PaddleSetupError) as raised:
+        _manager(tmp_path, environment, probe=_gpu_probe()).ensure()
+
+    message = str(raised.value)
+    assert "pip" in message
+    assert "ensurepip" in message
+    assert "python-test -m ensurepip --default-pip" in message
+    assert raised.value.result is not None
+    assert raised.value.result.status == "error"
+    assert raised.value.result.gpu_failure is None
+    assert environment.commands == [
+        ("python-test", "-m", "pip", "--version"),
+        ("python-test", "-m", "ensurepip", "--default-pip"),
+    ]
+
+
+def test_already_installed_cpu_and_cached_gpu_skip_pip_check(tmp_path):
+    cpu_env = FakePaddleEnvironment({"paddlepaddle": PADDLE_VERSION}, pip_available=False)
+    cpu_result = _manager(tmp_path / "cpu", cpu_env).ensure()
+    assert cpu_result.status == "cpu"
+    assert not any("pip" in cmd or "ensurepip" in cmd for cmd in cpu_env.commands)
+
+    gpu_env = _LiveNvidiaEnvironment({"paddlepaddle-gpu": PADDLE_VERSION})
+    state_path = tmp_path / "gpu" / "state" / "paddle-runtime.json"
+    first = PaddleRuntimeManager(
+        state_path=state_path,
+        system="Linux",
+        machine="x86_64",
+        runner=gpu_env,
+        distribution_version=gpu_env.distribution_version,
+        python_executable="python-test",
+        environ={},
+    ).ensure(force=False, verify_cached=True)
+    assert first.status == "gpu"
+
+    gpu_env.commands.clear()
+    gpu_env.pip_available = False
+    cached = PaddleRuntimeManager(
+        state_path=state_path,
+        system="Linux",
+        machine="x86_64",
+        runner=gpu_env,
+        distribution_version=gpu_env.distribution_version,
+        python_executable="python-test",
+        environ={},
+    ).ensure(force=False, verify_cached=False)
+    assert cached.status == "gpu"
+    assert not any("pip" in cmd or "ensurepip" in cmd for cmd in gpu_env.commands)
+
+
+def test_download_timeout_defaults_env_cli_override_and_validation(tmp_path, monkeypatch):
+    default_env = FakePaddleEnvironment()
+    _manager(tmp_path / "default", default_env, probe=_gpu_probe()).ensure()
+    timeouts_by_verb = {
+        (
+            "download"
+            if "download" in cmd
+            else "uninstall"
+            if "uninstall" in cmd
+            else "install"
+            if "install" in cmd
+            else "verify"
+            if len(cmd) > 2 and "KEYFRAME_PADDLE_VERIFY" in cmd[2]
+            else "other"
+        ): kwargs.get("timeout")
+        for cmd, kwargs in default_env.calls
+    }
+    assert timeouts_by_verb["download"] is None
+    assert timeouts_by_verb["uninstall"] is None
+    assert timeouts_by_verb["install"] is None
+    assert timeouts_by_verb["verify"] == 60.0
+
+    env_override = FakePaddleEnvironment()
+    _manager(
+        tmp_path / "env",
+        env_override,
+        probe=_gpu_probe(),
+        environ={"KEYFRAME_PADDLE_TIMEOUT": "1800"},
+    ).ensure()
+    download_call = next(
+        kwargs for cmd, kwargs in env_override.calls if "pip" in cmd and "download" in cmd
+    )
+    assert download_call["timeout"] == 1800.0
+
+    zero_override = FakePaddleEnvironment()
+    _manager(
+        tmp_path / "zero",
+        zero_override,
+        probe=_gpu_probe(),
+        environ={"KEYFRAME_PADDLE_TIMEOUT": "1800"},
+        download_timeout=0,
+    ).ensure()
+    zero_download_call = next(
+        kwargs for cmd, kwargs in zero_override.calls if "pip" in cmd and "download" in cmd
+    )
+    assert zero_download_call["timeout"] is None
+
+    with pytest.raises(PaddleSetupError, match="KEYFRAME_PADDLE_TIMEOUT"):
+        _manager(
+            tmp_path / "bad-env",
+            FakePaddleEnvironment(),
+            environ={"KEYFRAME_PADDLE_TIMEOUT": "not-a-number"},
+        )
+    with pytest.raises(PaddleSetupError, match="KEYFRAME_PADDLE_TIMEOUT"):
+        _manager(
+            tmp_path / "neg-env",
+            FakePaddleEnvironment(),
+            environ={"KEYFRAME_PADDLE_TIMEOUT": "-5"},
+        )
+
+    parsed_cli = cli._build_setup_paddle_parser().parse_args(["--timeout", "900"])
+    assert parsed_cli.timeout == 900.0
+    parsed_zero = cli._build_setup_paddle_parser().parse_args(["--timeout", "0"])
+    assert parsed_zero.timeout == 0.0
+    with pytest.raises(SystemExit):
+        cli._build_setup_paddle_parser().parse_args(["--timeout", "-1"])
+
+    captured_timeout = {}
+
+    def fake_ensure(self, force=False, verify_cached=True):
+        captured_timeout["download_timeout"] = self.download_timeout
+        return PaddleRuntimeSelection(
+            schema_version=1,
+            status="cpu",
+            distribution="paddlepaddle",
+            version=PADDLE_VERSION,
+            ocr_device="cpu",
+            cuda_flavor=None,
+            reason="ok",
+        )
+
+    monkeypatch.setenv("KEYFRAME_PADDLE_TIMEOUT", "1800")
+    monkeypatch.setattr("keyframe.paddle_runtime.PaddleRuntimeManager.ensure", fake_ensure)
+    assert cli.cmd_setup_paddle(parsed_cli) == 0
+    assert captured_timeout["download_timeout"] == 900.0
+    assert cli.cmd_setup_paddle(parsed_zero) == 0
+    assert captured_timeout["download_timeout"] is None
+    ensure_paddle_runtime(download_timeout=42.0)
+    assert captured_timeout["download_timeout"] == 42.0
+
+
+def test_gpu_download_timeout_reports_timeout_and_overrides(tmp_path):
+    environment = FakePaddleEnvironment(
+        {"paddlepaddle": PADDLE_VERSION},
+        timeout_download="paddlepaddle-gpu",
+    )
+    progress_messages: list[str] = []
+
+    result = _manager(
+        tmp_path,
+        environment,
+        probe=_gpu_probe(),
+        download_timeout=120.0,
+        progress=progress_messages.append,
+    ).ensure()
+
+    assert result.status == "cpu"
+    for text in (result.reason, result.gpu_failure or "", "\n".join(progress_messages)):
+        assert "timed out" in text.lower()
+        assert "KEYFRAME_PADDLE_TIMEOUT" in text
+        assert "keyframe setup-paddle --timeout" in text
+        assert "--force" in text
+
+
+def test_download_progress_streams_to_stderr_without_polluting_setup_paddle_json(
+    tmp_path, monkeypatch, capfd
+):
+    environment = FakePaddleEnvironment()
+
+    def streaming_runner(command, **kwargs):
+        command = tuple(command)
+        if "pip" in command and "download" in command:
+            assert kwargs.get("capture_output") is not True
+            assert kwargs.get("stdout") is sys.stderr
+            destination = Path(command[command.index("--dest") + 1])
+            spec = command[-1]
+            distribution = spec.split("==", 1)[0]
+            wheel_name = distribution.replace("-", "_") + "-3.3.1-py3-none-any.whl"
+            script = (
+                "import pathlib, sys; "
+                f"print('Downloading {wheel_name} (1.2 GB) 100%'); "
+                f"pathlib.Path({str(destination / wheel_name)!r}).write_bytes(b'wheel')"
+            )
+            return _default_runner(
+                (sys.executable, "-c", script),
+                check=kwargs.get("check", False),
+                stdout=kwargs.get("stdout"),
+                stderr=kwargs.get("stderr"),
+                text=kwargs.get("text", True),
+                timeout=kwargs.get("timeout"),
+            )
+        return environment(command, **kwargs)
+
+    real_init = PaddleRuntimeManager.__init__
+
+    def patched_init(self, **kwargs):
+        kwargs.update(
+            state_path=tmp_path / "state" / "paddle-runtime.json",
+            system="Linux",
+            machine="x86_64",
+            runner=streaming_runner,
+            distribution_version=environment.distribution_version,
+            gpu_probe=_gpu_probe,
+            python_executable="python-test",
+            environ={},
+        )
+        real_init(self, **kwargs)
+
+    monkeypatch.setattr(PaddleRuntimeManager, "__init__", patched_init)
+
+    exit_code = cli.cmd_setup_paddle(SimpleNamespace(json=True, force=False, timeout=None))
+    captured = capfd.readouterr()
+
+    assert exit_code == 0
+    payload = json.loads(captured.out)
+    assert payload["status"] == "gpu"
+    assert "Downloading paddlepaddle_gpu" not in captured.out
+    assert "Downloading paddlepaddle_gpu-3.3.1-py3-none-any.whl (1.2 GB) 100%" in captured.err
