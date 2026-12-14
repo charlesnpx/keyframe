@@ -193,7 +193,16 @@ def _unsupported_paddle_kwargs(exc, active_keys):
     return tuple(key for key in active_keys if key in message)
 
 
+def make_ocr_smoke_image():
+    """Return a small deterministic RGB image matching the array format passed to PaddleOCR."""
+    image = np.full((64, 128, 3), 255, dtype=np.uint8)
+    image[20:44, 16:112, :] = 32
+    return image
+
+
 def _paddle_ocr_constructor(device):
+    os.environ["FLAGS_use_mkldnn"] = "0"
+    os.environ.setdefault("PADDLE_PDX_DISABLE_MODEL_SOURCE_CHECK", "True")
     resolved_threads = _resolve_paddle_cpu_threads()
     _cap_paddle_thread_env(resolved_threads)
     from paddleocr import PaddleOCR
@@ -208,6 +217,9 @@ def _paddle_ocr_constructor(device):
         "text_recognition_batch_size": _DEFAULT_PADDLE_REC_BATCH_SIZE,
     }
     optional_keys = ["cpu_threads", "text_recognition_batch_size"]
+    if not str(device).startswith("gpu:"):
+        kwargs["enable_mkldnn"] = False
+        optional_keys.append("enable_mkldnn")
     while True:
         try:
             return PaddleOCR(**kwargs)
@@ -386,6 +398,7 @@ class ModelPreloader:
         self._clip = None
         self._florence = None
         self._ocr = None
+        self._ocr_verified = False
         self._clip_resident_device = None
         self._florence_resident_device = None
 
@@ -539,6 +552,34 @@ class ModelPreloader:
         return self._ocr
 
     @property
+    def needs_ocr_verification(self):
+        return bool(self._need_ocr and not self._ocr_verified)
+
+    def verify_ocr_ready(self, *, propagate_cuda_oom=False):
+        if not self._need_ocr or self._ocr_verified:
+            return False
+        engine = self.get_ocr_engine(propagate_cuda_oom=propagate_cuda_oom)
+        if engine is None:
+            return False
+        print(f"  Verifying PaddleOCR readiness on {self.ocr_device}...")
+        try:
+            prediction = engine.predict(make_ocr_smoke_image())
+            if prediction is not None and hasattr(prediction, "__iter__"):
+                list(prediction)
+            self._ocr_verified = True
+        finally:
+            if self._ocr is not None:
+                self._ocr_device = str(getattr(self._ocr, "device", self._ocr_device))
+                self._paddle_runtime = getattr(
+                    self._ocr,
+                    "runtime_selection",
+                    self._paddle_runtime,
+                )
+            if self.ocr_device.startswith("gpu:"):
+                self.release_ocr_engine()
+        return True
+
+    @property
     def ocr_device(self):
         if self._ocr is not None:
             return str(getattr(self._ocr, "device", self._ocr_device))
@@ -600,6 +641,7 @@ class ModelPreloader:
         self.release_clip(force=True)
         self.release_florence(force=True)
         self.release_ocr_engine(force=True)
+        self._ocr_verified = False
 
 
 # ── CLIP model (shared across passes) ──────────────────────────────────────

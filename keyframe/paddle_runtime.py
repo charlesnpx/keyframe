@@ -137,6 +137,7 @@ class PaddleRuntimeSelection:
     pending_cpu_install: bool = False
     runtime_fingerprint: dict[str, str] | None = None
     runtime_dir: str | None = None
+    ocr_verified: bool = False
     state_path: Path | None = field(default=None, compare=False, repr=False)
 
     @property
@@ -157,6 +158,7 @@ class PaddleRuntimeSelection:
         if include_internal:
             payload["gpu_failure"] = self.gpu_failure
             payload["pending_cpu_install"] = self.pending_cpu_install
+            payload["ocr_verified"] = bool(self.ocr_verified)
             if self.runtime_fingerprint is not None:
                 payload["runtime_fingerprint"] = dict(self.runtime_fingerprint)
             if self.runtime_dir is not None:
@@ -676,6 +678,7 @@ def _load_state(path: Path) -> PaddleRuntimeSelection | None:
             if payload.get("runtime_dir") is not None
             else None
         ),
+        ocr_verified=bool(payload.get("ocr_verified", False)),
         state_path=path,
     )
 
@@ -742,6 +745,7 @@ class _InterprocessLock:
 
 _VERIFY_SCRIPT = r"""# KEYFRAME_PADDLE_VERIFY
 import json
+import os
 from pathlib import Path
 import sys
 mode = sys.argv[1]
@@ -749,6 +753,8 @@ device = sys.argv[2]
 runtime_dir = sys.argv[3] if len(sys.argv) > 3 else ""
 if runtime_dir and runtime_dir not in sys.path:
     sys.path.append(runtime_dir)
+os.environ["FLAGS_use_mkldnn"] = "0"
+os.environ.setdefault("PADDLE_PDX_DISABLE_MODEL_SOURCE_CHECK", "True")
 import torch
 import paddle
 if runtime_dir:
@@ -778,7 +784,60 @@ if mode == "gpu":
     paddle.device.cuda.synchronize()
 if value.numpy().sum() != 4:
     raise RuntimeError("Paddle tensor verification returned the wrong value")
-print(json.dumps({"compiled_with_cuda": bool(paddle.is_compiled_with_cuda()), "device": device, "torch_version": getattr(torch, "__version__", None)}))
+import numpy as np
+from paddleocr import PaddleOCR
+_default_cpu_threads = 2
+_raw_omp = os.environ.get("OMP_NUM_THREADS")
+_resolved_threads = _default_cpu_threads
+if _raw_omp is not None:
+    try:
+        _parsed_omp = int(_raw_omp)
+        if _parsed_omp >= 1:
+            _resolved_threads = min(_parsed_omp, _default_cpu_threads)
+    except ValueError:
+        pass
+for _var in ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS"):
+    _raw_val = os.environ.get(_var)
+    try:
+        _cur_val = int(_raw_val) if _raw_val is not None else None
+    except ValueError:
+        _cur_val = None
+    if _cur_val is None or _cur_val < 1 or _cur_val > _resolved_threads:
+        os.environ[_var] = str(_resolved_threads)
+_ocr_kwargs = {
+    "lang": "en",
+    "device": device,
+    "use_doc_orientation_classify": False,
+    "use_doc_unwarping": False,
+    "use_textline_orientation": False,
+    "cpu_threads": _resolved_threads,
+    "text_recognition_batch_size": 16,
+}
+_optional_keys = ["cpu_threads", "text_recognition_batch_size"]
+if not str(device).startswith("gpu:"):
+    _ocr_kwargs["enable_mkldnn"] = False
+    _optional_keys.append("enable_mkldnn")
+while True:
+    try:
+        _ocr = PaddleOCR(**_ocr_kwargs)
+        break
+    except (TypeError, ValueError) as _exc:
+        _msg = str(_exc)
+        _lowered = _msg.lower()
+        if "unexpected keyword argument" not in _lowered and "unknown argument" not in _lowered:
+            raise
+        _unsupported = tuple(key for key in _optional_keys if key in _msg)
+        if not _unsupported:
+            raise
+        for _key in _unsupported:
+            _ocr_kwargs.pop(_key, None)
+            _optional_keys.remove(_key)
+_smoke_image = np.full((64, 128, 3), 255, dtype=np.uint8)
+_smoke_image[20:44, 16:112, :] = 32
+_prediction = _ocr.predict(_smoke_image)
+if _prediction is not None and hasattr(_prediction, "__iter__"):
+    list(_prediction)
+print(json.dumps({"compiled_with_cuda": bool(paddle.is_compiled_with_cuda()), "device": device, "torch_version": getattr(torch, "__version__", None), "ocr_verified": True}))
 """
 
 
@@ -898,6 +957,7 @@ class PaddleRuntimeManager:
             previous is None
             or previous.status != "gpu"
             or previous.gpu_failure
+            or not previous.ocr_verified
             or previous.distribution != "paddlepaddle-gpu"
             or previous.version != PADDLE_VERSION
             or not previous.ocr_device
@@ -1178,6 +1238,7 @@ class PaddleRuntimeManager:
         *,
         gpu_failure: str | None = None,
         runtime_dir: str | None = None,
+        ocr_verified: bool = True,
     ) -> PaddleRuntimeSelection:
         return PaddleRuntimeSelection(
             schema_version=STATE_SCHEMA_VERSION,
@@ -1189,6 +1250,7 @@ class PaddleRuntimeManager:
             reason=reason,
             gpu_failure=gpu_failure,
             runtime_dir=runtime_dir,
+            ocr_verified=ocr_verified,
             state_path=self.state_path,
         )
 
@@ -1324,6 +1386,7 @@ class PaddleRuntimeManager:
             ),
             runtime_fingerprint=runtime_fingerprint,
             runtime_dir=str(target_dir),
+            ocr_verified=True,
             state_path=self.state_path,
         )
         recorded_match = (

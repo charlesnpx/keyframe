@@ -376,6 +376,7 @@ def test_recorded_valid_gpu_is_verified_without_package_changes(tmp_path):
                 "reason": "selected NVIDIA Test GPU (compute capability 8.9) with cu130",
                 "gpu_failure": None,
                 "pending_cpu_install": False,
+                "ocr_verified": True,
             }
         )
     )
@@ -1383,6 +1384,16 @@ def test_verify_script_appends_runtime_dir_and_imports_torch_before_paddle(tmp_p
         "    return _Val()\n",
         encoding="utf-8",
     )
+    (site_dir / "paddleocr.py").write_text(
+        f"with open({str(order_log)!r}, 'a', encoding='utf-8') as f:\n"
+        "    f.write('paddleocr:site\\n')\n"
+        "class PaddleOCR:\n"
+        "    def __init__(self, **kwargs):\n"
+        "        self.kwargs = kwargs\n"
+        "    def predict(self, image):\n"
+        "        return [{'rec_texts': [], 'rec_scores': []}]\n",
+        encoding="utf-8",
+    )
 
     env = dict(os.environ)
     env["PYTHONPATH"] = str(site_dir)
@@ -1397,9 +1408,11 @@ def test_verify_script_appends_runtime_dir_and_imports_torch_before_paddle(tmp_p
     assert order_log.read_text(encoding="utf-8").splitlines() == [
         "torch:site",
         "paddle:runtime",
+        "paddleocr:site",
     ]
     payload = json.loads(ok.stdout)
     assert payload["torch_version"] == "2.8.0-site"
+    assert payload["ocr_verified"] is True
 
     # A broken torch shared library fails verification immediately.
     broken_site = tmp_path / "broken-site"
@@ -1616,3 +1629,174 @@ def test_corrupted_isolated_cpu_target_dir_is_repaired_on_force(tmp_path):
     install_calls = [cmd for cmd in environment.commands if "pip" in cmd and "install" in cmd]
     assert len(verify_calls) == 2
     assert len(install_calls) == 1
+
+
+def test_verify_script_runs_ocr_inference_with_cpu_mkldnn_disabled_and_fails_on_predict_error(
+    tmp_path,
+):
+    import os
+
+    site_dir = tmp_path / "site"
+    runtime_dir = tmp_path / "runtime"
+    site_dir.mkdir()
+    runtime_dir.mkdir()
+    ocr_log = tmp_path / "ocr-call.json"
+
+    (site_dir / "torch.py").write_text("__version__ = '2.8.0-site'\n", encoding="utf-8")
+
+    paddle_template = (
+        "class _Val:\n"
+        "    def numpy(self):\n"
+        "        return self\n"
+        "    def sum(self):\n"
+        "        return 4\n"
+        "class _Cuda:\n"
+        "    @staticmethod\n"
+        "    def device_count():\n"
+        "        return 1\n"
+        "    @staticmethod\n"
+        "    def synchronize():\n"
+        "        pass\n"
+        "class _Device:\n"
+        "    cuda = _Cuda()\n"
+        "device = _Device()\n"
+        "def is_compiled_with_cuda():\n"
+        "    return {cuda}\n"
+        "def set_device(dev):\n"
+        "    pass\n"
+        "def ones(shape, dtype='float32'):\n"
+        "    return _Val()\n"
+    )
+    (site_dir / "paddleocr.py").write_text(
+        "import json, os\n"
+        "class PaddleOCR:\n"
+        "    def __init__(self, **kwargs):\n"
+        "        self.kwargs = dict(kwargs)\n"
+        "    def predict(self, image):\n"
+        "        if os.environ.get('FAIL_OCR_PREDICT') == '1':\n"
+        "            raise NotImplementedError(\n"
+        "                '(Unimplemented) ConvertPirAttribute2RuntimeAttribute not support '\n"
+        "                '[pir::ArrayAttribute<pir::DoubleAttribute>] '\n"
+        "                '(at .../onednn/onednn_instruction.cc:116)'\n"
+        "            )\n"
+        "        payload = {\n"
+        "            'kwargs': self.kwargs,\n"
+        "            'flags_use_mkldnn': os.environ.get('FLAGS_use_mkldnn'),\n"
+        "            'disable_source_check': os.environ.get('PADDLE_PDX_DISABLE_MODEL_SOURCE_CHECK'),\n"
+        "            'image_shape': list(image.shape),\n"
+        "            'image_dtype': str(image.dtype),\n"
+        "        }\n"
+        f"        with open({str(ocr_log)!r}, 'w', encoding='utf-8') as f:\n"
+        "            json.dump(payload, f)\n"
+        "        return [{'rec_texts': [], 'rec_scores': []}]\n",
+        encoding="utf-8",
+    )
+
+    base_env = dict(os.environ)
+    base_env["PYTHONPATH"] = str(site_dir)
+    base_env.pop("FLAGS_use_mkldnn", None)
+    base_env.pop("PADDLE_PDX_DISABLE_MODEL_SOURCE_CHECK", None)
+
+    # 1. CPU mode sets FLAGS_use_mkldnn=0, passes enable_mkldnn=False, and runs RGB smoke inference.
+    (runtime_dir / "paddle.py").write_text(paddle_template.format(cuda="False"), encoding="utf-8")
+    cpu_ok = subprocess.run(
+        (sys.executable, "-c", _VERIFY_SCRIPT, "cpu", "cpu", str(runtime_dir)),
+        env=base_env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert cpu_ok.returncode == 0, cpu_ok.stderr
+    cpu_payload = json.loads(cpu_ok.stdout)
+    assert cpu_payload["ocr_verified"] is True
+    assert cpu_payload["device"] == "cpu"
+    assert cpu_payload["compiled_with_cuda"] is False
+    cpu_record = json.loads(ocr_log.read_text(encoding="utf-8"))
+    assert cpu_record["flags_use_mkldnn"] == "0"
+    assert cpu_record["disable_source_check"] == "True"
+    assert cpu_record["kwargs"]["device"] == "cpu"
+    assert cpu_record["kwargs"]["enable_mkldnn"] is False
+    assert cpu_record["kwargs"]["lang"] == "en"
+    assert cpu_record["kwargs"]["use_doc_orientation_classify"] is False
+    assert cpu_record["kwargs"]["use_doc_unwarping"] is False
+    assert cpu_record["kwargs"]["use_textline_orientation"] is False
+    assert cpu_record["kwargs"]["cpu_threads"] == 2
+    assert cpu_record["kwargs"]["text_recognition_batch_size"] == 16
+    assert cpu_record["image_shape"] == [64, 128, 3]
+    assert cpu_record["image_dtype"] == "uint8"
+
+    # 2. GPU mode omits enable_mkldnn and still runs smoke inference.
+    (runtime_dir / "paddle.py").write_text(paddle_template.format(cuda="True"), encoding="utf-8")
+    gpu_ok = subprocess.run(
+        (sys.executable, "-c", _VERIFY_SCRIPT, "gpu", "gpu:0", str(runtime_dir)),
+        env=base_env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert gpu_ok.returncode == 0, gpu_ok.stderr
+    gpu_payload = json.loads(gpu_ok.stdout)
+    assert gpu_payload["ocr_verified"] is True
+    assert gpu_payload["device"] == "gpu:0"
+    assert gpu_payload["compiled_with_cuda"] is True
+    gpu_record = json.loads(ocr_log.read_text(encoding="utf-8"))
+    assert gpu_record["kwargs"]["device"] == "gpu:0"
+    assert "enable_mkldnn" not in gpu_record["kwargs"]
+    assert gpu_record["image_shape"] == [64, 128, 3]
+
+    # 3. OCR predict failure fails verification with the underlying error.
+    (runtime_dir / "paddle.py").write_text(paddle_template.format(cuda="False"), encoding="utf-8")
+    failing_env = dict(base_env)
+    failing_env["FAIL_OCR_PREDICT"] = "1"
+    cpu_fail = subprocess.run(
+        (sys.executable, "-c", _VERIFY_SCRIPT, "cpu", "cpu", str(runtime_dir)),
+        env=failing_env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert cpu_fail.returncode != 0
+    assert "onednn_instruction.cc" in cpu_fail.stderr
+
+
+def test_legacy_unverified_gpu_state_triggers_reverification_once(tmp_path):
+    env = _LiveNvidiaEnvironment({"paddlepaddle-gpu": PADDLE_VERSION})
+    state_path = tmp_path / "state" / "paddle-runtime.json"
+    manager = PaddleRuntimeManager(
+        state_path=state_path,
+        system="Linux",
+        machine="x86_64",
+        runner=env,
+        distribution_version=env.distribution_version,
+        python_executable="python-test",
+        environ={},
+    )
+    first = manager.ensure(force=False, verify_cached=True)
+    assert first.ocr_verified is True
+    assert set(first.to_dict()) == {
+        "schema_version",
+        "status",
+        "distribution",
+        "version",
+        "ocr_device",
+        "cuda_flavor",
+        "changed",
+        "reason",
+    }
+
+    # Simulate a pre-U3 tensor-only state file missing ocr_verified.
+    stored = json.loads(state_path.read_text(encoding="utf-8"))
+    stored.pop("ocr_verified", None)
+    state_path.write_text(json.dumps(stored), encoding="utf-8")
+
+    env.commands.clear()
+    reverified = manager.ensure(force=False, verify_cached=False)
+    assert reverified.status == "gpu"
+    assert reverified.ocr_verified is True
+    assert any(len(cmd) > 2 and "KEYFRAME_PADDLE_VERIFY" in cmd[2] for cmd in env.commands)
+
+    # Once ocr_verified=True is persisted, cached fast path skips _verify again.
+    env.commands.clear()
+    cached = manager.ensure(force=False, verify_cached=False)
+    assert cached.status == "gpu"
+    assert not any(len(cmd) > 2 and "KEYFRAME_PADDLE_VERIFY" in cmd[2] for cmd in env.commands)

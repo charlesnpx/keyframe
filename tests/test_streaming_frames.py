@@ -799,6 +799,8 @@ def test_paddle_ocr_constructor_caps_omp_threads_and_falls_back_cleanly(monkeypa
     from types import ModuleType
     import keyframe.frames as frames_mod
 
+    monkeypatch.delenv("FLAGS_use_mkldnn", raising=False)
+    monkeypatch.delenv("PADDLE_PDX_DISABLE_MODEL_SOURCE_CHECK", raising=False)
     monkeypatch.setenv("OMP_NUM_THREADS", "16")
     monkeypatch.setenv("OPENBLAS_NUM_THREADS", "16")
     monkeypatch.setenv("MKL_NUM_THREADS", "16")
@@ -816,6 +818,7 @@ def test_paddle_ocr_constructor_caps_omp_threads_and_falls_back_cleanly(monkeypa
             use_textline_orientation=False,
             cpu_threads=1,
             text_recognition_batch_size=1,
+            **extra,
         ):
             seen_modern.append(
                 {
@@ -823,6 +826,12 @@ def test_paddle_ocr_constructor_caps_omp_threads_and_falls_back_cleanly(monkeypa
                     "cpu_threads": cpu_threads,
                     "text_recognition_batch_size": text_recognition_batch_size,
                     "omp": os.environ.get("OMP_NUM_THREADS"),
+                    "flags_use_mkldnn": os.environ.get("FLAGS_use_mkldnn"),
+                    "disable_source_check": os.environ.get(
+                        "PADDLE_PDX_DISABLE_MODEL_SOURCE_CHECK"
+                    ),
+                    "has_enable_mkldnn": "enable_mkldnn" in extra,
+                    "enable_mkldnn": extra.get("enable_mkldnn"),
                 }
             )
 
@@ -831,13 +840,28 @@ def test_paddle_ocr_constructor_caps_omp_threads_and_falls_back_cleanly(monkeypa
     monkeypatch.setitem(sys.modules, "paddleocr", fake_mod)
 
     frames_mod._paddle_ocr_constructor("gpu:0")
+    frames_mod._paddle_ocr_constructor("cpu")
     assert seen_modern == [
         {
             "device": "gpu:0",
             "cpu_threads": 2,
             "text_recognition_batch_size": 16,
             "omp": "2",
-        }
+            "flags_use_mkldnn": "0",
+            "disable_source_check": "True",
+            "has_enable_mkldnn": False,
+            "enable_mkldnn": None,
+        },
+        {
+            "device": "cpu",
+            "cpu_threads": 2,
+            "text_recognition_batch_size": 16,
+            "omp": "2",
+            "flags_use_mkldnn": "0",
+            "disable_source_check": "True",
+            "has_enable_mkldnn": True,
+            "enable_mkldnn": False,
+        },
     ]
     assert os.environ["OPENBLAS_NUM_THREADS"] == "2"
     assert os.environ["MKL_NUM_THREADS"] == "2"
@@ -874,6 +898,7 @@ def test_paddle_ocr_constructor_caps_omp_threads_and_falls_back_cleanly(monkeypa
     assert "text_recognition_batch_size" in seen_paddlex[0]
     assert "text_recognition_batch_size" not in seen_paddlex[1]
     assert seen_paddlex[1]["cpu_threads"] == 2
+    assert seen_paddlex[1]["enable_mkldnn"] is False
 
     unrelated_attempts = 0
 
@@ -1059,3 +1084,236 @@ def test_decode_and_clip_embed_phases_parity_and_spill_to_disk(tmp_path, monkeyp
         )
     if post_err_spill_dir.exists():
         assert list(post_err_spill_dir.iterdir()) == []
+
+
+def test_model_preloader_verify_ocr_ready_memoizes_releases_gpu_and_skips_macos(
+    monkeypatch,
+):
+    import keyframe.frames as frames_mod
+
+    loads = []
+    predictions = []
+
+    class _FakeEngine:
+        def __init__(self, device, *, fail=False):
+            self.device = device
+            self.runtime_selection = None
+            self.propagate_cuda_oom = False
+            self.fail = fail
+
+        def predict(self, image):
+            predictions.append((self.device, image.shape, str(image.dtype)))
+            if self.fail:
+                raise frames_mod.PaddleOCRRuntimeError("simulated oneDNN failure")
+            return [{"rec_texts": [], "rec_scores": []}]
+
+    fail_flag = [False]
+
+    def fake_load(ocr_device="cpu", _runtime=None, *, propagate_cuda_oom=False):
+        loads.append((ocr_device, propagate_cuda_oom))
+        eng = _FakeEngine(ocr_device, fail=fail_flag[0])
+        eng.propagate_cuda_oom = propagate_cuda_oom
+        return eng
+
+    monkeypatch.setattr(frames_mod, "_load_ocr_engine", fake_load)
+
+    # 1. macOS and need_ocr=False are no-ops.
+    monkeypatch.setattr(frames_mod, "_is_macos", lambda: True)
+    mac_preloader = frames_mod.ModelPreloader(device="mps", need_ocr=True, ocr_device="cpu")
+    assert mac_preloader.needs_ocr_verification is False
+    assert mac_preloader.verify_ocr_ready() is False
+    assert loads == []
+
+    monkeypatch.setattr(frames_mod, "_is_macos", lambda: False)
+    disabled_preloader = frames_mod.ModelPreloader(
+        device="cpu", need_ocr=False, ocr_device="cpu"
+    )
+    assert disabled_preloader.needs_ocr_verification is False
+    assert disabled_preloader.verify_ocr_ready() is False
+    assert loads == []
+
+    # 2. CPU preloader runs smoke prediction once and memoizes repeat calls.
+    cpu_preloader = frames_mod.ModelPreloader(device="cpu", need_ocr=True, ocr_device="cpu")
+    assert cpu_preloader.needs_ocr_verification is True
+    assert cpu_preloader.verify_ocr_ready() is True
+    assert cpu_preloader.needs_ocr_verification is False
+    assert cpu_preloader._ocr is not None
+    assert cpu_preloader.verify_ocr_ready() is False
+    assert loads == [("cpu", False)]
+    assert predictions == [("cpu", (64, 128, 3), "uint8")]
+
+    # 3. GPU preloader with keep_warm=False runs smoke prediction once and releases GPU OCR afterwards.
+    loads.clear()
+    predictions.clear()
+    gpu_preloader = frames_mod.ModelPreloader(
+        device="cuda:0",
+        need_ocr=True,
+        ocr_device="gpu:0",
+        keep_warm=False,
+    )
+    assert gpu_preloader.verify_ocr_ready(propagate_cuda_oom=True) is True
+    assert gpu_preloader._ocr is None
+    assert gpu_preloader.needs_ocr_verification is False
+    assert gpu_preloader.verify_ocr_ready() is False
+    assert loads == [("gpu:0", True)]
+    assert predictions == [("gpu:0", (64, 128, 3), "uint8")]
+
+    # 4. OCR prediction failure propagates immediately and leaves verification incomplete.
+    loads.clear()
+    predictions.clear()
+    fail_flag[0] = True
+    failing_preloader = frames_mod.ModelPreloader(
+        device="cuda:0",
+        need_ocr=True,
+        ocr_device="gpu:0",
+        keep_warm=False,
+    )
+    with pytest.raises(frames_mod.PaddleOCRRuntimeError, match="simulated oneDNN failure"):
+        failing_preloader.verify_ocr_ready()
+    assert failing_preloader._ocr is None
+    assert failing_preloader.needs_ocr_verification is True
+
+
+def test_extract_keyframes_verifies_ocr_before_sampling_and_aborts_on_failure(
+    tmp_path,
+    monkeypatch,
+):
+    import json
+    import keyframe.frames as frames_mod
+    from keyframe.pipeline import orchestrator
+
+    video = _make_cfr_video(tmp_path / "preflight_order.mp4", frames=12, fps=10.0)
+
+    # 1. OCR failure aborts immediately before StreamingAnalysisStage starts.
+    sampling_started = False
+
+    def fail_if_sampling_runs(*_args, **_kwargs):
+        nonlocal sampling_started
+        sampling_started = True
+        raise AssertionError("StreamingAnalysisStage must not run when OCR preflight fails")
+
+    class _FailingPreloader:
+        ocr_device = "cpu"
+        paddle_runtime = None
+        needs_ocr_verification = True
+
+        def verify_ocr_ready(self, *, propagate_cuda_oom=False):
+            del propagate_cuda_oom
+            raise frames_mod.PaddleOCRRuntimeError("broken CPU oneDNN")
+
+        def release_ocr_engine(self):
+            pass
+
+        def shutdown(self):
+            pass
+
+    monkeypatch.setattr(orchestrator.StreamingAnalysisStage, "run", fail_if_sampling_runs)
+    with pytest.raises(frames_mod.PaddleOCRRuntimeError, match="broken CPU oneDNN"):
+        orchestrator.extract_keyframes(
+            video,
+            tmp_path / "aborted",
+            KeyframeExtractionConfig(sample_interval=0.2, pass1_clusters=2, device="cpu"),
+            preloader=_FailingPreloader(),
+        )
+    assert sampling_started is False
+
+    # 2. Successful OCR preflight runs before sampling, coordinates with gpu_scheduler, and records timing.
+    monkeypatch.undo()
+    events = []
+
+    class _FakeScheduler:
+        def run_phase(self, demand, fn, *, cleanup_on_oom=None):
+            del cleanup_on_oom
+            events.append(("scheduler", demand.stage, demand.device))
+            return fn(type("Lease", (), {"coscheduled_at_launch": False})())
+
+    class _RecordingPreloader:
+        ocr_device = "gpu:0"
+        paddle_runtime = None
+        needs_ocr_verification = True
+
+        def verify_ocr_ready(self, *, propagate_cuda_oom=False):
+            events.append(("verify_ocr_ready", propagate_cuda_oom))
+            self.needs_ocr_verification = False
+            return True
+
+        def get_clip(self):
+            return None
+
+        def release_clip(self):
+            pass
+
+        def get_florence(self):
+            return None
+
+        def release_florence(self):
+            pass
+
+        def get_ocr_engine(self, *, propagate_cuda_oom=False):
+            del propagate_cuda_oom
+            return None
+
+        def release_ocr_engine(self):
+            pass
+
+        def shutdown(self):
+            pass
+
+    class _FakeCLIP:
+        def __init__(self, **_kwargs):
+            pass
+
+        def embed_images(self, batch, batch_size=1):
+            del batch_size
+            n = len(batch)
+            emb = np.zeros((n, 4), dtype=np.float32)
+            for idx in range(n):
+                emb[idx, idx % 4] = 1.0
+            return emb
+
+        def cleanup(self):
+            pass
+
+    real_streaming_run = orchestrator.StreamingAnalysisStage.run
+
+    def tracked_streaming_run(self, video_path, ctx):
+        events.append(("streaming_analysis",))
+        return real_streaming_run(self, video_path, ctx)
+
+    monkeypatch.setattr(orchestrator.StreamingAnalysisStage, "run", tracked_streaming_run)
+    monkeypatch.setattr(frames_mod, "CLIPEncoder", _FakeCLIP)
+    monkeypatch.setattr(frames_mod, "detect_scenes", lambda _v, ts: [(0, len(ts) - 1)])
+    monkeypatch.setattr(
+        frames_mod,
+        "caption_candidates",
+        lambda cands, _frames, **_kw: (["screen"] * len(cands), cands),
+    )
+    monkeypatch.setattr(
+        frames_mod,
+        "ocr_candidates",
+        lambda cands, _frames, **_kw: ([""] * len(cands), cands),
+    )
+
+    result = orchestrator.extract_keyframes(
+        video,
+        tmp_path / "ok",
+        KeyframeExtractionConfig(
+            sample_interval=0.2,
+            pass1_clusters=2,
+            device="cpu",
+            ocr_device="gpu:0",
+        ),
+        gpu_scheduler=_FakeScheduler(),
+        preloader=_RecordingPreloader(),
+    )
+
+    assert events[:3] == [
+        ("scheduler", "frames.rescue_ocr", "gpu:0"),
+        ("verify_ocr_ready", False),
+        ("streaming_analysis",),
+    ]
+    manifest = json.loads(result.manifest_path.read_text(encoding="utf-8"))
+    timings = manifest["metadata"]["stage_timings_seconds"]
+    assert "ocr_preflight" in timings
+    assert isinstance(timings["ocr_preflight"], float)
+    assert timings["ocr_preflight"] >= 0.0

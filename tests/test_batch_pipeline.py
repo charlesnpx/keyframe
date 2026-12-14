@@ -760,6 +760,9 @@ def test_warm_preloader_gpu_ocr_eviction_mid_pipeline_release_and_oom_shutdown(
             self.runtime_selection = None
             self.propagate_cuda_oom = False
 
+        def predict(self, _image):
+            return []
+
     ocr_loads = 0
 
     def fake_load_ocr(ocr_device="cpu", _runtime=None, *, propagate_cuda_oom=False):
@@ -1149,6 +1152,9 @@ def test_warm_preloader_offloads_before_cuda_batch_video_and_syncs_ocr_device(
             self.device = device
             self.runtime_selection = None
             self.propagate_cuda_oom = False
+
+        def predict(self, _image):
+            return []
 
     empty_cache_calls = 0
     cuda_initialized = [False]

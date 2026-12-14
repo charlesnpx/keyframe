@@ -73,6 +73,35 @@ def _get_ocr_engine(preloader: Any, *, propagate_cuda_oom: bool = False) -> Any:
     return engine
 
 
+def _call_verify_ocr_ready(
+    verify_ocr: Callable[..., Any],
+    *,
+    propagate_cuda_oom: bool = False,
+) -> Any:
+    accepts_flag = False
+    try:
+        params = inspect.signature(verify_ocr).parameters.values()
+        accepts_flag = any(
+            param.kind == inspect.Parameter.VAR_KEYWORD
+            or (
+                param.name == "propagate_cuda_oom"
+                and param.kind
+                in (
+                    inspect.Parameter.POSITIONAL_OR_KEYWORD,
+                    inspect.Parameter.KEYWORD_ONLY,
+                )
+            )
+            for param in params
+        )
+    except (TypeError, ValueError):
+        accepts_flag = False
+    return (
+        verify_ocr(propagate_cuda_oom=propagate_cuda_oom)
+        if accepts_flag
+        else verify_ocr()
+    )
+
+
 def _candidate_batch(stage: str, candidates, metadata: dict[str, Any] | None = None) -> CandidateBatch:
     return CandidateBatch(stage=stage, candidates=candidate_records(candidates), metadata=metadata or {})
 
@@ -1388,6 +1417,35 @@ def extract_keyframes(
     frame_cache = None
 
     try:
+        verify_ocr = getattr(preloader, "verify_ocr_ready", None)
+        needs_ocr_verify = getattr(preloader, "needs_ocr_verification", True)
+        if callable(verify_ocr) and needs_ocr_verify:
+            t_ocr_preflight = time.monotonic()
+            ocr_device = str(getattr(preloader, "ocr_device", "cpu") or "cpu")
+            if gpu_scheduler is not None and ocr_device.startswith("gpu:"):
+                from keyframe.stage_scheduler import frame_phase_demand
+
+                ran_ocr_preflight = gpu_scheduler.run_phase(
+                    frame_phase_demand("frames.rescue_ocr", device=ocr_device),
+                    lambda lease: _call_verify_ocr_ready(
+                        verify_ocr,
+                        propagate_cuda_oom=bool(
+                            getattr(lease, "coscheduled_at_launch", False)
+                        ),
+                    ),
+                    cleanup_on_oom=lambda: (
+                        preloader.shutdown(),
+                        gc.collect(),
+                        _empty_device_cache(device),
+                    ),
+                )
+            else:
+                ran_ocr_preflight = _call_verify_ocr_ready(verify_ocr)
+            if ran_ocr_preflight:
+                stage_timings["ocr_preflight"] = round(
+                    time.monotonic() - t_ocr_preflight, 3
+                )
+
         checkpoint_path = resolve_sampling_checkpoint_path(
             output_dir,
             report_output_dir=report_output_dir,
