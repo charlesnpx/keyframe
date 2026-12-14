@@ -56,7 +56,7 @@ def _stub_clean_install_metadata(monkeypatch, requirements=VALID_REQUIREMENTS):
     monkeypatch.setattr(
         validate_install,
         "_distribution_version",
-        lambda name: "0.7.0" if name == "keyframe" else None,
+        lambda name: "0.8.0" if name == "keyframe" else None,
     )
     monkeypatch.setattr(validate_install, "_is_supported_mlx_runtime", lambda: False)
     monkeypatch.setattr(validate_install.importlib, "import_module", lambda name: object())
@@ -106,7 +106,7 @@ def test_validate_install_enforces_uv_platform_gate(monkeypatch):
     monkeypatch.setattr(validate_install.platform, "system", lambda: "Darwin")
     monkeypatch.setattr(validate_install.platform, "machine", lambda: "arm64")
     monkeypatch.setattr(validate_install, "_is_supported_mlx_runtime", lambda: True)
-    darwin_versions = {"keyframe": "0.7.0", "mlx": "0.32.0", "mlx-whisper": "0.4.3", "uv": "0.8.14"}
+    darwin_versions = {"keyframe": "0.8.0", "mlx": "0.32.0", "mlx-whisper": "0.4.3", "uv": "0.8.14"}
     monkeypatch.setattr(validate_install, "_distribution_version", lambda name: darwin_versions.get(name))
     with pytest.raises(validate_install.InstallValidationError, match="unexpected uv"):
         validate_install.validate_install("darwin-arm64", setup_paddle=True)
