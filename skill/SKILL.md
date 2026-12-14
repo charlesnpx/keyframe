@@ -78,6 +78,7 @@ Extract key frames and/or a timestamped transcript from a video or audio file.
     ...
     captions.json              # Florence-2 captions + merge metadata
     manifest.json              # Deterministic frame triage index
+  sampling.checkpoint.npz      # Durable Pass 1 sampling checkpoint reused on matching retry
   transcript.raw.json          # Durable raw transcript before speaker assignment
   diarization.json             # Current successful pyannote checkpoint, when run
   transcript.txt               # Timestamped transcript, speaker-labeled when available

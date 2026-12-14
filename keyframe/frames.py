@@ -38,7 +38,6 @@ from keyframe.evidence import field_section_signatures, normalized_ocr_line_sign
 from keyframe.merge import build_ocr_token_sets
 from keyframe.paddle_runtime import (
     create_paddle_ocr as _paddle_ocr_constructor,
-    make_ocr_smoke_image,
     run_ocr_smoke_check,
 )
 from keyframe.scoring import score_candidate_for_rep
@@ -879,7 +878,6 @@ def ocr_candidates(
         if preloaded_engine is not None:
             paddle_engine = preloaded_engine
         else:
-            os.environ.setdefault("PADDLE_PDX_DISABLE_MODEL_SOURCE_CHECK", "True")
             paddle_engine = ManagedPaddleOCR(
                 device=ocr_device,
                 runtime_selection=paddle_runtime,

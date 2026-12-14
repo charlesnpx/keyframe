@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Validate a clean Keyframe installation without loading or downloading models."""
+"""Validate a clean Keyframe installation (runs Linux Paddle setup and OCR smoke verification when enabled)."""
 
 from __future__ import annotations
 
@@ -265,13 +265,13 @@ def validate_install(
         "installed_paddleocr": installed_paddleocr,
         "paddle_setup": paddle_setup,
         "imports": list(IMPORT_SMOKE_MODULES),
-        "model_acquisition_attempted": False,
+        "model_acquisition_attempted": bool(setup_paddle and paddle_setup is not None),
     }
 
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        description="Validate an installed Keyframe release without loading models.",
+        description="Validate an installed Keyframe release (runs Linux Paddle setup and OCR smoke verification on Linux x86_64).",
     )
     parser.add_argument(
         "--expect-platform",

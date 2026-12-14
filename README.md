@@ -310,17 +310,19 @@ output_dir/
     ...
     captions.json           # Florence-2 captions + merge metadata
     manifest.json           # Deterministic frame triage index
+  sampling.checkpoint.npz   # Durable Pass 1 sampling checkpoint for retry reuse
   transcript.raw.json       # Full-precision start/end/text checkpoint
   diarization.json          # Full-precision start/end/speaker checkpoint, when run
   transcript.txt            # Timestamped transcript, speaker-labeled when available
   transcript.json           # Machine-readable transcript, includes speaker when available
 ```
 
-`transcript.raw.json` is durable once transcription succeeds.
-`diarization.json` is published only for the current successful speaker-detection
-run. In full extraction, frames, captions, and the manifest are staged as one
-generation and replace the public `frames/` directory only after validation and
-transcript-window enrichment complete.
+`sampling.checkpoint.npz` is a durable Pass 1 sampling checkpoint reused on retry
+when the video and Pass 1 settings match. `transcript.raw.json` is durable once
+transcription succeeds. `diarization.json` is published only for the current
+successful speaker-detection run. In full extraction, frames, captions, and the
+manifest are staged as one generation and replace the public `frames/` directory
+only after validation and transcript-window enrichment complete.
 
 ## Tips
 

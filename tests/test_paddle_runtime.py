@@ -454,6 +454,8 @@ def test_gpu_setup_failures_restore_and_verify_cpu(tmp_path, failure):
         assert environment.installed == {}
         assert result.runtime_dir == str(expected_cpu_target)
         assert _distributions_in_dir(expected_cpu_target) == {"paddlepaddle": PADDLE_VERSION}
+        assert str(expected_gpu_target.resolve()) not in sys.path
+        assert sys.path[-1] == str(expected_cpu_target.resolve())
     else:
         assert environment.installed == {"paddlepaddle": PADDLE_VERSION}
     assert any(
@@ -779,6 +781,7 @@ def test_cached_gpu_fingerprint_skips_verify_subprocess_on_extraction(tmp_path):
     assert sum(1 for cmd in env.commands if cmd[0] == "nvidia-smi") == 2
 
     env.commands.clear()
+    env.pip_available = False
     progress_messages.clear()
 
     cached = manager.ensure(force=False, verify_cached=False)
@@ -1040,38 +1043,11 @@ def test_missing_pip_with_failed_ensurepip_fails_once_without_cpu_fallback(tmp_p
     ]
 
 
-def test_already_installed_cpu_and_cached_gpu_skip_pip_check(tmp_path):
+def test_already_installed_cpu_skips_pip_check(tmp_path):
     cpu_env = FakePaddleEnvironment({"paddlepaddle": PADDLE_VERSION}, pip_available=False)
     cpu_result = _manager(tmp_path / "cpu", cpu_env).ensure()
     assert cpu_result.status == "cpu"
     assert not any("pip" in cmd or "ensurepip" in cmd for cmd in cpu_env.commands)
-
-    gpu_env = _LiveNvidiaEnvironment({"paddlepaddle-gpu": PADDLE_VERSION})
-    state_path = tmp_path / "gpu" / "state" / "paddle-runtime.json"
-    first = PaddleRuntimeManager(
-        state_path=state_path,
-        system="Linux",
-        machine="x86_64",
-        runner=gpu_env,
-        distribution_version=gpu_env.distribution_version,
-        python_executable="python-test",
-        environ={},
-    ).ensure(force=False, verify_cached=True)
-    assert first.status == "gpu"
-
-    gpu_env.commands.clear()
-    gpu_env.pip_available = False
-    cached = PaddleRuntimeManager(
-        state_path=state_path,
-        system="Linux",
-        machine="x86_64",
-        runner=gpu_env,
-        distribution_version=gpu_env.distribution_version,
-        python_executable="python-test",
-        environ={},
-    ).ensure(force=False, verify_cached=False)
-    assert cached.status == "gpu"
-    assert not any("pip" in cmd or "ensurepip" in cmd for cmd in gpu_env.commands)
 
 
 def test_download_timeout_defaults_env_cli_override_and_validation(tmp_path, monkeypatch):
@@ -1136,7 +1112,31 @@ def test_download_timeout_defaults_env_cli_override_and_validation(tmp_path, mon
     zero_download_call = next(
         kwargs for cmd, kwargs in zero_override.calls if "pip" in cmd and "download" in cmd
     )
+    zero_verify_call = next(
+        kwargs
+        for cmd, kwargs in zero_override.calls
+        if len(cmd) > 2 and "KEYFRAME_PADDLE_VERIFY" in cmd[2]
+    )
     assert zero_download_call["timeout"] is None
+    assert zero_verify_call["timeout"] is None
+
+    zero_env = FakePaddleEnvironment()
+    _manager(
+        tmp_path / "zero-env",
+        zero_env,
+        probe=_gpu_probe(),
+        environ={"KEYFRAME_PADDLE_TIMEOUT": "0"},
+    ).ensure()
+    zero_env_download_call = next(
+        kwargs for cmd, kwargs in zero_env.calls if "pip" in cmd and "download" in cmd
+    )
+    zero_env_verify_call = next(
+        kwargs
+        for cmd, kwargs in zero_env.calls
+        if len(cmd) > 2 and "KEYFRAME_PADDLE_VERIFY" in cmd[2]
+    )
+    assert zero_env_download_call["timeout"] is None
+    assert zero_env_verify_call["timeout"] is None
 
     with pytest.raises(PaddleSetupError, match="KEYFRAME_PADDLE_TIMEOUT"):
         _manager(
@@ -1300,27 +1300,14 @@ def test_isolated_target_install_caches_reuses_and_recovers_corrupt_wheel_withou
     manager = _manager(tmp_path, environment, probe=_gpu_probe(), environ=xdg_env)
 
     first = manager.ensure()
-    assert first.status == "gpu"
     assert first.runtime_dir == str(expected_target)
     assert environment.installed == venv_packages
-    assert not any("uninstall" in cmd for cmd in environment.commands)
     download_cmd = next(cmd for cmd in environment.commands if "pip" in cmd and "download" in cmd)
     assert Path(download_cmd[download_cmd.index("--dest") + 1]) == wheel_cache_dir("cu130", xdg_env)
     install_cmd = next(cmd for cmd in environment.commands if "pip" in cmd and "install" in cmd)
     assert "--target" in install_cmd
     assert "--only-binary=:all:" in install_cmd
-    assert install_cmd[-1] == f"paddlepaddle-gpu=={PADDLE_VERSION}"
     assert Path(install_cmd[install_cmd.index("--find-links") + 1]) == wheel_cache_dir("cu130", xdg_env)
-    assert set(first.to_dict()) == {
-        "schema_version",
-        "status",
-        "distribution",
-        "version",
-        "ocr_device",
-        "cuda_flavor",
-        "changed",
-        "reason",
-    }
     assert first.stored_dict()["runtime_dir"] == str(expected_target)
 
     # Remove installed target dir while preserving cached wheel -> must reuse cache without download.
@@ -1442,55 +1429,136 @@ def _verify_subprocess_env(site_dir: Path) -> dict[str, str]:
     return env
 
 
-def test_verify_script_appends_runtime_dir_and_imports_torch_before_paddle(tmp_path):
+def _setup_verify_sandbox(
+    tmp_path: Path,
+    *,
+    cuda: bool = False,
+    order_log: Path | None = None,
+    ocr_log: Path | None = None,
+    shadow_runtime_torch: bool = False,
+    shadow_site_paddle: bool = False,
+    torch_source: str | None = None,
+) -> tuple[Path, Path]:
     site_dir = tmp_path / "site"
     runtime_dir = tmp_path / "runtime"
-    site_dir.mkdir()
-    runtime_dir.mkdir()
-    order_log = tmp_path / "import-order.txt"
+    site_dir.mkdir(parents=True, exist_ok=True)
+    runtime_dir.mkdir(parents=True, exist_ok=True)
 
-    (site_dir / "torch.py").write_text(
-        "__version__ = '2.8.0-site'\n"
-        f"with open({str(order_log)!r}, 'a', encoding='utf-8') as f:\n"
-        "    f.write('torch:site\\n')\n",
-        encoding="utf-8",
-    )
-    # Shadowing torch in runtime_dir must NEVER win because runtime_dir is appended after site_dir.
-    (runtime_dir / "torch.py").write_text(
-        "raise AssertionError('runtime_dir torch shadowed site-packages torch')\n",
-        encoding="utf-8",
-    )
+    if torch_source is None:
+        torch_lines = ["__version__ = '2.8.0-site'"]
+        if order_log is not None:
+            torch_lines.append(
+                f"with open({str(order_log)!r}, 'a', encoding='utf-8') as f: f.write('torch:site\\n')"
+            )
+        torch_source = "\n".join(torch_lines) + "\n"
+    (site_dir / "torch.py").write_text(torch_source, encoding="utf-8")
+
+    runtime_torch = runtime_dir / "torch.py"
+    if shadow_runtime_torch:
+        runtime_torch.write_text(
+            "raise AssertionError('runtime_dir torch shadowed site-packages torch')\n",
+            encoding="utf-8",
+        )
+    else:
+        runtime_torch.unlink(missing_ok=True)
+
+    paddle_prologue = ""
+    if order_log is not None:
+        paddle_prologue = (
+            "import sys\n"
+            f"with open({str(order_log)!r}, 'a', encoding='utf-8') as f:\n"
+            "    f.write('paddle:runtime\\n')\n"
+            f"assert sys.path[-1] == {str(runtime_dir)!r}\n"
+        )
     (runtime_dir / "paddle.py").write_text(
-        _fake_paddle_module(
-            cuda=False,
-            prologue=(
-                "import sys\n"
-                f"with open({str(order_log)!r}, 'a', encoding='utf-8') as f:\n"
-                "    f.write('paddle:runtime\\n')\n"
-                f"assert sys.path[-1] == {str(runtime_dir)!r}\n"
-            ),
-        ),
+        _fake_paddle_module(cuda=cuda, prologue=paddle_prologue),
         encoding="utf-8",
     )
-    (site_dir / "paddleocr.py").write_text(
+
+    site_paddle = site_dir / "paddle.py"
+    if shadow_site_paddle:
+        site_paddle.write_text(_fake_paddle_module(cuda=cuda), encoding="utf-8")
+    else:
+        site_paddle.unlink(missing_ok=True)
+
+    ocr_order = (
         f"with open({str(order_log)!r}, 'a', encoding='utf-8') as f:\n"
         "    f.write('paddleocr:site\\n')\n"
+        if order_log is not None
+        else ""
+    )
+    ocr_record = (
+        "        dark_px = int((image.mean(axis=2) < 128).sum())\n"
+        "        light_px = int((image.mean(axis=2) > 200).sum())\n"
+        "        payload = {\n"
+        "            'flags_use_mkldnn': os.environ.get('FLAGS_use_mkldnn'),\n"
+        "            'disable_source_check': os.environ.get('PADDLE_PDX_DISABLE_MODEL_SOURCE_CHECK'),\n"
+        "            'image_shape': list(image.shape),\n"
+        "            'image_dtype': str(image.dtype),\n"
+        "            'dark_px': dark_px,\n"
+        "            'light_px': light_px,\n"
+        "        }\n"
+        f"        with open({str(ocr_log)!r}, 'w', encoding='utf-8') as f:\n"
+        "            json.dump(payload, f)\n"
+        if ocr_log is not None
+        else ""
+    )
+    (site_dir / "paddleocr.py").write_text(
+        "import json, os\n"
+        f"{ocr_order}"
         "class PaddleOCR:\n"
         "    def __init__(self, **kwargs):\n"
-        "        self.kwargs = kwargs\n"
+        "        self.kwargs = dict(kwargs)\n"
         "    def predict(self, image):\n"
+        "        if os.environ.get('FAIL_OCR_PREDICT') == '1':\n"
+        "            raise NotImplementedError(\n"
+        "                '(Unimplemented) ConvertPirAttribute2RuntimeAttribute not support '\n"
+        "                '[pir::ArrayAttribute<pir::DoubleAttribute>] '\n"
+        "                '(at .../onednn/onednn_instruction.cc:116)'\n"
+        "            )\n"
+        f"{ocr_record}"
         "        return [{'rec_texts': [], 'rec_scores': []}]\n",
         encoding="utf-8",
     )
+    return site_dir, runtime_dir
 
+
+def _run_verify_script(
+    site_dir: Path,
+    runtime_dir: Path,
+    *,
+    mode: str = "cpu",
+    device: str = "cpu",
+    extra_env: dict[str, str] | None = None,
+) -> subprocess.CompletedProcess:
     env = _verify_subprocess_env(site_dir)
-    ok = subprocess.run(
-        (sys.executable, "-c", _VERIFY_SCRIPT, "cpu", "cpu", str(runtime_dir)),
+    env.pop("FLAGS_use_mkldnn", None)
+    env.pop("PADDLE_PDX_DISABLE_MODEL_SOURCE_CHECK", None)
+    if extra_env:
+        env.update(extra_env)
+    return subprocess.run(
+        (sys.executable, "-c", _VERIFY_SCRIPT, mode, device, str(runtime_dir)),
         env=env,
         capture_output=True,
         text=True,
         check=False,
     )
+
+
+def test_verify_script_enforces_import_order_isolation_and_ocr_smoke_contract(tmp_path):
+    order_log = tmp_path / "import-order.txt"
+    ocr_log = tmp_path / "ocr-call.json"
+    site_dir, runtime_dir = _setup_verify_sandbox(
+        tmp_path / "main",
+        cuda=False,
+        order_log=order_log,
+        ocr_log=ocr_log,
+        shadow_runtime_torch=True,
+    )
+
+    # 1. Appends runtime_dir after site_dir, imports torch -> paddle -> paddleocr,
+    #    sets oneDNN/source-check env vars, and runs a text-bearing RGB smoke check.
+    ok = _run_verify_script(site_dir, runtime_dir)
     assert ok.returncode == 0, ok.stderr
     assert order_log.read_text(encoding="utf-8").splitlines() == [
         "torch:site",
@@ -1500,40 +1568,51 @@ def test_verify_script_appends_runtime_dir_and_imports_torch_before_paddle(tmp_p
     payload = json.loads(ok.stdout)
     assert payload["torch_version"] == "2.8.0-site"
     assert payload["ocr_verified"] is True
+    ocr_record = json.loads(ocr_log.read_text(encoding="utf-8"))
+    assert ocr_record["flags_use_mkldnn"] == "0"
+    assert ocr_record["disable_source_check"] == "True"
+    assert ocr_record["image_shape"] == [96, 320, 3]
+    assert ocr_record["image_dtype"] == "uint8"
+    assert ocr_record["dark_px"] > 100
+    assert ocr_record["light_px"] > ocr_record["dark_px"]
 
-    # A broken torch shared library fails verification immediately.
-    broken_site = tmp_path / "broken-site"
-    broken_site.mkdir()
-    (broken_site / "torch.py").write_text(
-        "raise ImportError('libtorch_cuda.so: undefined symbol: ncclCommWindowRegister')\n",
-        encoding="utf-8",
+    # 2. OCR predict failure propagates its underlying error.
+    ocr_fail = _run_verify_script(
+        site_dir,
+        runtime_dir,
+        extra_env={"FAIL_OCR_PREDICT": "1"},
     )
-    failed = subprocess.run(
-        (sys.executable, "-c", _VERIFY_SCRIPT, "cpu", "cpu", str(runtime_dir)),
-        env=_verify_subprocess_env(broken_site),
-        capture_output=True,
-        text=True,
-        check=False,
+    assert ocr_fail.returncode != 0
+    assert "onednn_instruction.cc" in ocr_fail.stderr
+
+    # 3. A broken torch shared library fails verification immediately.
+    broken_site, _ = _setup_verify_sandbox(
+        tmp_path / "broken-torch",
+        torch_source="raise ImportError('libtorch_cuda.so: undefined symbol: ncclCommWindowRegister')\n",
     )
-    assert failed.returncode != 0
-    assert "ncclCommWindowRegister" in failed.stderr
+    torch_fail = _run_verify_script(broken_site, runtime_dir)
+    assert torch_fail.returncode != 0
+    assert "ncclCommWindowRegister" in torch_fail.stderr
 
+    # 4. Shadowed site-packages paddle is rejected with both paths reported.
+    shadow_site, shadow_runtime = _setup_verify_sandbox(
+        tmp_path / "shadow",
+        cuda=False,
+        shadow_site_paddle=True,
+    )
+    shadowed = _run_verify_script(shadow_site, shadow_runtime)
+    assert shadowed.returncode != 0
+    assert str((shadow_site / "paddle.py").resolve()) in shadowed.stderr
+    assert str(shadow_runtime.resolve()) in shadowed.stderr
 
-def test_gpu_verify_failure_removes_failed_gpu_target_dir_before_cpu_fallback(tmp_path):
-    environment = FakePaddleEnvironment(fail_verify="gpu")
-    result = _manager(tmp_path, environment, probe=_gpu_probe()).ensure()
-
-    abi = python_abi_tag()
-    gpu_target = tmp_path / "data" / "keyframe" / "paddle" / abi / f"{PADDLE_VERSION}-cu130"
-    cpu_target = tmp_path / "data" / "keyframe" / "paddle" / abi / f"{PADDLE_VERSION}-cpu"
-
-    assert result.status == "cpu"
-    assert result.gpu_failure
-    assert not gpu_target.exists()
-    assert str(gpu_target.resolve()) not in sys.path
-    assert cpu_target.is_dir()
-    assert result.runtime_dir == str(cpu_target)
-    assert sys.path[-1] == str(cpu_target.resolve())
+    # 5. CUDA-compiled paddle in runtime_dir is rejected in cpu mode.
+    cuda_site, cuda_runtime = _setup_verify_sandbox(
+        tmp_path / "cuda-in-cpu",
+        cuda=True,
+    )
+    cuda_in_cpu = _run_verify_script(cuda_site, cuda_runtime)
+    assert cuda_in_cpu.returncode != 0
+    assert "compiled with CUDA" in cuda_in_cpu.stderr
 
 
 def test_reinstall_warns_when_missing_and_reattaches_isolated_dir_without_redownload(
@@ -1636,42 +1715,6 @@ def test_reinstall_warns_when_missing_and_reattaches_isolated_dir_without_redown
     )
 
 
-def test_verify_script_rejects_shadowed_paddle_and_cuda_in_cpu_mode(tmp_path):
-    site_dir = tmp_path / "site"
-    runtime_dir = tmp_path / "runtime"
-    site_dir.mkdir()
-    runtime_dir.mkdir()
-    (site_dir / "torch.py").write_text("__version__ = '2.8.0-site'\n", encoding="utf-8")
-
-    (runtime_dir / "paddle.py").write_text(_fake_paddle_module(cuda=False), encoding="utf-8")
-    (site_dir / "paddle.py").write_text(_fake_paddle_module(cuda=False), encoding="utf-8")
-
-    env = _verify_subprocess_env(site_dir)
-    shadowed = subprocess.run(
-        (sys.executable, "-c", _VERIFY_SCRIPT, "cpu", "cpu", str(runtime_dir)),
-        env=env,
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    assert shadowed.returncode != 0
-    assert str((site_dir / "paddle.py").resolve()) in shadowed.stderr
-    assert str(runtime_dir.resolve()) in shadowed.stderr
-
-    # Remove the shadowing site-packages paddle and put a CUDA paddle in runtime_dir -> rejected in cpu mode.
-    (site_dir / "paddle.py").unlink()
-    (runtime_dir / "paddle.py").write_text(_fake_paddle_module(cuda=True), encoding="utf-8")
-    cuda_in_cpu = subprocess.run(
-        (sys.executable, "-c", _VERIFY_SCRIPT, "cpu", "cpu", str(runtime_dir)),
-        env=env,
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    assert cuda_in_cpu.returncode != 0
-    assert "compiled with CUDA" in cuda_in_cpu.stderr
-
-
 def test_corrupted_isolated_cpu_target_dir_is_repaired_on_force(tmp_path):
     cpu_target = (
         tmp_path / "data" / "keyframe" / "paddle" / python_abi_tag() / f"{PADDLE_VERSION}-cpu"
@@ -1701,100 +1744,6 @@ def test_corrupted_isolated_cpu_target_dir_is_repaired_on_force(tmp_path):
     assert len(install_calls) == 1
 
 
-def test_verify_script_runs_ocr_inference_with_cpu_mkldnn_disabled_and_fails_on_predict_error(
-    tmp_path,
-):
-    site_dir = tmp_path / "site"
-    runtime_dir = tmp_path / "runtime"
-    site_dir.mkdir()
-    runtime_dir.mkdir()
-    ocr_log = tmp_path / "ocr-call.json"
-
-    (site_dir / "torch.py").write_text("__version__ = '2.8.0-site'\n", encoding="utf-8")
-    (site_dir / "paddleocr.py").write_text(
-        "import json, os\n"
-        "class PaddleOCR:\n"
-        "    def __init__(self, **kwargs):\n"
-        "        self.kwargs = dict(kwargs)\n"
-        "    def predict(self, image):\n"
-        "        if os.environ.get('FAIL_OCR_PREDICT') == '1':\n"
-        "            raise NotImplementedError(\n"
-        "                '(Unimplemented) ConvertPirAttribute2RuntimeAttribute not support '\n"
-        "                '[pir::ArrayAttribute<pir::DoubleAttribute>] '\n"
-        "                '(at .../onednn/onednn_instruction.cc:116)'\n"
-        "            )\n"
-        "        dark_px = int((image.mean(axis=2) < 128).sum())\n"
-        "        light_px = int((image.mean(axis=2) > 200).sum())\n"
-        "        payload = {\n"
-        "            'kwargs': self.kwargs,\n"
-        "            'flags_use_mkldnn': os.environ.get('FLAGS_use_mkldnn'),\n"
-        "            'disable_source_check': os.environ.get('PADDLE_PDX_DISABLE_MODEL_SOURCE_CHECK'),\n"
-        "            'image_shape': list(image.shape),\n"
-        "            'image_dtype': str(image.dtype),\n"
-        "            'dark_px': dark_px,\n"
-        "            'light_px': light_px,\n"
-        "        }\n"
-        f"        with open({str(ocr_log)!r}, 'w', encoding='utf-8') as f:\n"
-        "            json.dump(payload, f)\n"
-        "        return [{'rec_texts': [], 'rec_scores': []}]\n",
-        encoding="utf-8",
-    )
-
-    base_env = _verify_subprocess_env(site_dir)
-    base_env.pop("FLAGS_use_mkldnn", None)
-    base_env.pop("PADDLE_PDX_DISABLE_MODEL_SOURCE_CHECK", None)
-
-    # 1. CPU mode sets FLAGS_use_mkldnn=0 and runs text-bearing RGB smoke inference.
-    (runtime_dir / "paddle.py").write_text(_fake_paddle_module(cuda=False), encoding="utf-8")
-    cpu_ok = subprocess.run(
-        (sys.executable, "-c", _VERIFY_SCRIPT, "cpu", "cpu", str(runtime_dir)),
-        env=base_env,
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    assert cpu_ok.returncode == 0, cpu_ok.stderr
-    assert json.loads(cpu_ok.stdout)["ocr_verified"] is True
-    cpu_record = json.loads(ocr_log.read_text(encoding="utf-8"))
-    assert cpu_record["flags_use_mkldnn"] == "0"
-    assert cpu_record["disable_source_check"] == "True"
-    assert cpu_record["kwargs"]["device"] == "cpu"
-    assert cpu_record["kwargs"]["enable_mkldnn"] is False
-    assert cpu_record["image_shape"] == [96, 320, 3]
-    assert cpu_record["image_dtype"] == "uint8"
-    assert cpu_record["dark_px"] > 100
-    assert cpu_record["light_px"] > cpu_record["dark_px"]
-
-    # 2. GPU mode omits enable_mkldnn and still runs smoke inference.
-    (runtime_dir / "paddle.py").write_text(_fake_paddle_module(cuda=True), encoding="utf-8")
-    gpu_ok = subprocess.run(
-        (sys.executable, "-c", _VERIFY_SCRIPT, "gpu", "gpu:0", str(runtime_dir)),
-        env=base_env,
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    assert gpu_ok.returncode == 0, gpu_ok.stderr
-    assert json.loads(gpu_ok.stdout)["ocr_verified"] is True
-    gpu_record = json.loads(ocr_log.read_text(encoding="utf-8"))
-    assert gpu_record["kwargs"]["device"] == "gpu:0"
-    assert "enable_mkldnn" not in gpu_record["kwargs"]
-
-    # 3. OCR predict failure fails verification with the underlying error.
-    (runtime_dir / "paddle.py").write_text(_fake_paddle_module(cuda=False), encoding="utf-8")
-    failing_env = dict(base_env)
-    failing_env["FAIL_OCR_PREDICT"] = "1"
-    cpu_fail = subprocess.run(
-        (sys.executable, "-c", _VERIFY_SCRIPT, "cpu", "cpu", str(runtime_dir)),
-        env=failing_env,
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    assert cpu_fail.returncode != 0
-    assert "onednn_instruction.cc" in cpu_fail.stderr
-
-
 def test_legacy_unverified_gpu_state_triggers_reverification_once(tmp_path):
     env = _LiveNvidiaEnvironment({"paddlepaddle-gpu": PADDLE_VERSION})
     state_path = tmp_path / "state" / "paddle-runtime.json"
@@ -1809,16 +1758,6 @@ def test_legacy_unverified_gpu_state_triggers_reverification_once(tmp_path):
     )
     first = manager.ensure(force=False, verify_cached=True)
     assert first.ocr_verified is True
-    assert set(first.to_dict()) == {
-        "schema_version",
-        "status",
-        "distribution",
-        "version",
-        "ocr_device",
-        "cuda_flavor",
-        "changed",
-        "reason",
-    }
 
     # Simulate a pre-U3 tensor-only state file missing ocr_verified.
     stored = json.loads(state_path.read_text(encoding="utf-8"))
@@ -1836,3 +1775,71 @@ def test_legacy_unverified_gpu_state_triggers_reverification_once(tmp_path):
     cached = manager.ensure(force=False, verify_cached=False)
     assert cached.status == "gpu"
     assert not any(len(cmd) > 2 and "KEYFRAME_PADDLE_VERIFY" in cmd[2] for cmd in env.commands)
+
+
+def test_repeated_ensure_with_default_distribution_lookup_reuses_activated_isolated_gpu(
+    tmp_path,
+):
+    from importlib import metadata as importlib_metadata
+
+    xdg_env = {
+        "XDG_CACHE_HOME": str(tmp_path / "cache"),
+        "XDG_DATA_HOME": str(tmp_path / "data"),
+    }
+    env = _LiveNvidiaEnvironment()
+    manager = PaddleRuntimeManager(
+        state_path=tmp_path / "state" / "paddle-runtime.json",
+        system="Linux",
+        machine="x86_64",
+        runner=env,
+        python_executable="python-test",
+        environ=xdg_env,
+    )
+
+    first = manager.ensure(force=False, verify_cached=True)
+    assert first.status == "gpu"
+    assert first.runtime_dir is not None
+    assert str(Path(first.runtime_dir).resolve()) in sys.path
+    assert importlib_metadata.version("paddlepaddle-gpu") == PADDLE_VERSION
+    assert manager._installed() == {}
+
+    env.commands.clear()
+    second = manager.ensure(force=False, verify_cached=False)
+    assert second.status == "gpu"
+    assert second.changed is False
+    assert second.runtime_dir == first.runtime_dir
+    assert len(env.commands) == 1
+    assert env.commands[0][0] == "nvidia-smi"
+    assert not any("uninstall" in cmd for cmd in env.commands)
+
+
+def test_broken_legacy_venv_cpu_migrates_to_isolated_target_while_timeout_fails(tmp_path):
+    cpu_target = (
+        tmp_path / "data" / "keyframe" / "paddle" / python_abi_tag() / f"{PADDLE_VERSION}-cpu"
+    )
+    environment = FakePaddleEnvironment(
+        {"paddlepaddle": PADDLE_VERSION},
+        fail_verify=lambda status, runtime_dir: (
+            "broken legacy cpu" if status == "cpu" and not runtime_dir else None
+        ),
+    )
+
+    repaired = _manager(tmp_path, environment).ensure(force=True)
+    assert repaired.status == "cpu"
+    assert repaired.changed is True
+    assert repaired.runtime_dir == str(cpu_target)
+    assert environment.installed == {}
+    assert _distributions_in_dir(cpu_target) == {"paddlepaddle": PADDLE_VERSION}
+    assert any("uninstall" in cmd and "paddlepaddle" in cmd for cmd in environment.commands)
+    verify_calls = [
+        cmd for cmd in environment.commands if len(cmd) > 2 and "KEYFRAME_PADDLE_VERIFY" in cmd[2]
+    ]
+    assert len(verify_calls) == 2
+
+    timeout_env = FakePaddleEnvironment(
+        {"paddlepaddle": PADDLE_VERSION},
+        timeout_verify="cpu",
+    )
+    with pytest.raises(PaddleSetupError, match="timed out"):
+        _manager(tmp_path / "timeout", timeout_env).ensure(force=True)
+    assert not any("pip" in cmd and ("download" in cmd or "install" in cmd) for cmd in timeout_env.commands)

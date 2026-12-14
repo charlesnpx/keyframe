@@ -214,6 +214,31 @@ def _pick_unused_out_dir(
     return candidate
 
 
+def _predict_batch_out_dir(
+    video: Path,
+    output_parent: str | None,
+    used_output_dirs: set[Path],
+) -> Path:
+    """Predict a batch item's output directory without creating it on disk."""
+
+    if output_parent:
+        candidate = _pick_unused_out_dir(
+            Path(output_parent),
+            video.stem,
+            used_output_dirs,
+        )
+        used_output_dirs.add(candidate.resolve())
+        return candidate
+
+    preferred = _pick_unused_out_dir(video.parent, video.stem, used_output_dirs)
+    if preferred.exists() or os.access(video.parent, os.W_OK):
+        used_output_dirs.add(preferred.resolve())
+        return preferred
+    fallback = _pick_unused_out_dir(Path("/tmp"), video.stem, used_output_dirs)
+    used_output_dirs.add(fallback.resolve())
+    return fallback
+
+
 def _resolve_batch_out_dir(
     video: Path,
     output_parent: str | None,
@@ -430,22 +455,12 @@ def run_batch(
         if not transcript_only:
             active_preloader = _ensure_warm_preloader()
             verify_ocr = getattr(active_preloader, "verify_ocr_ready", None)
-            if callable(verify_ocr) and getattr(
-                active_preloader, "needs_ocr_verification", True
-            ):
+            if callable(verify_ocr):
                 try:
                     verify_ocr()
                 except BaseException:
                     _shutdown_preloader(warm_preloader)
                     raise
-                live_ocr_device = getattr(active_preloader, "ocr_device", None)
-                if isinstance(live_ocr_device, str) and live_ocr_device:
-                    ocr_device = live_ocr_device
-                live_paddle_runtime = getattr(
-                    active_preloader, "paddle_runtime", None
-                )
-                if live_paddle_runtime is not None:
-                    paddle_runtime = live_paddle_runtime
 
         stage_concurrency = getattr(args, "stage_concurrency", "auto")
         if transcript_preflight is not None:
@@ -509,6 +524,9 @@ def run_batch(
 
         def _prefetch_worker() -> None:
             nonlocal pending_item, producer_done
+            from keyframe.artifacts import sampling_checkpoint_path
+
+            prefetch_used_output_dirs: set[Path] = set()
             try:
                 for raw_path in _iter_video_paths(
                     videos,
@@ -539,23 +557,15 @@ def run_batch(
                             transcript_only=transcript_only,
                         )
                         item.mode = mode
+                        predicted_out_dir = _predict_batch_out_dir(
+                            video,
+                            getattr(args, "output", None),
+                            prefetch_used_output_dirs,
+                        )
                         if mode.do_frames:
                             if stop_event.is_set():
                                 item.cleanup()
                                 break
-                            if spill_parent is not None:
-                                spill_parent.mkdir(parents=True, exist_ok=True)
-                                spill_dir = Path(
-                                    tempfile.mkdtemp(
-                                        prefix="keyframe-prefetch-",
-                                        dir=str(spill_parent),
-                                    )
-                                )
-                            else:
-                                spill_dir = Path(
-                                    tempfile.mkdtemp(prefix="keyframe-prefetch-")
-                                )
-                            item.spill_dir = spill_dir
                             prefetch_args = _clone_args_for_video(
                                 args,
                                 video_timing=media.selected_video_timing,
@@ -563,22 +573,51 @@ def run_batch(
                                 ocr_device=ocr_device,
                                 frame_device=frame_device,
                             )
-                            if prefetch_decode is not None:
-                                item.decoded = prefetch_decode(
-                                    video,
-                                    prefetch_args,
-                                    frame_device=frame_device,
-                                    spill_dir=spill_dir,
-                                    stop_event=stop_event,
+                            checkpoint_ready = False
+                            checkpoint_file = sampling_checkpoint_path(predicted_out_dir)
+                            if checkpoint_file.is_file():
+                                from keyframe.pipeline.sampling_checkpoint import (
+                                    has_matching_sampling_checkpoint,
                                 )
-                            else:
-                                item.decoded = cli._run_decode_phase(
-                                    video,
-                                    prefetch_args,
-                                    frame_device=frame_device,
-                                    spill_dir=spill_dir,
-                                    cancel_event=stop_event,
+
+                                checkpoint_ready = has_matching_sampling_checkpoint(
+                                    checkpoint_file,
+                                    video_path=video,
+                                    config=cli._frame_config(
+                                        prefetch_args,
+                                        device=frame_device,
+                                    ),
                                 )
+                            if not checkpoint_ready:
+                                if spill_parent is not None:
+                                    spill_parent.mkdir(parents=True, exist_ok=True)
+                                    spill_dir = Path(
+                                        tempfile.mkdtemp(
+                                            prefix="keyframe-prefetch-",
+                                            dir=str(spill_parent),
+                                        )
+                                    )
+                                else:
+                                    spill_dir = Path(
+                                        tempfile.mkdtemp(prefix="keyframe-prefetch-")
+                                    )
+                                item.spill_dir = spill_dir
+                                if prefetch_decode is not None:
+                                    item.decoded = prefetch_decode(
+                                        video,
+                                        prefetch_args,
+                                        frame_device=frame_device,
+                                        spill_dir=spill_dir,
+                                        stop_event=stop_event,
+                                    )
+                                else:
+                                    item.decoded = cli._run_decode_phase(
+                                        video,
+                                        prefetch_args,
+                                        frame_device=frame_device,
+                                        spill_dir=spill_dir,
+                                        cancel_event=stop_event,
+                                    )
                     except BaseException as exc:
                         if stop_event.is_set() or type(exc).__name__ == "FrameDecodeCancelled":
                             item.cleanup()

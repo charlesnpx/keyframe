@@ -1436,3 +1436,92 @@ def test_batch_aborts_on_ocr_preflight_failure_before_prefetch_decodes_video_one
         )
     assert decode_started is False
     assert failing_preloader.shutdown_calls == 1
+
+
+def test_batch_prefetch_skips_decode_when_matching_sampling_checkpoint_exists(
+    tmp_path,
+    monkeypatch,
+):
+    import numpy as np
+
+    from keyframe.artifacts import sampling_checkpoint_path
+    from keyframe.pipeline.contracts import (
+        FeatureOutput,
+        FrameStore,
+        SampleTable,
+        SamplingOutput,
+    )
+    from keyframe.pipeline.sampling_checkpoint import write_sampling_checkpoint
+
+    v1 = _make_media_file(tmp_path, "resumed.mp4")
+    v2 = _make_media_file(tmp_path, "fresh.mp4")
+    out_parent = tmp_path / "batch_out"
+    spill_root = tmp_path / "spills"
+
+    args = cli._parse_batch_args(
+        [
+            str(v1),
+            str(v2),
+            "-o",
+            str(out_parent),
+            "--frames-only",
+            "--frame-cache-dir",
+            str(spill_root),
+        ]
+    )
+    v1_out = out_parent / "resumed_extracted"
+    v1_out.mkdir(parents=True)
+    write_sampling_checkpoint(
+        sampling_checkpoint_path(v1_out),
+        video_path=v1,
+        config=cli._frame_config(args, device="cpu"),
+        sampling=SamplingOutput(
+            frame_store=FrameStore(frames=[]),
+            samples=SampleTable(timestamps=[0.0, 0.5], frame_indices=[0, 15]),
+        ),
+        features=FeatureOutput(
+            dhashes=[1, 2],
+            clip_embeddings=np.zeros((2, 4), dtype=np.float32),
+            frame_metrics=None,
+            source_sharpness=[10.0, 12.0],
+            pixel_digests=["aa", "bb"],
+            frame_sizes=[(640, 360), (640, 360)],
+            sampling_timing={"source": "decoder_presentation_time"},
+            detected_scenes=None,
+        ),
+    )
+
+    decoded_videos: list[str] = []
+    seen_predecoded: list[tuple[str, bool]] = []
+
+    def fake_run_decode_phase(video, _video_args, *, frame_device=None, spill_dir=None, cancel_event=None):
+        del frame_device, cancel_event
+        decoded_videos.append(Path(video).name)
+        assert spill_dir is not None
+        return _TrackingDecoded(Path(video), spill_dir)
+
+    def fake_extract_keyframes(video, output_dir, _cfg, **kwargs):
+        seen_predecoded.append((Path(video).name, kwargs.get("predecoded") is not None))
+        return _write_staged_frame_result(Path(output_dir), Path(video).stem)
+
+    monkeypatch.setattr(
+        frame_preflight,
+        "preflight_frame_runtime",
+        lambda: frame_preflight.FrameRuntimePlatform("Darwin", "arm64"),
+    )
+    monkeypatch.setattr(frame_preflight, "resolve_frame_execution_device", lambda _r: "cpu")
+    monkeypatch.setattr(media_preflight, "probe_media", lambda _p: _video_only_probe())
+    monkeypatch.setattr(cli, "_run_decode_phase", fake_run_decode_phase)
+    monkeypatch.setattr("keyframe.pipeline.extract_keyframes", fake_extract_keyframes)
+
+    run_result = batch.run_batch(
+        args,
+        videos=args.videos,
+        preloader=_StubWarmPreloader(),
+        install_signal_handlers=False,
+    )
+
+    assert run_result.exit_code == 0
+    assert decoded_videos == ["fresh.mp4"]
+    assert seen_predecoded == [("resumed.mp4", False), ("fresh.mp4", True)]
+    assert list(spill_root.glob("keyframe-prefetch-*")) == []

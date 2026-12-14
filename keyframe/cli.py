@@ -450,17 +450,16 @@ def _run_full_pipeline(
     if active_preloader is None and will_decode:
         paddle_runtime = getattr(args, "_paddle_runtime", None)
         if paddle_runtime is not None:
-            from keyframe.frames import ModelPreloader, _is_macos
+            from keyframe.frames import ModelPreloader
 
-            if not _is_macos():
-                active_preloader = ModelPreloader(
-                    device=frame_device,
-                    need_florence=True,
-                    need_ocr=True,
-                    ocr_device=getattr(args, "_ocr_device", None) or "cpu",
-                    paddle_runtime=paddle_runtime,
-                )
-                owns_preloader = True
+            active_preloader = ModelPreloader(
+                device=frame_device,
+                need_florence=True,
+                need_ocr=True,
+                ocr_device=getattr(args, "_ocr_device", None) or "cpu",
+                paddle_runtime=paddle_runtime,
+            )
+            owns_preloader = True
 
     def frame_decode_runner(cancel_event=None):
         if supervisor.staging is None:
@@ -496,12 +495,8 @@ def _run_full_pipeline(
         )
 
     try:
-        if active_preloader is not None:
-            verify_ocr = getattr(active_preloader, "verify_ocr_ready", None)
-            if callable(verify_ocr) and getattr(
-                active_preloader, "needs_ocr_verification", True
-            ):
-                verify_ocr()
+        if owns_preloader and active_preloader is not None:
+            active_preloader.verify_ocr_ready()
 
         pipeline_kwargs = {
             "supervisor": supervisor,
@@ -512,13 +507,8 @@ def _run_full_pipeline(
             ),
             "gpu_scheduler": gpu_scheduler,
         }
-        live_ocr_device = (
-            getattr(active_preloader, "ocr_device", None)
-            if active_preloader is not None
-            else None
-        )
-        if isinstance(live_ocr_device, str) and live_ocr_device:
-            pipeline_kwargs["ocr_device"] = live_ocr_device
+        if owns_preloader and active_preloader is not None:
+            pipeline_kwargs["ocr_device"] = active_preloader.ocr_device
         elif hasattr(args, "_ocr_device"):
             pipeline_kwargs["ocr_device"] = getattr(args, "_ocr_device")
         return run_supervised_full_pipeline(

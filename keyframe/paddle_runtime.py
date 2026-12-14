@@ -25,6 +25,10 @@ PADDLE_VERSION = "3.3.1"
 STATE_SCHEMA_VERSION = 1
 MINIMUM_COMPUTE_CAPABILITY = (7, 5)
 TIMEOUT_ENV_VAR = "KEYFRAME_PADDLE_TIMEOUT"
+_TIMEOUT_RETRY_HINT = (
+    f"{TIMEOUT_ENV_VAR}=<seconds> keyframe setup-paddle --force "
+    "(or 0 for no timeout) or `keyframe setup-paddle --timeout <seconds> --force`"
+)
 DEFAULT_LOCK_TIMEOUT = 600.0
 DEFAULT_VERIFY_TIMEOUT = 300.0
 _DEFAULT_PADDLE_CPU_THREADS = 2
@@ -64,8 +68,12 @@ class _PaddleCommandTimeoutError(PaddleSetupError):
 def _resolve_download_timeout(
     download_timeout: float | int | str | None = None,
     environ: Mapping[str, str] | None = None,
-) -> float | None:
-    """Resolve download/install timeout from explicit override or KEYFRAME_PADDLE_TIMEOUT."""
+) -> tuple[float | None, bool]:
+    """Resolve download/install timeout from explicit override or KEYFRAME_PADDLE_TIMEOUT.
+
+    Returns ``(timeout_seconds, timeout_disabled)`` where ``timeout_disabled`` is
+    ``True`` only when the caller explicitly configured ``0``.
+    """
 
     if download_timeout is not None:
         raw_value: Any = download_timeout
@@ -74,12 +82,12 @@ def _resolve_download_timeout(
         env = os.environ if environ is None else environ
         env_raw = env.get(TIMEOUT_ENV_VAR)
         if env_raw is None or not str(env_raw).strip():
-            return None
+            return None, False
         raw_value = str(env_raw)
         source = TIMEOUT_ENV_VAR
 
     if isinstance(raw_value, str) and not raw_value.strip():
-        return None
+        return None, False
 
     parsed: float | None = None
     if not isinstance(raw_value, bool):
@@ -96,7 +104,9 @@ def _resolve_download_timeout(
             f"invalid {source}={raw_value!r}: expected a finite non-negative number of seconds "
             "(0 disables the timeout)"
         )
-    return None if parsed == 0 else parsed
+    if parsed == 0:
+        return None, True
+    return parsed, False
 
 
 @dataclass(frozen=True)
@@ -253,18 +263,22 @@ def activate_paddle_runtime(
     return target
 
 
-def _distributions_in_dir(target_dir: Path) -> dict[str, str]:
-    if not target_dir.is_dir():
-        return {}
+def _paddle_distributions_in_paths(paths: Sequence[str]) -> dict[str, str]:
     found: dict[str, str] = {}
-    for dist in importlib_metadata.distributions(path=[str(target_dir)]):
+    for dist in importlib_metadata.distributions(path=list(paths)):
         raw_name = dist.metadata.get("Name") if dist.metadata else None
         if not raw_name:
             continue
         normalized = raw_name.lower().replace("_", "-")
         if normalized in ("paddlepaddle", "paddlepaddle-gpu"):
-            found[normalized] = dist.version
+            found.setdefault(normalized, dist.version)
     return found
+
+
+def _distributions_in_dir(target_dir: Path) -> dict[str, str]:
+    if not target_dir.is_dir():
+        return {}
+    return _paddle_distributions_in_paths([str(target_dir)])
 
 
 def _parse_version(value: Any) -> tuple[int, int] | None:
@@ -927,7 +941,7 @@ class PaddleRuntimeManager:
         )
         self.progress = progress or (lambda _message: None)
         self.python_executable = python_executable
-        self.download_timeout = _resolve_download_timeout(
+        self.download_timeout, self._timeout_disabled = _resolve_download_timeout(
             download_timeout,
             self._current_environ(),
         )
@@ -962,6 +976,19 @@ class PaddleRuntimeManager:
         return False
 
     def _installed(self) -> dict[str, str]:
+        if self.distribution_version is _distribution_version:
+            managed_root = paddle_data_dir(self._current_environ()).expanduser().resolve()
+            non_managed_paths: list[str] = []
+            for entry in sys.path:
+                resolved: Path | None = None
+                try:
+                    resolved = Path(entry).expanduser().resolve()
+                except OSError:
+                    resolved = None
+                if resolved is not None and resolved.is_relative_to(managed_root):
+                    continue
+                non_managed_paths.append(entry)
+            return _paddle_distributions_in_paths(non_managed_paths)
         return {
             name: version
             for name in ("paddlepaddle", "paddlepaddle-gpu")
@@ -1078,9 +1105,7 @@ class PaddleRuntimeManager:
             limit = f" after {seconds:g}s" if isinstance(seconds, (int, float)) else ""
             if timeout_action is not None:
                 raise _PaddleCommandTimeoutError(
-                    f"timed out {timeout_action}{limit}; retry with "
-                    f"{TIMEOUT_ENV_VAR}=<seconds> keyframe setup-paddle --force "
-                    "(or 0 for no timeout) or `keyframe setup-paddle --timeout <seconds> --force`"
+                    f"timed out {timeout_action}{limit}; retry with {_TIMEOUT_RETRY_HINT}"
                 ) from exc
             raise PaddleSetupError(
                 f"command timed out{limit}: {type(exc).__name__}: {exc}"
@@ -1257,11 +1282,12 @@ class PaddleRuntimeManager:
         runtime_dir: Path | str | None = None,
     ) -> None:
         self.progress(f"Verifying Paddle {status.upper()} runtime on {device}...")
-        verify_timeout = (
-            max(DEFAULT_VERIFY_TIMEOUT, self.download_timeout)
-            if self.download_timeout is not None
-            else DEFAULT_VERIFY_TIMEOUT
-        )
+        if self._timeout_disabled:
+            verify_timeout: float | None = None
+        elif self.download_timeout is not None:
+            verify_timeout = max(DEFAULT_VERIFY_TIMEOUT, self.download_timeout)
+        else:
+            verify_timeout = DEFAULT_VERIFY_TIMEOUT
         self._run(
             (
                 self.python_executable,
@@ -1288,28 +1314,6 @@ class PaddleRuntimeManager:
         if state_changed:
             _write_state(self.state_path, selection)
         return result
-
-    def _cpu_selection(
-        self,
-        reason: str,
-        *,
-        gpu_failure: str | None = None,
-        runtime_dir: str | None = None,
-        ocr_verified: bool = True,
-    ) -> PaddleRuntimeSelection:
-        return PaddleRuntimeSelection(
-            schema_version=STATE_SCHEMA_VERSION,
-            status="cpu",
-            distribution="paddlepaddle",
-            version=PADDLE_VERSION,
-            ocr_device="cpu",
-            cuda_flavor=None,
-            reason=reason,
-            gpu_failure=gpu_failure,
-            runtime_dir=runtime_dir,
-            ocr_verified=ocr_verified,
-            state_path=self.state_path,
-        )
 
     def _fail_setup(
         self,
@@ -1372,14 +1376,17 @@ class PaddleRuntimeManager:
         elif self._installed() == {"paddlepaddle": PADDLE_VERSION}:
             try:
                 self._verify("cpu", "cpu", runtime_dir=None)
-            except PaddleSetupError as exc:
+            except _PaddleCommandTimeoutError as exc:
                 self._fail_setup(
                     exc,
                     previous,
                     package_changed=False,
                     gpu_failure=gpu_failure,
                 )
-            verified = True
+            except PaddleSetupError:
+                pass
+            else:
+                verified = True
 
         if not verified:
             installed_target = False
@@ -1408,13 +1415,44 @@ class PaddleRuntimeManager:
 
         self.progress("Paddle CPU runtime is ready.")
         return self._persist(
-            self._cpu_selection(
-                reason,
+            PaddleRuntimeSelection(
+                schema_version=STATE_SCHEMA_VERSION,
+                status="cpu",
+                distribution="paddlepaddle",
+                version=PADDLE_VERSION,
+                ocr_device="cpu",
+                cuda_flavor=None,
+                reason=reason,
                 gpu_failure=gpu_failure,
                 runtime_dir=str(runtime_dir) if runtime_dir is not None else None,
+                ocr_verified=True,
+                state_path=self.state_path,
             ),
             previous,
             package_changed=package_changed,
+        )
+
+    def _fallback_gpu_to_cpu(
+        self,
+        exc: PaddleSetupError,
+        previous: PaddleRuntimeSelection | None,
+        *,
+        phase: str,
+    ) -> PaddleRuntimeSelection:
+        if isinstance(exc, _PaddleCommandTimeoutError):
+            failure = f"GPU {phase} timed out: {exc}"
+            reason = (
+                f"GPU {phase} timed out; using verified CPU Paddle. "
+                f"Retry with {_TIMEOUT_RETRY_HINT}"
+            )
+        else:
+            failure = f"GPU {phase} failed: {exc}"
+            reason = f"GPU {phase} failed; using verified CPU Paddle"
+        self.progress(f"Warning: {failure}; falling back to CPU.")
+        return self._ensure_cpu(
+            reason,
+            previous,
+            gpu_failure=failure,
         )
 
     def _ensure_gpu(
@@ -1492,22 +1530,7 @@ class PaddleRuntimeManager:
                     exc, _PaddleCommandTimeoutError
                 ):
                     self._remove_target_dir(existing_dir)
-                if isinstance(exc, _PaddleCommandTimeoutError):
-                    failure = f"recorded GPU runtime verification timed out: {exc}"
-                    reason = (
-                        "GPU verification timed out; using verified CPU Paddle. "
-                        f"Retry with {TIMEOUT_ENV_VAR}=<seconds> keyframe setup-paddle --force "
-                        "or `keyframe setup-paddle --timeout <seconds> --force`"
-                    )
-                else:
-                    failure = f"recorded GPU runtime verification failed: {exc}"
-                    reason = "GPU verification failed; using verified CPU Paddle"
-                self.progress(f"Warning: {failure}; falling back to CPU.")
-                return self._ensure_cpu(
-                    reason,
-                    previous,
-                    gpu_failure=failure,
-                )
+                return self._fallback_gpu_to_cpu(exc, previous, phase="verification")
 
         try:
             self._ensure_pip()
@@ -1528,22 +1551,7 @@ class PaddleRuntimeManager:
         except PaddleSetupError as exc:
             if package_changed:
                 self._remove_target_dir(target_dir)
-            if isinstance(exc, _PaddleCommandTimeoutError):
-                failure = f"GPU setup timed out: {exc}"
-                reason = (
-                    "GPU setup timed out; using verified CPU Paddle. "
-                    f"Retry with {TIMEOUT_ENV_VAR}=<seconds> keyframe setup-paddle --force "
-                    "or `keyframe setup-paddle --timeout <seconds> --force`"
-                )
-            else:
-                failure = f"GPU installation or verification failed: {exc}"
-                reason = "GPU setup failed; using verified CPU Paddle"
-            self.progress(f"Warning: {failure}; using CPU Paddle.")
-            return self._ensure_cpu(
-                reason,
-                previous,
-                gpu_failure=failure,
-            )
+            return self._fallback_gpu_to_cpu(exc, previous, phase="setup")
         self.progress(f"Paddle GPU runtime is ready on {ocr_device} ({flavor}).")
         return self._persist(desired, previous, package_changed=package_changed)
 
