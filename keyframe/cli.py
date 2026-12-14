@@ -663,6 +663,16 @@ def _positive_float_arg(value: str) -> float:
     return parsed
 
 
+def _non_negative_float_arg(value: str) -> float:
+    try:
+        parsed = float(value)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError("must be a finite non-negative number") from exc
+    if not math.isfinite(parsed) or parsed < 0:
+        raise argparse.ArgumentTypeError("must be a finite non-negative number")
+    return parsed
+
+
 def _positive_int_arg(value: str) -> int:
     try:
         parsed = int(value)
@@ -678,6 +688,30 @@ def _probability_arg(value: str) -> float:
     if parsed > 1:
         raise argparse.ArgumentTypeError("must be between 0 and 1")
     return parsed
+
+
+def _build_setup_paddle_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(prog="keyframe setup-paddle")
+    parser.add_argument(
+        "--force",
+        action="store_true",
+        help="Retry GPU detection and setup after a recorded failure",
+    )
+    parser.add_argument(
+        "--json",
+        action="store_true",
+        help="Emit the Paddle runtime selection as JSON",
+    )
+    parser.add_argument(
+        "--timeout",
+        type=_non_negative_float_arg,
+        default=None,
+        help=(
+            "Timeout in seconds for Paddle pip download/install commands "
+            "(0 disables the timeout; overrides KEYFRAME_PADDLE_TIMEOUT)"
+        ),
+    )
+    return parser
 
 
 def cmd_setup_paddle(args) -> int:
@@ -696,7 +730,11 @@ def cmd_setup_paddle(args) -> int:
         else (lambda message: print(f"Paddle setup: {message}", flush=True))
     )
     try:
-        result = PaddleRuntimeManager(progress=progress).ensure(
+        result = PaddleRuntimeManager(
+            progress=progress,
+            progress_stream=sys.stderr,
+            download_timeout=getattr(args, "timeout", None),
+        ).ensure(
             force=bool(getattr(args, "force", False)),
             verify_cached=True,
         )
@@ -754,18 +792,7 @@ def main():
         return
 
     if len(sys.argv) > 1 and sys.argv[1] == "setup-paddle":
-        parser = argparse.ArgumentParser(prog="keyframe setup-paddle")
-        parser.add_argument(
-            "--force",
-            action="store_true",
-            help="Retry GPU detection and setup after a recorded failure",
-        )
-        parser.add_argument(
-            "--json",
-            action="store_true",
-            help="Emit the Paddle runtime selection as JSON",
-        )
-        code = cmd_setup_paddle(parser.parse_args(sys.argv[2:]))
+        code = cmd_setup_paddle(_build_setup_paddle_parser().parse_args(sys.argv[2:]))
         if code:
             raise SystemExit(code)
         return

@@ -82,7 +82,13 @@ failure so ordinary runs do not repeatedly retry it. Retry manually with:
 ```bash
 keyframe setup-paddle --force
 keyframe setup-paddle --json
+keyframe setup-paddle --timeout 1800
 ```
+
+Paddle pip download and install commands have no timeout by default and stream
+download progress visibly (routed to `stderr` so `--json` output stays valid).
+Set `KEYFRAME_PADDLE_TIMEOUT` (seconds; `0` disables the timeout) or pass
+`--timeout <seconds>` to override it.
 
 Selection state is written atomically to
 `$XDG_STATE_HOME/keyframe/paddle-runtime.json`, or
@@ -187,7 +193,7 @@ $keyframe ~/Downloads/meeting-recording.mp4
 | `keyframe extract <file>` | Same as above (explicit subcommand) |
 | `keyframe batch <file ...>` | Process multiple files with warm models and depth-1 prefetch |
 | `keyframe batch --from-stdin` | Read newline-delimited paths from stdin and emit JSON-lines status |
-| `keyframe setup-paddle [--force] [--json]` | Report, install, or repair the Linux Paddle runtime |
+| `keyframe setup-paddle [--force] [--json] [--timeout <seconds>]` | Report, install, or repair the Linux Paddle runtime |
 | `keyframe install-skills` | Install Claude Code and Codex skills |
 
 ## Flags
