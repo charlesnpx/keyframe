@@ -7,13 +7,14 @@ import os
 import re
 import secrets
 import stat
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, BinaryIO
 
 
 RUN_ID_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]*$")
+SAMPLING_CHECKPOINT_FILENAME = "sampling.checkpoint.npz"
 
 
 class ArtifactPathCollisionError(ValueError):
@@ -47,6 +48,11 @@ def transcript_checkpoint_paths(
         transcript_raw=output_dir / "transcript.raw.json",
         diarization=output_dir / "diarization.json",
     )
+
+
+def sampling_checkpoint_path(output_dir: str | Path) -> Path:
+    """Return the durable Pass 1 sampling checkpoint path in an output directory."""
+    return Path(output_dir) / SAMPLING_CHECKPOINT_FILENAME
 
 
 def run_staging_paths(output_dir: str | Path, run_id: str) -> RunStagingPaths:
@@ -127,14 +133,23 @@ def atomic_write_text(
     encoding: str = "utf-8",
 ) -> Path:
     """Flush text to a unique sibling file, then atomically replace the target."""
+    encoded = payload.encode(encoding)
+    return atomic_write_binary(path, lambda handle: handle.write(encoded))
+
+
+def atomic_write_binary(
+    path: str | Path,
+    writer: Callable[[BinaryIO], None],
+) -> Path:
+    """Stream binary data to a unique sibling file, then atomically replace the target."""
     target = Path(path)
     temporary_path: Path | None = None
     descriptor: int | None = None
     try:
         descriptor, temporary_path = _open_unique_sibling(target)
-        with os.fdopen(descriptor, "w", encoding=encoding) as handle:
+        with os.fdopen(descriptor, "wb") as handle:
             descriptor = None
-            handle.write(payload)
+            writer(handle)
             handle.flush()
             os.fsync(handle.fileno())
         os.replace(temporary_path, target)
