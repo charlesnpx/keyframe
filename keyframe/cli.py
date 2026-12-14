@@ -15,6 +15,7 @@ Usage:
 
 import argparse
 import hashlib
+import importlib.util
 import json
 import math
 import os
@@ -122,6 +123,16 @@ def install_skills(target: str = "all", *, json_mode: bool = False, install_root
 
 def _offer_paddle_setup() -> None:
     if platform.system() != "Linux" or platform.machine().lower() != "x86_64":
+        return
+    try:
+        has_runtime = importlib.util.find_spec("keyframe.paddle_runtime") is not None
+    except (ImportError, ValueError):
+        has_runtime = False
+    if not has_runtime:
+        print(
+            "Tip: run `keyframe setup-paddle` now to prepare Linux Paddle OCR "
+            "before your first video job."
+        )
         return
     is_tty = bool(getattr(sys.stdin, "isatty", lambda: False)())
     if is_tty:

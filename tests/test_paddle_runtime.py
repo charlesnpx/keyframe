@@ -12,7 +12,6 @@ from keyframe import cli
 from keyframe.frames import ManagedPaddleOCR, PaddleOCRRuntimeError
 from keyframe.paddle_runtime import (
     PADDLE_VERSION,
-    _ACTIVATED_PADDLE_DIRS,
     _VERIFY_SCRIPT,
     NvidiaDevice,
     NvidiaProbe,
@@ -26,7 +25,6 @@ from keyframe.paddle_runtime import (
     ensure_paddle_runtime,
     load_paddle_runtime_state,
     paddle_data_dir,
-    paddle_target_dir,
     parse_nvidia_smi_devices,
     probe_nvidia,
     python_abi_tag,
@@ -39,12 +37,9 @@ from keyframe.stage_scheduler import GIB, RuntimeResources, StageScheduler, diar
 @pytest.fixture(autouse=True)
 def _isolate_paddle_home_and_sys_path(tmp_path, monkeypatch):
     original_sys_path = list(sys.path)
-    original_activated = set(_ACTIVATED_PADDLE_DIRS)
     monkeypatch.setattr(Path, "home", lambda: tmp_path / "home")
     yield
     sys.path[:] = original_sys_path
-    _ACTIVATED_PADDLE_DIRS.clear()
-    _ACTIVATED_PADDLE_DIRS.update(original_activated)
 
 
 def _write_fake_dist_info(target_dir: Path, distribution: str, version: str = PADDLE_VERSION) -> None:
@@ -132,13 +127,22 @@ class FakePaddleEnvironment:
             wheel_name = distribution.replace("-", "_") + "-3.3.1-py3-none-any.whl"
             (destination / wheel_name).write_bytes(b"wheel")
             return subprocess.CompletedProcess(command, 0, "downloaded", "")
+        if "pip" in command and "uninstall" in command:
+            idx = command.index("-y")
+            for dist in command[idx + 1 :]:
+                self.installed.pop(dist, None)
+            return subprocess.CompletedProcess(command, 0, "uninstalled", "")
         if "pip" in command and "install" in command:
-            wheel = Path(command[-1])
-            distribution = (
-                "paddlepaddle-gpu"
-                if wheel.name.startswith("paddlepaddle_gpu-")
-                else "paddlepaddle"
-            )
+            spec = command[-1]
+            if "==" in spec:
+                distribution = spec.split("==", 1)[0]
+            else:
+                wheel = Path(spec)
+                distribution = (
+                    "paddlepaddle-gpu"
+                    if wheel.name.startswith("paddlepaddle_gpu-")
+                    else "paddlepaddle"
+                )
             if distribution == self.fail_install_once:
                 self.fail_install_once = None
                 return subprocess.CompletedProcess(command, 1, "", "corrupt wheel")
@@ -152,7 +156,12 @@ class FakePaddleEnvironment:
             return subprocess.CompletedProcess(command, 0, "installed", "")
         if len(command) > 2 and "KEYFRAME_PADDLE_VERIFY" in command[2]:
             status = command[3]
-            if status == self.fail_verify:
+            runtime_dir = command[5] if len(command) > 5 else ""
+            if callable(self.fail_verify):
+                error = self.fail_verify(status, runtime_dir)
+                if error:
+                    return subprocess.CompletedProcess(command, 1, "", str(error))
+            elif status == self.fail_verify:
                 return subprocess.CompletedProcess(command, 1, "", f"{status} verify failed")
             return subprocess.CompletedProcess(command, 0, "verified", "")
         raise AssertionError(f"unexpected command: {command}")
@@ -328,14 +337,27 @@ def test_fresh_gpu_install_downloads_to_cache_installs_isolated_target_and_persi
 
 
 def test_existing_cpu_migrates_to_isolated_gpu_without_mutating_venv(tmp_path):
-    environment = FakePaddleEnvironment({"paddlepaddle": PADDLE_VERSION})
+    venv_non_paddle = {"torch": "2.8.0", "nvidia-nccl-cu12": "2.27.3"}
+    environment = FakePaddleEnvironment(
+        {"paddlepaddle": PADDLE_VERSION, **venv_non_paddle}
+    )
     result = _manager(tmp_path, environment, probe=_gpu_probe(cuda=(12, 9))).ensure()
 
     assert result.status == "gpu"
-    assert environment.installed == {"paddlepaddle": PADDLE_VERSION}
+    assert result.runtime_dir is not None
+    assert environment.installed == venv_non_paddle
     download_specs = [command[-1] for command in environment.commands if "download" in command]
     assert download_specs == ["paddlepaddle-gpu==3.3.1"]
-    assert not any("uninstall" in command for command in environment.commands)
+    uninstall_cmds = [command for command in environment.commands if "uninstall" in command]
+    assert len(uninstall_cmds) == 1
+    assert uninstall_cmds[0][-2:] == ("-y", "paddlepaddle")
+    uninstall_idx = environment.commands.index(uninstall_cmds[0])
+    verify_idx = next(
+        idx
+        for idx, cmd in enumerate(environment.commands)
+        if len(cmd) > 2 and "KEYFRAME_PADDLE_VERIFY" in cmd[2]
+    )
+    assert uninstall_idx < verify_idx
 
 
 def test_recorded_valid_gpu_is_verified_without_package_changes(tmp_path):
@@ -366,8 +388,13 @@ def test_recorded_valid_gpu_is_verified_without_package_changes(tmp_path):
 
 
 def test_conflicting_distributions_yield_clean_isolated_gpu_target(tmp_path):
+    venv_non_paddle = {"torch": "2.8.0", "nvidia-nccl-cu12": "2.27.3"}
     environment = FakePaddleEnvironment(
-        {"paddlepaddle": PADDLE_VERSION, "paddlepaddle-gpu": PADDLE_VERSION}
+        {
+            "paddlepaddle": PADDLE_VERSION,
+            "paddlepaddle-gpu": PADDLE_VERSION,
+            **venv_non_paddle,
+        }
     )
 
     result = _manager(tmp_path, environment, probe=_gpu_probe()).ensure()
@@ -377,6 +404,20 @@ def test_conflicting_distributions_yield_clean_isolated_gpu_target(tmp_path):
     assert _distributions_in_dir(Path(result.runtime_dir)) == {
         "paddlepaddle-gpu": PADDLE_VERSION
     }
+    assert environment.installed == venv_non_paddle
+    uninstall_cmds = [cmd for cmd in environment.commands if "uninstall" in cmd]
+    assert len(uninstall_cmds) == 1
+    assert uninstall_cmds[0][-3:] == ("-y", "paddlepaddle", "paddlepaddle-gpu")
+
+    # Reusing the existing isolated GPU target dir also clears any newly-introduced venv Paddle.
+    environment.commands.clear()
+    environment.installed["paddlepaddle"] = PADDLE_VERSION
+    reused = _manager(tmp_path, environment, probe=_gpu_probe()).ensure()
+    assert reused.status == "gpu"
+    assert reused.runtime_dir == result.runtime_dir
+    assert environment.installed == venv_non_paddle
+    assert any("uninstall" in cmd and "paddlepaddle" in cmd for cmd in environment.commands)
+    assert not any("download" in cmd for cmd in environment.commands)
 
 
 @pytest.mark.parametrize("failure", ["download", "install", "verify"])
@@ -392,11 +433,19 @@ def test_gpu_setup_failures_restore_and_verify_cpu(tmp_path, failure):
 
     assert result.status == "cpu"
     assert result.gpu_failure
-    assert environment.installed == {"paddlepaddle": PADDLE_VERSION}
     expected_gpu_target = (
         tmp_path / "data" / "keyframe" / "paddle" / python_abi_tag() / f"{PADDLE_VERSION}-cu130"
     )
     assert not expected_gpu_target.exists()
+    if failure == "verify":
+        expected_cpu_target = (
+            tmp_path / "data" / "keyframe" / "paddle" / python_abi_tag() / f"{PADDLE_VERSION}-cpu"
+        )
+        assert environment.installed == {}
+        assert result.runtime_dir == str(expected_cpu_target)
+        assert _distributions_in_dir(expected_cpu_target) == {"paddlepaddle": PADDLE_VERSION}
+    else:
+        assert environment.installed == {"paddlepaddle": PADDLE_VERSION}
     assert any(
         len(command) > 3
         and "KEYFRAME_PADDLE_VERIFY" in command[2]
@@ -1193,9 +1242,8 @@ def test_isolated_target_install_caches_reuses_and_recovers_corrupt_wheel_withou
     }
     assert wheel_cache_dir("cu130", xdg_env) == tmp_path / "xdg-cache" / "keyframe" / "paddle" / "cu130"
     assert paddle_data_dir(xdg_env) == tmp_path / "xdg-data" / "keyframe" / "paddle"
-    expected_target = paddle_target_dir("cu130", environ=xdg_env)
-    assert expected_target == (
-        tmp_path / "xdg-data" / "keyframe" / "paddle" / python_abi_tag() / f"{PADDLE_VERSION}-cu130"
+    expected_target = (
+        paddle_data_dir(xdg_env) / python_abi_tag() / f"{PADDLE_VERSION}-cu130"
     )
 
     venv_packages = {"torch": "2.8.0", "nvidia-nccl-cu12": "2.27.3"}
@@ -1211,6 +1259,8 @@ def test_isolated_target_install_caches_reuses_and_recovers_corrupt_wheel_withou
     assert Path(download_cmd[download_cmd.index("--dest") + 1]) == wheel_cache_dir("cu130", xdg_env)
     install_cmd = next(cmd for cmd in environment.commands if "pip" in cmd and "install" in cmd)
     assert "--target" in install_cmd
+    assert "--only-binary=:all:" in install_cmd
+    assert install_cmd[-1] == f"paddlepaddle-gpu=={PADDLE_VERSION}"
     assert Path(install_cmd[install_cmd.index("--find-links") + 1]) == wheel_cache_dir("cu130", xdg_env)
     assert set(first.to_dict()) == {
         "schema_version",
@@ -1465,21 +1515,104 @@ def test_reinstall_warns_when_missing_and_reattaches_isolated_dir_without_redown
     # 3. Python ABI upgrade does not reuse old ABI target dir; warns and installs new ABI dir.
     reinstall_env.commands.clear()
     abi_messages: list[str] = []
+    upgraded_abi = "cpython-399"
+    assert upgraded_abi != python_abi_tag()
     upgraded = PaddleRuntimeManager(
         state_path=state_path,
-        python_abi="cpython-313",
+        python_abi=upgraded_abi,
         system="Linux",
         machine="x86_64",
         runner=reinstall_env,
         distribution_version=reinstall_env.distribution_version,
         progress=abi_messages.append,
-        python_executable=str(reinstall_root / "venv313" / "bin" / "python"),
+        python_executable=str(reinstall_root / "venv399" / "bin" / "python"),
         environ=xdg_env,
     ).ensure(force=False, verify_cached=False)
     assert upgraded.status == "gpu"
-    assert "cpython-313" in (upgraded.runtime_dir or "")
+    assert upgraded_abi in (upgraded.runtime_dir or "")
     assert upgraded.runtime_dir != first.runtime_dir
     assert any(
         "Paddle runtime missing after reinstall; run `keyframe setup-paddle`" in msg
         for msg in abi_messages
     )
+
+
+def test_verify_script_rejects_shadowed_paddle_and_cuda_in_cpu_mode(tmp_path):
+    import os
+
+    site_dir = tmp_path / "site"
+    runtime_dir = tmp_path / "runtime"
+    site_dir.mkdir()
+    runtime_dir.mkdir()
+    (site_dir / "torch.py").write_text("__version__ = '2.8.0-site'\n", encoding="utf-8")
+
+    paddle_stub = (
+        "class _Val:\n"
+        "    def numpy(self):\n"
+        "        return self\n"
+        "    def sum(self):\n"
+        "        return 4\n"
+        "def is_compiled_with_cuda():\n"
+        "    return {cuda}\n"
+        "def set_device(device):\n"
+        "    pass\n"
+        "def ones(shape, dtype='float32'):\n"
+        "    return _Val()\n"
+    )
+    (runtime_dir / "paddle.py").write_text(paddle_stub.format(cuda="False"), encoding="utf-8")
+    (site_dir / "paddle.py").write_text(paddle_stub.format(cuda="False"), encoding="utf-8")
+
+    env = dict(os.environ)
+    env["PYTHONPATH"] = str(site_dir)
+    shadowed = subprocess.run(
+        (sys.executable, "-c", _VERIFY_SCRIPT, "cpu", "cpu", str(runtime_dir)),
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert shadowed.returncode != 0
+    assert str((site_dir / "paddle.py").resolve()) in shadowed.stderr
+    assert str(runtime_dir.resolve()) in shadowed.stderr
+
+    # Remove the shadowing site-packages paddle and put a CUDA paddle in runtime_dir -> rejected in cpu mode.
+    (site_dir / "paddle.py").unlink()
+    (runtime_dir / "paddle.py").write_text(paddle_stub.format(cuda="True"), encoding="utf-8")
+    cuda_in_cpu = subprocess.run(
+        (sys.executable, "-c", _VERIFY_SCRIPT, "cpu", "cpu", str(runtime_dir)),
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert cuda_in_cpu.returncode != 0
+    assert "compiled with CUDA" in cuda_in_cpu.stderr
+
+
+def test_corrupted_isolated_cpu_target_dir_is_repaired_on_force(tmp_path):
+    cpu_target = (
+        tmp_path / "data" / "keyframe" / "paddle" / python_abi_tag() / f"{PADDLE_VERSION}-cpu"
+    )
+    _write_fake_dist_info(cpu_target, "paddlepaddle", PADDLE_VERSION)
+    corrupt_marker = cpu_target / "corrupt.marker"
+    corrupt_marker.write_text("broken", encoding="utf-8")
+
+    def fail_while_corrupt(status, runtime_dir):
+        if status == "cpu" and runtime_dir and (Path(runtime_dir) / "corrupt.marker").exists():
+            return "corrupted CPU target"
+        return None
+
+    environment = FakePaddleEnvironment(fail_verify=fail_while_corrupt)
+    result = _manager(tmp_path, environment).ensure(force=True)
+
+    assert result.status == "cpu"
+    assert result.changed is True
+    assert result.runtime_dir == str(cpu_target)
+    assert not corrupt_marker.exists()
+    assert _distributions_in_dir(cpu_target) == {"paddlepaddle": PADDLE_VERSION}
+    verify_calls = [
+        cmd for cmd in environment.commands if len(cmd) > 2 and "KEYFRAME_PADDLE_VERIFY" in cmd[2]
+    ]
+    install_calls = [cmd for cmd in environment.commands if "pip" in cmd and "install" in cmd]
+    assert len(verify_calls) == 2
+    assert len(install_calls) == 1

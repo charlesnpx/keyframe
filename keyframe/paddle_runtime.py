@@ -197,29 +197,6 @@ def paddle_data_dir(environ: Mapping[str, str] | None = None) -> Path:
     return root / "keyframe" / "paddle"
 
 
-def paddle_target_dir(
-    flavor: str,
-    *,
-    version: str = PADDLE_VERSION,
-    python_abi: str | None = None,
-    environ: Mapping[str, str] | None = None,
-) -> Path:
-    abi = python_abi or python_abi_tag()
-    return paddle_data_dir(environ) / abi / f"{version}-{flavor}"
-
-
-_ACTIVATED_PADDLE_DIRS: set[str] = set()
-
-
-def _resolve_entry(entry: str) -> Path | None:
-    if not entry:
-        return None
-    try:
-        return Path(entry).expanduser().resolve()
-    except OSError:
-        return None
-
-
 def activate_paddle_runtime(
     runtime_dir: Path | str | None,
     *,
@@ -230,109 +207,40 @@ def activate_paddle_runtime(
     """Append an isolated Paddle target directory after site-packages on sys.path."""
 
     path_list = sys.path if sys_path is None else sys_path
-    target_resolved: Path | None = None
-    if runtime_dir is not None and str(runtime_dir).strip():
-        target_resolved = Path(runtime_dir).expanduser().resolve()
+    target: Path | None = (
+        Path(runtime_dir).expanduser().resolve()
+        if runtime_dir is not None and str(runtime_dir).strip()
+        else None
+    )
+    managed_root = (data_dir or paddle_data_dir(environ)).expanduser().resolve()
 
-    managed_roots: list[Path] = [
-        (data_dir or paddle_data_dir(environ)).expanduser().resolve()
-    ]
-    if (
-        target_resolved is not None
-        and len(target_resolved.parents) >= 3
-        and target_resolved.parent.parent.name == "paddle"
-        and target_resolved.parent.parent.parent.name == "keyframe"
-    ):
-        managed_roots.append(target_resolved.parent.parent)
-
-    def _is_managed(entry: str) -> bool:
-        resolved = _resolve_entry(entry)
-        if resolved is None:
-            return False
-        if sys_path is None and str(resolved) in _ACTIVATED_PADDLE_DIRS:
-            return True
-        return any(resolved.is_relative_to(root) for root in managed_roots)
-
-    if target_resolved is None:
-        path_list[:] = [entry for entry in path_list if not _is_managed(entry)]
-        if sys_path is None:
-            _ACTIVATED_PADDLE_DIRS.clear()
-        return None
-
-    target_str = str(target_resolved)
-    path_list[:] = [
-        entry
-        for entry in path_list
-        if not _is_managed(entry) or _resolve_entry(entry) == target_resolved
-    ]
-    if not any(_resolve_entry(entry) == target_resolved for entry in path_list):
-        path_list.append(target_str)
-    if sys_path is None:
-        _ACTIVATED_PADDLE_DIRS.clear()
-        _ACTIVATED_PADDLE_DIRS.add(target_str)
-        importlib.invalidate_caches()
-    return target_resolved
-
-
-def _parse_abi_digits(python_abi: str) -> tuple[str, str] | None:
-    match = re.search(r"(\d)(\d+)$", python_abi.replace(".", "").replace("-", ""))
-    if match is None:
-        return None
-    return match.group(1), f"{match.group(1)}{match.group(2)}"
-
-
-def _wheel_matches_abi(wheel: Path, python_abi: str) -> bool:
-    parts = wheel.stem.split("-")
-    if len(parts) < 5:
-        return False
-    py_tag = parts[-3].lower()
-    abi_tag = parts[-2].lower()
-    subtags = py_tag.split(".")
-    digits = _parse_abi_digits(python_abi)
-    if digits is None:
-        return True
-    major, major_minor = digits
-    if f"cp{major_minor}" in subtags or f"py{major_minor}" in subtags or f"py{major}" in subtags:
-        return True
-    if abi_tag == "abi3":
-        current_minor = int(major_minor[len(major) :])
-        for subtag in subtags:
-            match = re.fullmatch(rf"cp{major}(\d+)", subtag)
-            if match is not None and int(match.group(1)) <= current_minor:
-                return True
-    return False
-
-
-def _find_cached_wheel(
-    cache_dir: Path,
-    distribution: str,
-    version: str,
-    python_abi: str,
-) -> Path | None:
-    if not cache_dir.is_dir():
-        return None
-    normalized = distribution.replace("-", "_").lower()
-    prefix = f"{normalized}-{version}-"
-    matches: list[Path] = []
-    for path in sorted(cache_dir.glob("*.whl")):
-        if not path.name.lower().startswith(prefix):
-            continue
-        try:
-            if not path.is_file() or path.stat().st_size <= 0:
+    new_path: list[str] = []
+    target_present = False
+    for entry in path_list:
+        resolved: Path | None = None
+        if entry:
+            try:
+                resolved = Path(entry).expanduser().resolve()
+            except OSError:
+                resolved = None
+        if resolved is not None and resolved.is_relative_to(managed_root):
+            if target is None or resolved != target or target_present:
                 continue
-        except OSError:
-            continue
-        if _wheel_matches_abi(path, python_abi):
-            matches.append(path)
-    if not matches:
-        return None
-    digits = _parse_abi_digits(python_abi)
-    if digits is not None and len(matches) > 1:
-        exact_tag = f"-cp{digits[1]}-"
-        exact = [path for path in matches if exact_tag in path.name.lower()]
-        if exact:
-            return exact[-1]
-    return matches[-1]
+            target_present = True
+        elif target is not None and resolved == target:
+            if target_present:
+                continue
+            target_present = True
+        new_path.append(entry)
+
+    if target is not None and not target_present:
+        new_path.append(str(target))
+
+    if new_path != path_list:
+        path_list[:] = new_path
+        if sys_path is None:
+            importlib.invalidate_caches()
+    return target
 
 
 def _distributions_in_dir(target_dir: Path) -> dict[str, str]:
@@ -834,6 +742,7 @@ class _InterprocessLock:
 
 _VERIFY_SCRIPT = r"""# KEYFRAME_PADDLE_VERIFY
 import json
+from pathlib import Path
 import sys
 mode = sys.argv[1]
 device = sys.argv[2]
@@ -842,12 +751,27 @@ if runtime_dir and runtime_dir not in sys.path:
     sys.path.append(runtime_dir)
 import torch
 import paddle
+if runtime_dir:
+    paddle_file = getattr(paddle, "__file__", None)
+    resolved_runtime = Path(runtime_dir).resolve()
+    if not paddle_file:
+        raise RuntimeError(
+            f"Paddle module has no __file__ and did not load from isolated runtime_dir {resolved_runtime}"
+        )
+    resolved_paddle = Path(paddle_file).resolve()
+    if not resolved_paddle.is_relative_to(resolved_runtime):
+        raise RuntimeError(
+            f"Paddle imported from {resolved_paddle} instead of isolated runtime_dir {resolved_runtime}"
+        )
 if mode == "gpu":
     if not paddle.is_compiled_with_cuda():
         raise RuntimeError("Paddle is not compiled with CUDA")
     index = int(device.split(":", 1)[1])
     if paddle.device.cuda.device_count() <= index:
         raise RuntimeError("selected CUDA device is not visible to Paddle")
+elif mode == "cpu":
+    if paddle.is_compiled_with_cuda():
+        raise RuntimeError("Paddle is compiled with CUDA; expected CPU distribution")
 paddle.set_device(device)
 value = paddle.ones([2, 2], dtype="float32")
 if mode == "gpu":
@@ -865,8 +789,6 @@ class PaddleRuntimeManager:
         self,
         *,
         state_path: Path | None = None,
-        cache_dir: Path | None = None,
-        data_dir: Path | None = None,
         python_abi: str | None = None,
         system: str | None = None,
         machine: str | None = None,
@@ -879,8 +801,6 @@ class PaddleRuntimeManager:
         download_timeout: float | None = None,
     ) -> None:
         self.state_path = state_path or state_file_path(environ)
-        self._cache_root = cache_dir
-        self._data_root = data_dir
         self.python_abi = python_abi or python_abi_tag()
         self.system = system or platform.system()
         self.machine = (machine or platform.machine()).lower()
@@ -906,33 +826,21 @@ class PaddleRuntimeManager:
     def _current_environ(self) -> Mapping[str, str]:
         return os.environ if self._environ is None else self._environ
 
-    def _cache_dir(self, flavor: str) -> Path:
-        if self._cache_root is not None:
-            return self._cache_root / flavor
-        return wheel_cache_dir(flavor, self._current_environ())
-
-    def _data_dir(self) -> Path:
-        if self._data_root is not None:
-            return self._data_root
-        return paddle_data_dir(self._current_environ())
-
     def _target_dir(self, flavor: str) -> Path:
-        return self._data_dir() / self.python_abi / f"{PADDLE_VERSION}-{flavor}"
+        return (
+            paddle_data_dir(self._current_environ())
+            / self.python_abi
+            / f"{PADDLE_VERSION}-{flavor}"
+        )
 
     def _activate(self, runtime_dir: Path | str | None) -> None:
         activate_paddle_runtime(
             runtime_dir,
-            data_dir=self._data_dir(),
             environ=self._current_environ(),
         )
 
     def _remove_target_dir(self, target_dir: Path) -> None:
-        resolved = target_dir.expanduser().resolve()
-        if sys.path:
-            sys.path[:] = [
-                entry for entry in sys.path if _resolve_entry(entry) != resolved
-            ]
-        _ACTIVATED_PADDLE_DIRS.discard(str(resolved))
+        self._activate(None)
         shutil.rmtree(target_dir, ignore_errors=True)
 
     def _has_rocm_signal(self, environ: Mapping[str, str]) -> bool:
@@ -950,9 +858,6 @@ class PaddleRuntimeManager:
             if (version := self.distribution_version(name)) is not None
         }
 
-    def _installed_in_target(self, target_dir: Path) -> dict[str, str]:
-        return _distributions_in_dir(target_dir)
-
     def _selection_is_present(self, selection: PaddleRuntimeSelection) -> bool:
         if (
             selection.status not in {"gpu", "cpu"}
@@ -965,7 +870,7 @@ class PaddleRuntimeManager:
             recorded_dir = Path(selection.runtime_dir)
             return (
                 recorded_dir.parent.name == self.python_abi
-                and self._installed_in_target(recorded_dir) == expected
+                and _distributions_in_dir(recorded_dir) == expected
             )
         return self._installed() == expected
 
@@ -980,20 +885,6 @@ class PaddleRuntimeManager:
         ):
             return
         if self._selection_is_present(previous):
-            return
-        expected_dist = previous.distribution
-        expected_ver = previous.version or PADDLE_VERSION
-        if previous.runtime_dir is None and expected_dist:
-            flavor = "cpu" if previous.status == "cpu" else previous.cuda_flavor
-            if flavor and self._installed_in_target(self._target_dir(flavor)) == {
-                expected_dist: expected_ver
-            }:
-                return
-        if (
-            previous.status == "cpu"
-            and previous.gpu_failure
-            and self._installed() == {"paddlepaddle": PADDLE_VERSION}
-        ):
             return
         self.progress(
             "Warning: Paddle runtime missing after reinstall; run `keyframe setup-paddle`"
@@ -1015,6 +906,8 @@ class PaddleRuntimeManager:
         ):
             return None
         if not self._selection_is_present(previous):
+            return None
+        if previous.runtime_dir and self._installed():
             return None
         environ = self._current_environ()
         if self._has_rocm_signal(environ):
@@ -1041,7 +934,6 @@ class PaddleRuntimeManager:
             and live_fingerprint is not None
             and live_fingerprint == previous.runtime_fingerprint
         ):
-            self._activate(previous.runtime_dir)
             self.progress(
                 f"Using verified Paddle GPU runtime on {previous.ocr_device} ({previous.cuda_flavor})."
             )
@@ -1123,12 +1015,35 @@ class PaddleRuntimeManager:
                 ) from second_exc
             self._pip_checked = True
 
-    def _download(self, distribution: str, flavor: str, cache_dir: Path) -> Path:
+    def _uninstall_venv_paddle(self) -> bool:
+        installed = self._installed()
+        if not installed:
+            return False
+        packages = tuple(sorted(installed))
+        self._ensure_pip()
+        self.progress(
+            f"Removing conflicting venv Paddle packages ({', '.join(packages)})..."
+        )
+        self._run(
+            (
+                self.python_executable,
+                "-m",
+                "pip",
+                "--isolated",
+                "uninstall",
+                "-y",
+                *packages,
+            ),
+            timeout=120.0,
+        )
+        importlib.invalidate_caches()
+        return True
+
+    def _download(self, distribution: str, flavor: str, cache_dir: Path) -> None:
         cache_dir.mkdir(parents=True, exist_ok=True)
         self.progress(
             f"Downloading {distribution}=={PADDLE_VERSION} ({flavor}) from Paddle stable packages..."
         )
-        before = set(cache_dir.glob("*.whl"))
         self._run(
             (
                 self.python_executable,
@@ -1148,27 +1063,10 @@ class PaddleRuntimeManager:
             stream_output=True,
             timeout_action=f"downloading {distribution}=={PADDLE_VERSION} ({flavor})",
         )
-        normalized = distribution.replace("-", "_").lower()
-        prefix = f"{normalized}-{PADDLE_VERSION}-"
-        new_matches = tuple(
-            path
-            for path in sorted(cache_dir.glob("*.whl"))
-            if path not in before
-            and path.name.lower().startswith(prefix)
-            and _wheel_matches_abi(path, self.python_abi)
-        )
-        if len(new_matches) == 1:
-            return new_matches[0]
-        matched = _find_cached_wheel(cache_dir, distribution, PADDLE_VERSION, self.python_abi)
-        if matched is None:
-            raise PaddleSetupError(
-                f"Paddle download did not produce one unambiguous {distribution} wheel"
-            )
-        return matched
 
     def _install_wheel_to_target(
         self,
-        wheel: Path,
+        cache_dir: Path,
         target_dir: Path,
         distribution: str,
     ) -> None:
@@ -1187,40 +1085,25 @@ class PaddleRuntimeManager:
                     "--disable-pip-version-check",
                     "--no-index",
                     "--find-links",
-                    str(wheel.parent),
+                    str(cache_dir),
+                    "--only-binary=:all:",
                     "--target",
                     str(staged_dir),
-                    str(wheel),
+                    f"{distribution}=={PADDLE_VERSION}",
                 ),
                 timeout=self.download_timeout,
-                timeout_action=f"installing {wheel.name}",
+                timeout_action=f"installing {distribution}=={PADDLE_VERSION}",
             )
-            installed = self._installed_in_target(staged_dir)
+            installed = _distributions_in_dir(staged_dir)
             expected = {distribution: PADDLE_VERSION}
             if installed != expected:
                 raise PaddleSetupError(
                     "Paddle transition did not leave exactly the selected distribution: "
                     f"expected {expected}, found {installed}"
                 )
-            backup_dir: Path | None = None
             if target_dir.exists():
-                backup_dir = (
-                    target_dir.parent
-                    / f"{target_dir.name}-old-{os.getpid()}-{time.monotonic_ns()}"
-                )
-                os.replace(target_dir, backup_dir)
-            try:
-                os.replace(staged_dir, target_dir)
-            except BaseException:
-                if backup_dir is not None and backup_dir.exists() and not target_dir.exists():
-                    try:
-                        os.replace(backup_dir, target_dir)
-                    except OSError:
-                        pass
-                raise
-            else:
-                if backup_dir is not None:
-                    shutil.rmtree(backup_dir, ignore_errors=True)
+                shutil.rmtree(target_dir)
+            os.replace(staged_dir, target_dir)
         finally:
             if staged_dir.exists():
                 shutil.rmtree(staged_dir, ignore_errors=True)
@@ -1233,17 +1116,15 @@ class PaddleRuntimeManager:
         *,
         progress_label: str,
     ) -> None:
-        cache_dir = self._cache_dir(flavor)
-        cached_wheel = _find_cached_wheel(
-            cache_dir, distribution, PADDLE_VERSION, self.python_abi
-        )
-        if cached_wheel is not None:
+        cache_dir = wheel_cache_dir(flavor, self._current_environ())
+        wheel_pattern = f"{distribution.replace('-', '_').lower()}-{PADDLE_VERSION}-*.whl"
+        if cache_dir.is_dir() and any(cache_dir.glob(wheel_pattern)):
             self.progress(
                 f"Using cached {distribution}=={PADDLE_VERSION} ({flavor}) wheel from {cache_dir}..."
             )
             self.progress(progress_label)
             try:
-                self._install_wheel_to_target(cached_wheel, target_dir, distribution)
+                self._install_wheel_to_target(cache_dir, target_dir, distribution)
                 return
             except PaddleSetupError as exc:
                 if isinstance(exc, _PaddleCommandTimeoutError):
@@ -1253,9 +1134,9 @@ class PaddleRuntimeManager:
                     f"({exc}); clearing cache and re-downloading..."
                 )
                 shutil.rmtree(cache_dir, ignore_errors=True)
-        wheel = self._download(distribution, flavor, cache_dir)
+        self._download(distribution, flavor, cache_dir)
         self.progress(progress_label)
-        self._install_wheel_to_target(wheel, target_dir, distribution)
+        self._install_wheel_to_target(cache_dir, target_dir, distribution)
 
     def _verify(
         self,
@@ -1342,36 +1223,63 @@ class PaddleRuntimeManager:
     ) -> PaddleRuntimeSelection:
         target_dir = self._target_dir("cpu")
         package_changed = False
-        if self._installed_in_target(target_dir) == {"paddlepaddle": PADDLE_VERSION}:
-            runtime_dir: Path | None = target_dir
-            cpu_valid = True
+        runtime_dir: Path | None = None
+        verified = False
+
+        if _distributions_in_dir(target_dir) == {"paddlepaddle": PADDLE_VERSION}:
+            try:
+                package_changed = self._uninstall_venv_paddle()
+            except PaddleSetupError as exc:
+                self._fail_setup(
+                    exc,
+                    previous,
+                    package_changed=package_changed,
+                    gpu_failure=gpu_failure,
+                )
+            try:
+                self._verify("cpu", "cpu", runtime_dir=target_dir)
+            except PaddleSetupError:
+                self._remove_target_dir(target_dir)
+            else:
+                runtime_dir = target_dir
+                verified = True
         elif self._installed() == {"paddlepaddle": PADDLE_VERSION}:
-            runtime_dir = None
-            cpu_valid = True
-        else:
-            runtime_dir = target_dir
-            cpu_valid = False
-        try:
-            if not cpu_valid:
+            try:
+                self._verify("cpu", "cpu", runtime_dir=None)
+            except PaddleSetupError as exc:
+                self._fail_setup(
+                    exc,
+                    previous,
+                    package_changed=False,
+                    gpu_failure=gpu_failure,
+                )
+            verified = True
+
+        if not verified:
+            installed_target = False
+            try:
                 self._ensure_pip()
-                package_changed = True
                 self._install_flavor(
                     "paddlepaddle",
                     "cpu",
                     target_dir,
                     progress_label="Installing pinned Paddle CPU fallback...",
                 )
-            self._verify("cpu", "cpu", runtime_dir=runtime_dir)
-        except PaddleSetupError as exc:
-            if package_changed:
-                self._remove_target_dir(target_dir)
-            self._fail_setup(
-                exc,
-                previous,
-                package_changed=package_changed,
-                gpu_failure=gpu_failure,
-            )
-        self._activate(runtime_dir)
+                installed_target = True
+                package_changed = True
+                self._uninstall_venv_paddle()
+                self._verify("cpu", "cpu", runtime_dir=target_dir)
+            except PaddleSetupError as exc:
+                if installed_target:
+                    self._remove_target_dir(target_dir)
+                self._fail_setup(
+                    exc,
+                    previous,
+                    package_changed=package_changed,
+                    gpu_failure=gpu_failure,
+                )
+            runtime_dir = target_dir
+
         self.progress("Paddle CPU runtime is ready.")
         return self._persist(
             self._cpu_selection(
@@ -1426,34 +1334,35 @@ class PaddleRuntimeManager:
             and previous.ocr_device == ocr_device
             and not previous.gpu_failure
         )
-        if self._installed_in_target(target_dir) == {"paddlepaddle-gpu": PADDLE_VERSION}:
-            try:
-                self._verify("gpu", ocr_device, runtime_dir=target_dir)
-                self._activate(target_dir)
-                self.progress(f"Paddle GPU runtime is ready on {ocr_device} ({flavor}).")
-                return self._persist(desired, previous)
-            except PaddleSetupError as exc:
-                self._remove_target_dir(target_dir)
-                failure = f"recorded GPU runtime verification failed: {exc}"
-                self.progress(f"Warning: {failure}; falling back to CPU.")
-                return self._ensure_cpu(
-                    "GPU verification failed; using verified CPU Paddle",
-                    previous,
-                    gpu_failure=failure,
-                )
-
-        if (
-            recorded_match
+        existing_isolated = _distributions_in_dir(target_dir) == {
+            "paddlepaddle-gpu": PADDLE_VERSION
+        }
+        existing_legacy = (
+            not existing_isolated
+            and recorded_match
             and previous is not None
             and previous.runtime_dir is None
             and self._installed() == {"paddlepaddle-gpu": PADDLE_VERSION}
-        ):
+        )
+        if existing_isolated or existing_legacy:
+            existing_dir: Path | None = target_dir if existing_isolated else None
+            package_changed = False
             try:
-                self._verify("gpu", ocr_device, runtime_dir=None)
-                self._activate(None)
+                if existing_dir is not None:
+                    package_changed = self._uninstall_venv_paddle()
+                self._verify("gpu", ocr_device, runtime_dir=existing_dir)
                 self.progress(f"Paddle GPU runtime is ready on {ocr_device} ({flavor}).")
-                return self._persist(replace(desired, runtime_dir=None), previous)
+                return self._persist(
+                    replace(
+                        desired,
+                        runtime_dir=str(existing_dir) if existing_dir is not None else None,
+                    ),
+                    previous,
+                    package_changed=package_changed,
+                )
             except PaddleSetupError as exc:
+                if existing_dir is not None:
+                    self._remove_target_dir(existing_dir)
                 failure = f"recorded GPU runtime verification failed: {exc}"
                 self.progress(f"Warning: {failure}; falling back to CPU.")
                 return self._ensure_cpu(
@@ -1476,6 +1385,7 @@ class PaddleRuntimeManager:
                 progress_label=f"Installing Paddle GPU {flavor} for {ocr_device}...",
             )
             package_changed = True
+            self._uninstall_venv_paddle()
             self._verify("gpu", ocr_device, runtime_dir=target_dir)
         except PaddleSetupError as exc:
             if package_changed:
@@ -1496,7 +1406,6 @@ class PaddleRuntimeManager:
                 previous,
                 gpu_failure=failure,
             )
-        self._activate(target_dir)
         self.progress(f"Paddle GPU runtime is ready on {ocr_device} ({flavor}).")
         return self._persist(desired, previous, package_changed=package_changed)
 
@@ -1544,21 +1453,33 @@ class PaddleRuntimeManager:
             previous = _load_state(self.state_path)
             self._warn_if_runtime_missing(previous)
             if previous is not None and previous.gpu_failure and not force:
-                return self._ensure_cpu(
+                selection = self._ensure_cpu(
                     "a recorded GPU failure suppresses automatic retry; use keyframe setup-paddle --force",
                     previous,
                     gpu_failure=previous.gpu_failure,
                 )
-            if previous is not None and previous.status == "cpu" and not force:
-                return self._ensure_cpu(previous.reason, previous)
-            if not force and not verify_cached and not self._custom_gpu_probe:
-                cached = self._try_cached_gpu(previous)
+            elif previous is not None and previous.status == "cpu" and not force:
+                selection = self._ensure_cpu(previous.reason, previous)
+            else:
+                cached = (
+                    self._try_cached_gpu(previous)
+                    if not force and not verify_cached and not self._custom_gpu_probe
+                    else None
+                )
                 if cached is not None:
-                    return cached
-            probe = self.gpu_probe()
-            if probe.rocm or probe.selected_device is None or cuda_flavor_for_version(probe.cuda_version) is None:
-                return self._ensure_cpu(probe.reason, previous)
-            return self._ensure_gpu(probe, previous)
+                    selection = cached
+                else:
+                    probe = self.gpu_probe()
+                    if (
+                        probe.rocm
+                        or probe.selected_device is None
+                        or cuda_flavor_for_version(probe.cuda_version) is None
+                    ):
+                        selection = self._ensure_cpu(probe.reason, previous)
+                    else:
+                        selection = self._ensure_gpu(probe, previous)
+            self._activate(selection.runtime_dir)
+            return selection
 
 
 def ensure_paddle_runtime(

@@ -132,3 +132,33 @@ def test_install_skills_delegated_flags_skip_paddle_offer(tmp_path, monkeypatch,
             payload = json.loads(out)
             assert payload["kind"] == "delegated"
     assert setup_calls == []
+
+
+def test_install_skills_prints_tip_when_paddle_runtime_is_unimportable(monkeypatch, capsys):
+    monkeypatch.setattr(cli, "install_skills", lambda target, install_root=None: ["Claude skill"])
+    monkeypatch.setattr(cli.platform, "system", lambda: "Linux")
+    monkeypatch.setattr(cli.platform, "machine", lambda: "x86_64")
+    monkeypatch.setattr(cli.sys, "stdin", _FakeTTY())
+
+    setup_calls = []
+    monkeypatch.setattr(cli, "cmd_setup_paddle", lambda args: setup_calls.append(args) or 0)
+    monkeypatch.setattr(
+        "builtins.input",
+        lambda _p: (_ for _ in ()).throw(AssertionError("unexpected prompt")),
+    )
+
+    for finder in (
+        lambda _name: None,
+        lambda _name: (_ for _ in ()).throw(ModuleNotFoundError("No module named 'keyframe'")),
+    ):
+        monkeypatch.setattr(cli.importlib.util, "find_spec", finder)
+        cli.cmd_install_skills(
+            SimpleNamespace(target="all", plan=False, uninstall=False, json=False, install_root=None)
+        )
+        out = capsys.readouterr().out
+        assert (
+            "Tip: run `keyframe setup-paddle` now to prepare Linux Paddle OCR "
+            "before your first video job."
+            in out
+        )
+    assert setup_calls == []
