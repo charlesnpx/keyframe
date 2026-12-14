@@ -64,13 +64,14 @@ Extract key frames and/or a timestamped transcript from a video or audio file.
     frame_000064_4.00s.png
     captions.json
     manifest.json
+  sampling.checkpoint.npz     # Durable Pass 1 sampling checkpoint reused on matching retry
   transcript.raw.json         # Durable raw transcript before speaker assignment
   diarization.json            # Current successful pyannote checkpoint, when run
   transcript.txt              # Speaker-labeled when pyannote labels overlap
   transcript.json             # Includes speaker only on labeled segments
 ```
 
-`transcript.raw.json` remains available if a later independent stage fails.
+`sampling.checkpoint.npz` is reused on retry when the video and Pass 1 settings match, and `transcript.raw.json` remains available if a later independent stage fails.
 
 ## Grounding Rules
 
@@ -80,7 +81,9 @@ Extract key frames and/or a timestamped transcript from a video or audio file.
 
 ## Installation
 
-If `keyframe` is not found: `pipx install --python python3.12 git+ssh://git@github.com/charlesnpx/keyframe.git && keyframe install-skills`
+If `keyframe` is not found: `pipx install --python python3.12 git+ssh://git@github.com/charlesnpx/keyframe.git && keyframe install-skills` (or `uv tool install --python 3.12 git+ssh://git@github.com/charlesnpx/keyframe.git && keyframe install-skills`).
 
 If Linux Paddle setup fails, run `keyframe setup-paddle --force`; use
-`keyframe setup-paddle --json` for machine-readable diagnostics.
+`keyframe setup-paddle --json` for machine-readable diagnostics, or set
+`KEYFRAME_PADDLE_TIMEOUT` / `--timeout <seconds>` to control download timeouts
+(`0` disables the timeout).

@@ -56,7 +56,10 @@ def preflight_frame_runtime(
     if runtime.requires_paddle and (
         paddle_setup is not None or importer is importlib.import_module
     ):
-        from keyframe.paddle_runtime import PaddleSetupError, ensure_paddle_runtime
+        from keyframe.paddle_runtime import (
+            PaddleSetupError,
+            ensure_paddle_runtime,
+        )
 
         try:
             setup = paddle_setup or ensure_paddle_runtime
@@ -75,6 +78,9 @@ def preflight_frame_runtime(
     try:
         importer("keyframe.frames")
         if runtime.requires_paddle:
+            from keyframe.paddle_runtime import configure_paddle_process_env
+
+            configure_paddle_process_env()
             paddleocr = importer("paddleocr")
             constructor = getattr(paddleocr, "PaddleOCR")
             if not callable(constructor):

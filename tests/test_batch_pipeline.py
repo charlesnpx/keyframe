@@ -760,6 +760,9 @@ def test_warm_preloader_gpu_ocr_eviction_mid_pipeline_release_and_oom_shutdown(
             self.runtime_selection = None
             self.propagate_cuda_oom = False
 
+        def predict(self, _image):
+            return []
+
     ocr_loads = 0
 
     def fake_load_ocr(ocr_device="cpu", _runtime=None, *, propagate_cuda_oom=False):
@@ -1150,6 +1153,9 @@ def test_warm_preloader_offloads_before_cuda_batch_video_and_syncs_ocr_device(
             self.runtime_selection = None
             self.propagate_cuda_oom = False
 
+        def predict(self, _image):
+            return []
+
     empty_cache_calls = 0
     cuda_initialized = [False]
 
@@ -1383,3 +1389,187 @@ def test_batch_stage_concurrency_serial_disables_prefetch_overlap(
         "extract-start:v2.mp4",
         "extract-end:v2.mp4",
     ]
+
+
+def test_batch_aborts_on_ocr_preflight_failure_before_prefetch_decodes_video_one(
+    tmp_path,
+    monkeypatch,
+):
+    v1 = _make_media_file(tmp_path, "v1.mp4")
+    out_parent = tmp_path / "batch_out"
+    decode_started = False
+
+    def fail_if_prefetch_runs(*_args, **_kwargs):
+        nonlocal decode_started
+        decode_started = True
+        raise AssertionError("prefetch decode must not start when OCR verification fails")
+
+    class _FailingPreloader:
+        needs_ocr_verification = True
+
+        def __init__(self) -> None:
+            self.shutdown_calls = 0
+
+        def verify_ocr_ready(self) -> bool:
+            raise frames_mod.PaddleOCRRuntimeError("batch OCR preflight failed")
+
+        def shutdown(self) -> None:
+            self.shutdown_calls += 1
+
+    monkeypatch.setattr(
+        frame_preflight,
+        "preflight_frame_runtime",
+        lambda: frame_preflight.FrameRuntimePlatform("Linux", "x86_64"),
+    )
+    monkeypatch.setattr(frame_preflight, "resolve_frame_execution_device", lambda _r: "cpu")
+    monkeypatch.setattr(media_preflight, "probe_media", lambda _p: _video_only_probe())
+
+    failing_preloader = _FailingPreloader()
+    args = cli._parse_batch_args([str(v1), "-o", str(out_parent), "--frames-only"])
+    with pytest.raises(frames_mod.PaddleOCRRuntimeError, match="batch OCR preflight failed"):
+        batch.run_batch(
+            args,
+            videos=args.videos,
+            preloader=failing_preloader,
+            prefetch_decode=fail_if_prefetch_runs,
+            install_signal_handlers=False,
+        )
+    assert decode_started is False
+    assert failing_preloader.shutdown_calls == 1
+
+
+def _write_minimal_sampling_checkpoint(out_dir: Path, video: Path, args) -> None:
+    import numpy as np
+    from keyframe.artifacts import sampling_checkpoint_path
+    from keyframe.pipeline.contracts import FeatureOutput, FrameStore, SampleTable, SamplingOutput
+    from keyframe.pipeline.sampling_checkpoint import write_sampling_checkpoint
+
+    out_dir.mkdir(parents=True, exist_ok=True)
+    write_sampling_checkpoint(
+        sampling_checkpoint_path(out_dir),
+        video_path=video,
+        config=cli._frame_config(args, device="cpu"),
+        sampling=SamplingOutput(
+            frame_store=FrameStore(frames=[]),
+            samples=SampleTable(timestamps=[0.0, 0.5], frame_indices=[0, 15]),
+        ),
+        features=FeatureOutput(
+            dhashes=[1, 2],
+            clip_embeddings=np.zeros((2, 4), dtype=np.float32),
+            frame_metrics=None,
+            source_sharpness=[],
+            pixel_digests=[],
+            frame_sizes=[],
+            sampling_timing={"source": "decoder_presentation_time"},
+            detected_scenes=None,
+        ),
+    )
+
+
+def test_batch_prefetch_skips_decode_when_matching_sampling_checkpoint_exists(
+    tmp_path,
+    monkeypatch,
+):
+    v1 = _make_media_file(tmp_path, "resumed.mp4")
+    v2 = _make_media_file(tmp_path, "fresh.mp4")
+    out_parent = tmp_path / "batch_out"
+    spill_root = tmp_path / "spills"
+
+    args = cli._parse_batch_args(
+        [
+            str(v1),
+            str(v2),
+            "-o",
+            str(out_parent),
+            "--frames-only",
+            "--frame-cache-dir",
+            str(spill_root),
+        ]
+    )
+    _write_minimal_sampling_checkpoint(out_parent / "resumed_extracted", v1, args)
+
+    decoded_videos: list[str] = []
+    seen_predecoded: list[tuple[str, bool]] = []
+
+    def fake_run_decode_phase(video, _video_args, *, frame_device=None, spill_dir=None, cancel_event=None):
+        del frame_device, cancel_event
+        decoded_videos.append(Path(video).name)
+        assert spill_dir is not None
+        return _TrackingDecoded(Path(video), spill_dir)
+
+    def fake_extract_keyframes(video, output_dir, _cfg, **kwargs):
+        seen_predecoded.append((Path(video).name, kwargs.get("predecoded") is not None))
+        return _write_staged_frame_result(Path(output_dir), Path(video).stem)
+
+    monkeypatch.setattr(
+        frame_preflight,
+        "preflight_frame_runtime",
+        lambda: frame_preflight.FrameRuntimePlatform("Darwin", "arm64"),
+    )
+    monkeypatch.setattr(frame_preflight, "resolve_frame_execution_device", lambda _r: "cpu")
+    monkeypatch.setattr(media_preflight, "probe_media", lambda _p: _video_only_probe())
+    monkeypatch.setattr(cli, "_run_decode_phase", fake_run_decode_phase)
+    monkeypatch.setattr("keyframe.pipeline.extract_keyframes", fake_extract_keyframes)
+
+    run_result = batch.run_batch(
+        args,
+        videos=args.videos,
+        preloader=_StubWarmPreloader(),
+        install_signal_handlers=False,
+    )
+
+    assert run_result.exit_code == 0
+    assert decoded_videos == ["fresh.mp4"]
+    assert seen_predecoded == [("resumed.mp4", False), ("fresh.mp4", True)]
+    assert list(spill_root.glob("keyframe-prefetch-*")) == []
+
+
+def test_batch_failed_prefetch_keeps_same_stem_checkpoint_dir_aligned(
+    tmp_path,
+    monkeypatch,
+):
+    dir_a, dir_b = tmp_path / "a", tmp_path / "b"
+    dir_a.mkdir()
+    dir_b.mkdir()
+    v1 = _make_media_file(dir_a, "clip.mp4")
+    v2 = _make_media_file(dir_b, "clip.mp4")
+    out_parent = tmp_path / "batch_out"
+    args = cli._parse_batch_args([str(v1), str(v2), "-o", str(out_parent), "--frames-only"])
+
+    v2_out = out_parent / "clip_extracted"
+    _write_minimal_sampling_checkpoint(v2_out, v2, args)
+    decoded_paths: list[Path] = []
+
+    def fake_prefetch_decode(video, _video_args, *, frame_device, spill_dir, stop_event):
+        del frame_device, spill_dir, stop_event
+        decoded_paths.append(Path(video))
+        if Path(video) == v1.resolve():
+            raise RuntimeError("corrupt first clip")
+        raise AssertionError("v2 should have matched sampling checkpoint in clip_extracted")
+
+    monkeypatch.setattr(
+        frame_preflight,
+        "preflight_frame_runtime",
+        lambda: frame_preflight.FrameRuntimePlatform("Darwin", "arm64"),
+    )
+    monkeypatch.setattr(frame_preflight, "resolve_frame_execution_device", lambda _r: "cpu")
+    monkeypatch.setattr(media_preflight, "probe_media", lambda _p: _video_only_probe())
+    monkeypatch.setattr(
+        "keyframe.pipeline.extract_keyframes",
+        lambda video, output_dir, _cfg, **_kw: _write_staged_frame_result(
+            Path(output_dir), Path(video).stem
+        ),
+    )
+
+    run_result = batch.run_batch(
+        args,
+        videos=args.videos,
+        preloader=_StubWarmPreloader(),
+        prefetch_decode=fake_prefetch_decode,
+        install_signal_handlers=False,
+    )
+
+    assert run_result.exit_code == 1
+    assert [r.status for r in run_result.results] == ["error", "ok"]
+    assert run_result.results[1].output_dir == str(v2_out.resolve())
+    assert decoded_paths == [v1.resolve()]

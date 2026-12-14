@@ -2338,3 +2338,94 @@ def test_faster_whisper_auto_fallback_accounts_for_running_frame_decode_handle(t
     assert cuda_result.transcript.fallback_used is True
     assert fallback_thread_budgets == [8]
     assert cuda_result.critical_path == "max(T, F_cpu) + F_gpu + M + E"
+
+
+@pytest.mark.parametrize("with_checkpoint", [False, True])
+def test_cli_full_pipeline_verifies_ocr_before_decode_and_aborts_on_failure(
+    tmp_path,
+    monkeypatch,
+    with_checkpoint,
+):
+    from keyframe import cli, frames as frames_mod, full_pipeline
+
+    orchestrator_called = False
+    decode_called = False
+
+    def fail_if_orchestrator_runs(*_args, **_kwargs):
+        nonlocal orchestrator_called
+        orchestrator_called = True
+        raise AssertionError("run_supervised_full_pipeline must not start when OCR fails")
+
+    def fail_if_decode_runs(*_args, **_kwargs):
+        nonlocal decode_called
+        decode_called = True
+        raise AssertionError("Pass 1 decode must not start when OCR fails")
+
+    class _BrokenEngine:
+        device = "cpu"
+        runtime_selection = None
+
+        def predict(self, _image):
+            raise frames_mod.PaddleOCRRuntimeError("broken oneDNN in full pipeline")
+
+    monkeypatch.setattr(frames_mod, "_is_macos", lambda: False)
+    monkeypatch.setattr(
+        frames_mod,
+        "_load_ocr_engine",
+        lambda *_a, **_kw: _BrokenEngine(),
+    )
+    monkeypatch.setattr(
+        full_pipeline,
+        "run_supervised_full_pipeline",
+        fail_if_orchestrator_runs,
+    )
+    monkeypatch.setattr(cli, "_run_decode_phase", fail_if_decode_runs)
+
+    preflight = _preflight(
+        runtime=LINUX,
+        backend="faster-whisper",
+        transcription_device="cuda",
+        diarization_device=None,
+        speaker_detection=False,
+    )
+    args = SimpleNamespace(
+        sample_interval=0.5,
+        pass1_clusters=8,
+        similarity_threshold=0.85,
+        stage_concurrency="auto",
+        _ocr_device="cpu",
+        _paddle_runtime=SimpleNamespace(status="cpu", ocr_device="cpu"),
+    )
+    video = tmp_path / "recording.mp4"
+    out_dir = tmp_path / "out"
+    if with_checkpoint:
+        import numpy as np
+        from keyframe.artifacts import sampling_checkpoint_path
+        from keyframe.pipeline.contracts import FeatureOutput, FrameStore, SampleTable, SamplingOutput
+        from keyframe.pipeline.sampling_checkpoint import write_sampling_checkpoint
+
+        video.write_bytes(b"checkpointed-video")
+        write_sampling_checkpoint(
+            sampling_checkpoint_path(out_dir),
+            video_path=video,
+            config=cli._frame_config(args, device="cuda"),
+            sampling=SamplingOutput(
+                frame_store=FrameStore(frames=[]),
+                samples=SampleTable(timestamps=[0.0, 0.5], frame_indices=[0, 15]),
+            ),
+            features=FeatureOutput(
+                dhashes=[1, 2],
+                clip_embeddings=np.zeros((2, 4), dtype=np.float32),
+                frame_metrics=None,
+                source_sharpness=[],
+                pixel_digests=[],
+                frame_sizes=[],
+                sampling_timing={"source": "decoder_presentation_time"},
+                detected_scenes=None,
+            ),
+        )
+
+    with pytest.raises(frames_mod.PaddleOCRRuntimeError, match="broken oneDNN in full pipeline"):
+        cli._run_full_pipeline(video, out_dir, args, preflight, object())
+    assert orchestrator_called is False
+    assert decode_called is False

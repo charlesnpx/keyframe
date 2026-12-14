@@ -1344,6 +1344,11 @@ def extract_keyframes(
 ) -> KeyframeExtractionResult:
     """Run the shared key-frame extraction pipeline and write frame artifacts."""
     from keyframe.frames import ModelPreloader, _empty_device_cache
+    from keyframe.pipeline.sampling_checkpoint import (
+        resolve_sampling_checkpoint_path,
+        try_load_sampling_checkpoint,
+        write_sampling_checkpoint,
+    )
 
     cfg = config or KeyframeExtractionConfig()
     video_path = Path(video_path)
@@ -1383,13 +1388,84 @@ def extract_keyframes(
     frame_cache = None
 
     try:
-        sampling, features = StreamingAnalysisStage(
-            preloader,
-            device,
-            spill_dir=effective_spill_dir,
-            gpu_scheduler=gpu_scheduler,
-            predecoded=predecoded,
-        ).run(video_path, ctx)
+        verify_ocr = getattr(preloader, "verify_ocr_ready", None)
+        needs_ocr_verify = getattr(preloader, "needs_ocr_verification", True)
+        if callable(verify_ocr) and needs_ocr_verify:
+            t_ocr_preflight = time.monotonic()
+            ocr_device = str(getattr(preloader, "ocr_device", "cpu") or "cpu")
+            if gpu_scheduler is not None and ocr_device.startswith("gpu:"):
+                from keyframe.stage_scheduler import frame_phase_demand
+
+                ran_ocr_preflight = gpu_scheduler.run_phase(
+                    frame_phase_demand("frames.rescue_ocr", device=ocr_device),
+                    lambda lease: verify_ocr(
+                        propagate_cuda_oom=bool(
+                            getattr(lease, "coscheduled_at_launch", False)
+                        )
+                    ),
+                    cleanup_on_oom=lambda: (
+                        preloader.shutdown(),
+                        gc.collect(),
+                        _empty_device_cache(device),
+                    ),
+                )
+            else:
+                ran_ocr_preflight = verify_ocr()
+            if ran_ocr_preflight:
+                stage_timings["ocr_preflight"] = round(
+                    time.monotonic() - t_ocr_preflight, 3
+                )
+
+        checkpoint_path = resolve_sampling_checkpoint_path(
+            output_dir,
+            report_output_dir=report_output_dir,
+        )
+        t_checkpoint = time.monotonic()
+        loaded = try_load_sampling_checkpoint(
+            checkpoint_path,
+            video_path=video_path,
+            config=cfg,
+        )
+        if loaded is not None:
+            sampling, features = loaded
+            stage_timings["sampling_checkpoint_load"] = round(
+                time.monotonic() - t_checkpoint, 3
+            )
+            if predecoded is not None and hasattr(predecoded, "cleanup"):
+                predecoded.cleanup()
+            if sampling.samples.sample_count < 4:
+                print("Too few frames.", file=sys.stderr)
+                sys.exit(1)
+            print(
+                f"\n-- Resuming Pass 1 from sampling checkpoint: {checkpoint_path} "
+                f"({sampling.samples.sample_count} samples) --"
+            )
+            ctx.trace.exit("sampling", sampling)
+            ctx.trace.exit("features.dhash", {"dhash_count": len(features.dhashes)})
+            ctx.trace.exit("features.clip", features)
+        else:
+            sampling, features = StreamingAnalysisStage(
+                preloader,
+                device,
+                spill_dir=effective_spill_dir,
+                gpu_scheduler=gpu_scheduler,
+                predecoded=predecoded,
+            ).run(video_path, ctx)
+            try:
+                saved_checkpoint = write_sampling_checkpoint(
+                    checkpoint_path,
+                    video_path=video_path,
+                    config=cfg,
+                    sampling=sampling,
+                    features=features,
+                )
+            except OSError as exc:
+                print(
+                    f"Warning: could not save sampling checkpoint {checkpoint_path}: {exc}",
+                    file=sys.stderr,
+                )
+            else:
+                print(f"  Saved sampling checkpoint: {saved_checkpoint}")
 
         t_scene = time.monotonic()
         temporal = TemporalStage().run(video_path, sampling, features, ctx)

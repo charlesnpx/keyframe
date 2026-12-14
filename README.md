@@ -14,6 +14,11 @@ pipx install --python python3.12 git+https://github.com/charlesnpx/keyframe.git
 # or from local checkout
 pipx install --python python3.12 --force .
 
+# or via uv tool with Python 3.12
+uv tool install --python 3.12 git+ssh://git@github.com/charlesnpx/keyframe.git
+uv tool install --python 3.12 git+https://github.com/charlesnpx/keyframe.git
+uv tool install --python 3.12 --force .
+
 # install Claude Code / Codex skills
 keyframe install-skills
 keyframe install-skills --install --target all --json --install-root /tmp/keyframe-skill-stage
@@ -74,15 +79,32 @@ run does not wait on online model resolution.
 On Linux x86-64, the first frame-capable run probes `nvidia-smi` and Torch in
 bounded child processes, respects `CUDA_VISIBLE_DEVICES`, and selects the
 highest compatible official Paddle wheel (`cu130`, `cu129`, `cu126`, or
-`cu118`). The wheel is downloaded before an existing Paddle distribution is
-removed, then verified with a real tensor allocation. If GPU setup fails,
-Keyframe restores and verifies `paddlepaddle==3.3.1` on CPU and records the
-failure so ordinary runs do not repeatedly retry it. Retry manually with:
+`cu118`). Keyframe bundles `uv` as a Linux x86-64 dependency so `pipx` and
+`uv tool` installs can set up the Paddle runtime without `pip` or `ensurepip`.
+Downloads are cached in a per-flavor `uv` cache under
+`$XDG_CACHE_HOME/keyframe/uv/<flavor>/` (default
+`~/.cache/keyframe/uv/<flavor>/`) for offline reuse, and installed into an
+isolated target directory under
+`$XDG_DATA_HOME/keyframe/paddle/<py-abi>/<version>-<flavor>/` (default
+`~/.local/share/keyframe/paddle/...`) appended after `site-packages` on
+`sys.path` so venv packages such as `torch` and `nvidia-nccl-cu12` are never
+mutated and the runtime survives `pipx reinstall`. Verification imports `torch`
+and `paddle` in the same process before accepting the runtime. If GPU setup
+fails, Keyframe removes the failed GPU target directory, falls back to verified
+`paddlepaddle==3.3.1` on CPU, and records the failure so ordinary runs do not
+repeatedly retry it. On Linux x86-64, `keyframe install-skills` also offers to
+run `keyframe setup-paddle` right away. Retry manually with:
 
 ```bash
 keyframe setup-paddle --force
 keyframe setup-paddle --json
+keyframe setup-paddle --timeout 1800
 ```
+
+Paddle runtime download and install commands have no timeout by default and
+stream download progress visibly (routed to `stderr` so `--json` output stays
+valid). Set `KEYFRAME_PADDLE_TIMEOUT` (seconds; `0` disables the timeout) or
+pass `--timeout <seconds>` to override it.
 
 Selection state is written atomically to
 `$XDG_STATE_HOME/keyframe/paddle-runtime.json`, or
@@ -187,7 +209,7 @@ $keyframe ~/Downloads/meeting-recording.mp4
 | `keyframe extract <file>` | Same as above (explicit subcommand) |
 | `keyframe batch <file ...>` | Process multiple files with warm models and depth-1 prefetch |
 | `keyframe batch --from-stdin` | Read newline-delimited paths from stdin and emit JSON-lines status |
-| `keyframe setup-paddle [--force] [--json]` | Report, install, or repair the Linux Paddle runtime |
+| `keyframe setup-paddle [--force] [--json] [--timeout <seconds>]` | Report, install, or repair the Linux Paddle runtime |
 | `keyframe install-skills` | Install Claude Code and Codex skills |
 
 ## Flags
@@ -297,17 +319,19 @@ output_dir/
     ...
     captions.json           # Florence-2 captions + merge metadata
     manifest.json           # Deterministic frame triage index
+  sampling.checkpoint.npz   # Durable Pass 1 sampling checkpoint for retry reuse
   transcript.raw.json       # Full-precision start/end/text checkpoint
   diarization.json          # Full-precision start/end/speaker checkpoint, when run
   transcript.txt            # Timestamped transcript, speaker-labeled when available
   transcript.json           # Machine-readable transcript, includes speaker when available
 ```
 
-`transcript.raw.json` is durable once transcription succeeds.
-`diarization.json` is published only for the current successful speaker-detection
-run. In full extraction, frames, captions, and the manifest are staged as one
-generation and replace the public `frames/` directory only after validation and
-transcript-window enrichment complete.
+`sampling.checkpoint.npz` is a durable Pass 1 sampling checkpoint reused on retry
+when the video and Pass 1 settings match. `transcript.raw.json` is durable once
+transcription succeeds. `diarization.json` is published only for the current
+successful speaker-detection run. In full extraction, frames, captions, and the
+manifest are staged as one generation and replace the public `frames/` directory
+only after validation and transcript-window enrichment complete.
 
 ## Tips
 

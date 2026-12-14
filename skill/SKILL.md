@@ -78,6 +78,7 @@ Extract key frames and/or a timestamped transcript from a video or audio file.
     ...
     captions.json              # Florence-2 captions + merge metadata
     manifest.json              # Deterministic frame triage index
+  sampling.checkpoint.npz      # Durable Pass 1 sampling checkpoint reused on matching retry
   transcript.raw.json          # Durable raw transcript before speaker assignment
   diarization.json             # Current successful pyannote checkpoint, when run
   transcript.txt               # Timestamped transcript, speaker-labeled when available
@@ -103,8 +104,10 @@ Extract key frames and/or a timestamped transcript from a video or audio file.
 
 ## Error handling
 
-- If `keyframe` is not found, tell the user to install it with Python 3.12: `pipx install --python python3.12 git+ssh://git@github.com/charlesnpx/keyframe.git && keyframe install-skills`
+- If `keyframe` is not found, tell the user to install it with Python 3.12 using `pipx` (`pipx install --python python3.12 git+ssh://git@github.com/charlesnpx/keyframe.git && keyframe install-skills`) or `uv tool` (`uv tool install --python 3.12 git+ssh://git@github.com/charlesnpx/keyframe.git && keyframe install-skills`)
 - If models fail to download (SSL errors), suggest: `/Applications/Python\ 3.12/Install\ Certificates.command`
 - If ffmpeg is missing (Whisper needs it), suggest: `brew install ffmpeg`
 - If Linux Paddle setup fails, run `keyframe setup-paddle --force`; use
-  `keyframe setup-paddle --json` when machine-readable diagnostics are useful.
+  `keyframe setup-paddle --json` when machine-readable diagnostics are useful,
+  or set `KEYFRAME_PADDLE_TIMEOUT` / `--timeout <seconds>` to control download
+  timeouts (`0` disables the timeout).

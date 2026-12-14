@@ -18,6 +18,7 @@ import hashlib
 import json
 import math
 import os
+import platform
 import shutil
 import sys
 import time
@@ -119,6 +120,28 @@ def install_skills(target: str = "all", *, json_mode: bool = False, install_root
     return installed
 
 
+def _offer_paddle_setup() -> None:
+    if platform.system() != "Linux" or platform.machine().lower() != "x86_64":
+        return
+    is_tty = bool(getattr(sys.stdin, "isatty", lambda: False)())
+    if is_tty:
+        try:
+            answer = input(
+                "Run `keyframe setup-paddle` now to prepare Linux Paddle OCR? [y/N] "
+            )
+        except (EOFError, KeyboardInterrupt):
+            return
+        if answer.strip().lower() in {"y", "yes"}:
+            cmd_setup_paddle(
+                argparse.Namespace(force=False, json=False, timeout=None)
+            )
+    else:
+        print(
+            "Tip: run `keyframe setup-paddle` to prepare the Linux Paddle OCR "
+            "runtime before your first video job."
+        )
+
+
 def cmd_install_skills(args):
     target = getattr(args, "target", "all") if args is not None else "all"
     operation = "install"
@@ -127,12 +150,13 @@ def cmd_install_skills(args):
     elif getattr(args, "uninstall", False):
         operation = "uninstall"
     json_mode = bool(getattr(args, "json", False))
+    install_root = getattr(args, "install_root", None)
     if operation != "install" or json_mode:
         result = delegated_result(
             operation,
             target,
             perform=operation != "plan",
-            install_root=getattr(args, "install_root", None),
+            install_root=install_root,
         )
         if json_mode:
             print(json.dumps(result, indent=2))
@@ -143,13 +167,16 @@ def cmd_install_skills(args):
                     print(f"  {f['path']}")
         return
 
-    installed = install_skills(target, install_root=getattr(args, "install_root", None))
+    installed = install_skills(target, install_root=install_root)
     if installed:
         for msg in installed:
             print(f"  ✓ {msg}")
     else:
         print("  No supported CLIs found (claude, codex).")
         print("  Install Claude Code or Codex CLI first.")
+
+    if not install_root:
+        _offer_paddle_setup()
 
 
 def _resolve_out_dir(video: Path, output: str | None) -> Path:
@@ -367,6 +394,29 @@ def _run_frame_generation(
     return StagedFrameGeneration.from_extraction(session, result)
 
 
+def _has_matching_sampling_checkpoint(
+    out_dir: Path,
+    video: Path,
+    args: argparse.Namespace,
+    *,
+    frame_device: str | None,
+) -> bool:
+    from keyframe.artifacts import sampling_checkpoint_path
+
+    checkpoint_file = sampling_checkpoint_path(out_dir)
+    if not checkpoint_file.is_file():
+        return False
+    from keyframe.pipeline.sampling_checkpoint import (
+        has_matching_sampling_checkpoint,
+    )
+
+    return has_matching_sampling_checkpoint(
+        checkpoint_file,
+        video_path=video,
+        config=_frame_config(args, device=frame_device),
+    )
+
+
 def _run_full_pipeline(
     video: Path,
     out_dir: Path,
@@ -391,6 +441,34 @@ def _run_full_pipeline(
     )
     gpu_scheduler = GpuScheduler(stage_concurrency)
 
+    checkpoint_ready = (
+        _has_matching_sampling_checkpoint(
+            out_dir,
+            video,
+            args,
+            frame_device=frame_device,
+        )
+        if predecoded is None
+        else False
+    )
+
+    will_decode = predecoded is None and not checkpoint_ready
+    active_preloader = preloader
+    owns_preloader = False
+    if active_preloader is None:
+        paddle_runtime = getattr(args, "_paddle_runtime", None)
+        if paddle_runtime is not None:
+            from keyframe.frames import ModelPreloader
+
+            active_preloader = ModelPreloader(
+                device=frame_device,
+                need_florence=True,
+                need_ocr=True,
+                ocr_device=getattr(args, "_ocr_device", None) or "cpu",
+                paddle_runtime=paddle_runtime,
+            )
+            owns_preloader = True
+
     def frame_decode_runner(cancel_event=None):
         if supervisor.staging is None:
             raise RuntimeError("frame decode session did not initialize staging paths")
@@ -414,8 +492,8 @@ def _run_full_pipeline(
             frame_kwargs["predecoded"] = effective_predecoded
         if gpu_scheduler is not None:
             frame_kwargs["gpu_scheduler"] = gpu_scheduler
-        if preloader is not None:
-            frame_kwargs["preloader"] = preloader
+        if active_preloader is not None:
+            frame_kwargs["preloader"] = active_preloader
         return _run_frame_generation(
             video,
             out_dir,
@@ -424,21 +502,38 @@ def _run_full_pipeline(
             **frame_kwargs,
         )
 
-    pipeline_kwargs = {
-        "supervisor": supervisor,
-        "frame_device": frame_device,
-        "frame_runner": frame_runner,
-        "frame_decode_runner": None if predecoded is not None else frame_decode_runner,
-        "gpu_scheduler": gpu_scheduler,
-    }
-    if hasattr(args, "_ocr_device"):
-        pipeline_kwargs["ocr_device"] = getattr(args, "_ocr_device")
-    return run_supervised_full_pipeline(
-        video,
-        out_dir,
-        preflight,
-        **pipeline_kwargs,
-    )
+    try:
+        if owns_preloader and active_preloader is not None:
+            active_preloader.verify_ocr_ready()
+            live_ocr_device = getattr(active_preloader, "ocr_device", None)
+            if isinstance(live_ocr_device, str) and live_ocr_device:
+                setattr(args, "_ocr_device", live_ocr_device)
+            live_paddle_runtime = getattr(active_preloader, "paddle_runtime", None)
+            if live_paddle_runtime is not None:
+                setattr(args, "_paddle_runtime", live_paddle_runtime)
+
+        pipeline_kwargs = {
+            "supervisor": supervisor,
+            "frame_device": frame_device,
+            "frame_runner": frame_runner,
+            "frame_decode_runner": (
+                frame_decode_runner if will_decode else None
+            ),
+            "gpu_scheduler": gpu_scheduler,
+        }
+        if owns_preloader and active_preloader is not None:
+            pipeline_kwargs["ocr_device"] = active_preloader.ocr_device
+        elif hasattr(args, "_ocr_device"):
+            pipeline_kwargs["ocr_device"] = getattr(args, "_ocr_device")
+        return run_supervised_full_pipeline(
+            video,
+            out_dir,
+            preflight,
+            **pipeline_kwargs,
+        )
+    finally:
+        if owns_preloader and active_preloader is not None:
+            active_preloader.shutdown()
 
 
 def _frame_session(out_dir: Path, *, with_transcript: bool):
@@ -663,6 +758,16 @@ def _positive_float_arg(value: str) -> float:
     return parsed
 
 
+def _non_negative_float_arg(value: str) -> float:
+    try:
+        parsed = float(value)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError("must be a finite non-negative number") from exc
+    if not math.isfinite(parsed) or parsed < 0:
+        raise argparse.ArgumentTypeError("must be a finite non-negative number")
+    return parsed
+
+
 def _positive_int_arg(value: str) -> int:
     try:
         parsed = int(value)
@@ -678,6 +783,30 @@ def _probability_arg(value: str) -> float:
     if parsed > 1:
         raise argparse.ArgumentTypeError("must be between 0 and 1")
     return parsed
+
+
+def _build_setup_paddle_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(prog="keyframe setup-paddle")
+    parser.add_argument(
+        "--force",
+        action="store_true",
+        help="Retry GPU detection and setup after a recorded failure",
+    )
+    parser.add_argument(
+        "--json",
+        action="store_true",
+        help="Emit the Paddle runtime selection as JSON",
+    )
+    parser.add_argument(
+        "--timeout",
+        type=_non_negative_float_arg,
+        default=None,
+        help=(
+            "Timeout in seconds for Paddle runtime download/install commands "
+            "(0 disables the timeout; overrides KEYFRAME_PADDLE_TIMEOUT)"
+        ),
+    )
+    return parser
 
 
 def cmd_setup_paddle(args) -> int:
@@ -696,7 +825,10 @@ def cmd_setup_paddle(args) -> int:
         else (lambda message: print(f"Paddle setup: {message}", flush=True))
     )
     try:
-        result = PaddleRuntimeManager(progress=progress).ensure(
+        result = PaddleRuntimeManager(
+            progress=progress,
+            download_timeout=getattr(args, "timeout", None),
+        ).ensure(
             force=bool(getattr(args, "force", False)),
             verify_cached=True,
         )
@@ -725,6 +857,8 @@ def cmd_setup_paddle(args) -> int:
         print(f"  Distribution: {distribution}")
         print(f"  OCR device: {result.ocr_device or 'not applicable'}")
         print(f"  CUDA flavor: {result.cuda_flavor or 'none'}")
+        if result.runtime_dir:
+            print(f"  Runtime dir: {result.runtime_dir}")
         print(f"  Changed: {'yes' if result.changed else 'no'}")
         print(f"  Reason: {result.reason}")
         if exit_code:
@@ -754,18 +888,7 @@ def main():
         return
 
     if len(sys.argv) > 1 and sys.argv[1] == "setup-paddle":
-        parser = argparse.ArgumentParser(prog="keyframe setup-paddle")
-        parser.add_argument(
-            "--force",
-            action="store_true",
-            help="Retry GPU detection and setup after a recorded failure",
-        )
-        parser.add_argument(
-            "--json",
-            action="store_true",
-            help="Emit the Paddle runtime selection as JSON",
-        )
-        code = cmd_setup_paddle(parser.parse_args(sys.argv[2:]))
+        code = cmd_setup_paddle(_build_setup_paddle_parser().parse_args(sys.argv[2:]))
         if code:
             raise SystemExit(code)
         return
