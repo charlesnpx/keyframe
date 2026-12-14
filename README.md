@@ -14,6 +14,11 @@ pipx install --python python3.12 git+https://github.com/charlesnpx/keyframe.git
 # or from local checkout
 pipx install --python python3.12 --force .
 
+# or via uv tool with Python 3.12
+uv tool install --python 3.12 git+ssh://git@github.com/charlesnpx/keyframe.git
+uv tool install --python 3.12 git+https://github.com/charlesnpx/keyframe.git
+uv tool install --python 3.12 --force .
+
 # install Claude Code / Codex skills
 keyframe install-skills
 keyframe install-skills --install --target all --json --install-root /tmp/keyframe-skill-stage
@@ -74,10 +79,14 @@ run does not wait on online model resolution.
 On Linux x86-64, the first frame-capable run probes `nvidia-smi` and Torch in
 bounded child processes, respects `CUDA_VISIBLE_DEVICES`, and selects the
 highest compatible official Paddle wheel (`cu130`, `cu129`, `cu126`, or
-`cu118`). Wheels are cached under `$XDG_CACHE_HOME/keyframe/paddle/<flavor>/`
-(default `~/.cache/keyframe/paddle/<flavor>/`) and installed into an isolated
-target directory under `$XDG_DATA_HOME/keyframe/paddle/<py-abi>/<version>-<flavor>/`
-(default `~/.local/share/keyframe/paddle/...`) appended after `site-packages` on
+`cu118`). Keyframe bundles `uv` as a Linux x86-64 dependency so `pipx` and
+`uv tool` installs can set up the Paddle runtime without `pip` or `ensurepip`.
+Downloads are cached in a per-flavor `uv` cache under
+`$XDG_CACHE_HOME/keyframe/uv/<flavor>/` (default
+`~/.cache/keyframe/uv/<flavor>/`) for offline reuse, and installed into an
+isolated target directory under
+`$XDG_DATA_HOME/keyframe/paddle/<py-abi>/<version>-<flavor>/` (default
+`~/.local/share/keyframe/paddle/...`) appended after `site-packages` on
 `sys.path` so venv packages such as `torch` and `nvidia-nccl-cu12` are never
 mutated and the runtime survives `pipx reinstall`. Verification imports `torch`
 and `paddle` in the same process before accepting the runtime. If GPU setup
@@ -92,10 +101,10 @@ keyframe setup-paddle --json
 keyframe setup-paddle --timeout 1800
 ```
 
-Paddle pip download and install commands have no timeout by default and stream
-download progress visibly (routed to `stderr` so `--json` output stays valid).
-Set `KEYFRAME_PADDLE_TIMEOUT` (seconds; `0` disables the timeout) or pass
-`--timeout <seconds>` to override it.
+Paddle runtime download and install commands have no timeout by default and
+stream download progress visibly (routed to `stderr` so `--json` output stays
+valid). Set `KEYFRAME_PADDLE_TIMEOUT` (seconds; `0` disables the timeout) or
+pass `--timeout <seconds>` to override it.
 
 Selection state is written atomically to
 `$XDG_STATE_HOME/keyframe/paddle-runtime.json`, or
