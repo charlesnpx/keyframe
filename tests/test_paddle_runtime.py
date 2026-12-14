@@ -44,8 +44,16 @@ from keyframe.stage_scheduler import GIB, RuntimeResources, StageScheduler, diar
 def _isolate_paddle_home_and_sys_path(tmp_path, monkeypatch):
     original_sys_path = list(sys.path)
     monkeypatch.setattr(Path, "home", lambda: tmp_path / "home")
+    monkeypatch.setitem(sys.modules, "uv", None)
     yield
     sys.path[:] = original_sys_path
+
+
+def _make_executable(path: Path) -> Path:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    path.chmod(0o755)
+    return path
 
 
 def _write_fake_dist_info(target_dir: Path, distribution: str, version: str = PADDLE_VERSION) -> None:
@@ -82,6 +90,7 @@ class FakePaddleEnvironment:
         fail_install=None,
         fail_install_once=None,
         fail_offline=None,
+        fail_uninstall=False,
         fail_verify=None,
         uv_available=True,
         timeout_install=None,
@@ -92,6 +101,7 @@ class FakePaddleEnvironment:
         self.fail_install = fail_install
         self.fail_install_once = fail_install_once
         self.fail_offline = fail_offline
+        self.fail_uninstall = fail_uninstall
         self.fail_verify = fail_verify
         self.uv_available = uv_available
         self.timeout_install = timeout_install
@@ -114,6 +124,10 @@ class FakePaddleEnvironment:
                 )
             return subprocess.CompletedProcess(command, 0, "uv 0.13.15", "")
         if len(command) >= 3 and command[1:3] == ("pip", "uninstall"):
+            if self.fail_uninstall:
+                return subprocess.CompletedProcess(
+                    command, 1, "", "uv pip uninstall failed"
+                )
             idx = command.index("--python")
             for dist in command[idx + 2 :]:
                 self.installed.pop(dist, None)
@@ -191,13 +205,14 @@ def _manager(
     progress=None,
     python_abi=None,
     python_executable="python-test",
-    uv_executable="uv-test",
 ):
     merged_env = {
         "XDG_CACHE_HOME": str(tmp_path / "cache"),
         "XDG_DATA_HOME": str(tmp_path / "data"),
     }
-    if environ is not None:
+    if environ is None and python_executable == "python-test":
+        merged_env["PATH"] = str(_make_executable(tmp_path / "uv-bin" / "uv").parent)
+    elif environ is not None:
         merged_env.update(environ)
     return PaddleRuntimeManager(
         state_path=tmp_path / "state" / "paddle-runtime.json",
@@ -209,7 +224,6 @@ def _manager(
         gpu_probe=lambda: probe or NvidiaProbe(reason="no visible NVIDIA GPU"),
         progress=progress,
         python_executable=python_executable,
-        uv_executable=uv_executable,
         environ=merged_env,
         download_timeout=download_timeout,
     )
@@ -342,12 +356,13 @@ def test_fresh_gpu_install_downloads_to_cache_installs_isolated_target_and_persi
     assert environment.installed == {}
     assert _distributions_in_dir(expected_target) == {"paddlepaddle-gpu": PADDLE_VERSION}
     assert not any("uninstall" in command for command in environment.commands)
-    assert environment.commands[0] == ("uv-test", "--version")
+    expected_uv = str(tmp_path / "uv-bin" / "uv")
+    assert environment.commands[0] == (expected_uv, "--version")
     install_cmds = [cmd for cmd in environment.commands if cmd[1:3] == ("pip", "install")]
     assert len(install_cmds) == 1
     install_cmd = install_cmds[0]
     assert "--offline" not in install_cmd
-    assert install_cmd[:5] == ("uv-test", "pip", "install", "--no-config", "--no-python-downloads")
+    assert install_cmd[:5] == (expected_uv, "pip", "install", "--no-config", "--no-python-downloads")
     assert install_cmd[install_cmd.index("--python") + 1] == "python-test"
     assert Path(install_cmd[install_cmd.index("--cache-dir") + 1]) == expected_cache
     assert install_cmd[install_cmd.index("--default-index") + 1] == PADDLE_INDEXES["cu130"]
@@ -373,8 +388,9 @@ def test_existing_cpu_migrates_to_isolated_gpu_without_mutating_venv(tmp_path):
     ]
     assert install_specs == [f"paddlepaddle-gpu=={PADDLE_VERSION}"]
     uninstall_cmds = [command for command in environment.commands if "uninstall" in command]
+    expected_uv = str(tmp_path / "uv-bin" / "uv")
     assert uninstall_cmds == [
-        ("uv-test", "pip", "uninstall", "--no-config", "--python", "python-test", "paddlepaddle")
+        (expected_uv, "pip", "uninstall", "--no-config", "--python", "python-test", "paddlepaddle")
     ]
     uninstall_idx = environment.commands.index(uninstall_cmds[0])
     verify_idx = next(
@@ -410,7 +426,7 @@ def test_recorded_valid_gpu_is_verified_without_package_changes(tmp_path):
 
     assert result.status == "gpu"
     assert not result.changed
-    assert not any(cmd[0] == "uv-test" for cmd in environment.commands)
+    assert not any(Path(cmd[0]).name == "uv" for cmd in environment.commands)
 
 
 def test_conflicting_distributions_yield_clean_isolated_gpu_target(tmp_path):
@@ -432,9 +448,10 @@ def test_conflicting_distributions_yield_clean_isolated_gpu_target(tmp_path):
     }
     assert environment.installed == venv_non_paddle
     uninstall_cmds = [cmd for cmd in environment.commands if "uninstall" in cmd]
+    expected_uv = str(tmp_path / "uv-bin" / "uv")
     assert uninstall_cmds == [
         (
-            "uv-test",
+            expected_uv,
             "pip",
             "uninstall",
             "--no-config",
@@ -538,6 +555,7 @@ def test_failure_record_suppresses_probe_until_force(tmp_path):
     )
     path.write_text(json.dumps(payload))
     calls = []
+    uv_env = {"PATH": str(_make_executable(tmp_path / "uv-bin" / "uv").parent)}
     suppressed = PaddleRuntimeManager(
         state_path=path,
         system="Linux",
@@ -546,7 +564,7 @@ def test_failure_record_suppresses_probe_until_force(tmp_path):
         distribution_version=environment.distribution_version,
         gpu_probe=lambda: calls.append("probe") or _gpu_probe(),
         python_executable="python-test",
-        uv_executable="uv-test",
+        environ=uv_env,
     ).ensure()
 
     assert suppressed.status == "cpu"
@@ -560,7 +578,7 @@ def test_failure_record_suppresses_probe_until_force(tmp_path):
         distribution_version=environment.distribution_version,
         gpu_probe=lambda: calls.append("probe") or _gpu_probe(),
         python_executable="python-test",
-        uv_executable="uv-test",
+        environ=uv_env,
     ).ensure(force=True)
     assert forced.status == "gpu"
     assert calls == ["probe"]
@@ -793,8 +811,7 @@ def test_cached_gpu_fingerprint_skips_verify_subprocess_on_extraction(tmp_path):
         distribution_version=env.distribution_version,
         progress=progress_messages.append,
         python_executable="python-test",
-        uv_executable="uv-test",
-        environ={},
+        environ={"PATH": str(_make_executable(tmp_path / "uv-bin" / "uv").parent)},
     )
 
     first = manager.ensure(force=False, verify_cached=True)
@@ -898,6 +915,7 @@ def test_fingerprint_mismatch_triggers_reverification(
         initial_executable = "python-test"
         second_executable = "python-test"
 
+    uv_env = {"PATH": str(_make_executable(tmp_path / "uv-bin" / "uv").parent)}
     initial = PaddleRuntimeManager(
         state_path=state_path,
         system="Linux",
@@ -905,8 +923,7 @@ def test_fingerprint_mismatch_triggers_reverification(
         runner=env,
         distribution_version=env.distribution_version,
         python_executable=initial_executable,
-        uv_executable="uv-test",
-        environ={},
+        environ=uv_env,
     ).ensure(force=False, verify_cached=True)
     assert initial.status == "gpu"
     assert initial.runtime_fingerprint is not None
@@ -920,8 +937,7 @@ def test_fingerprint_mismatch_triggers_reverification(
         runner=env,
         distribution_version=env.distribution_version,
         python_executable=second_executable,
-        uv_executable="uv-test",
-        environ=new_environ,
+        environ={**uv_env, **new_environ},
     ).ensure(force=False, verify_cached=False)
 
     assert reverified.status == "gpu", change_kind
@@ -989,8 +1005,7 @@ def test_probe_nvidia_omits_uuid_and_fails_closed_on_multigpu_order_mismatch(tmp
         runner=env,
         distribution_version=env.distribution_version,
         python_executable="python-test",
-        uv_executable="uv-test",
-        environ={},
+        environ={"PATH": str(_make_executable(tmp_path / "uv-bin" / "uv").parent)},
     )
     first = manager.ensure(force=False, verify_cached=True)
     assert first.status == "gpu"
@@ -1005,6 +1020,7 @@ def test_probe_nvidia_omits_uuid_and_fails_closed_on_multigpu_order_mismatch(tmp
 def test_rocm_never_uses_cached_gpu_fast_path(tmp_path):
     env = _LiveNvidiaEnvironment({"paddlepaddle-gpu": PADDLE_VERSION})
     state_path = tmp_path / "state" / "paddle-runtime.json"
+    uv_env = {"PATH": str(_make_executable(tmp_path / "uv-bin" / "uv").parent)}
     initial = PaddleRuntimeManager(
         state_path=state_path,
         system="Linux",
@@ -1012,8 +1028,7 @@ def test_rocm_never_uses_cached_gpu_fast_path(tmp_path):
         runner=env,
         distribution_version=env.distribution_version,
         python_executable="python-test",
-        uv_executable="uv-test",
-        environ={},
+        environ=uv_env,
     ).ensure(force=False, verify_cached=True)
     assert initial.status == "gpu"
     assert initial.runtime_fingerprint is not None
@@ -1029,22 +1044,14 @@ def test_rocm_never_uses_cached_gpu_fast_path(tmp_path):
         runner=env,
         distribution_version=env.distribution_version,
         python_executable="python-test",
-        uv_executable="uv-test",
-        environ={},
+        environ=uv_env,
     ).ensure(force=False, verify_cached=False)
     assert rocm_result.status == "cpu"
     assert "ROCm" in rocm_result.reason
     assert any(len(cmd) > 2 and "torch.cuda.is_available" in cmd[2] for cmd in env.commands)
 
 
-def _make_executable(path: Path) -> Path:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
-    path.chmod(0o755)
-    return path
-
-
-def test_uv_resolution_order_explicit_sibling_package_and_path(tmp_path, monkeypatch):
+def test_uv_resolution_order_sibling_package_and_path(tmp_path, monkeypatch):
     sibling_uv = _make_executable(tmp_path / "venv" / "bin" / "uv")
     pkg_uv = _make_executable(tmp_path / "pkg" / "uv")
     path_uv = _make_executable(tmp_path / "path-bin" / "uv")
@@ -1053,31 +1060,18 @@ def test_uv_resolution_order_explicit_sibling_package_and_path(tmp_path, monkeyp
 
     monkeypatch.setitem(sys.modules, "uv", SimpleNamespace(find_uv_bin=lambda: str(pkg_uv)))
 
-    # 1. Explicit uv_executable override beats sibling, uv.find_uv_bin(), and PATH.
-    explicit_env = FakePaddleEnvironment()
-    _manager(
-        tmp_path / "explicit",
-        explicit_env,
-        probe=_gpu_probe(),
-        python_executable=py_exe,
-        uv_executable="/custom/uv",
-        environ=base_env,
-    ).ensure()
-    assert explicit_env.commands[0] == ("/custom/uv", "--version")
-
-    # 2. Interpreter-sibling binary beats uv.find_uv_bin() and PATH.
+    # 1. Interpreter-sibling binary beats uv.find_uv_bin() and PATH.
     sibling_env = FakePaddleEnvironment()
     _manager(
         tmp_path / "sibling",
         sibling_env,
         probe=_gpu_probe(),
         python_executable=py_exe,
-        uv_executable=None,
         environ=base_env,
     ).ensure()
     assert sibling_env.commands[0] == (str(sibling_uv), "--version")
 
-    # 3. Non-executable sibling is skipped in favor of uv.find_uv_bin().
+    # 2. Non-executable sibling is skipped in favor of uv.find_uv_bin().
     sibling_uv.chmod(0o644)
     pkg_env = FakePaddleEnvironment()
     _manager(
@@ -1085,12 +1079,11 @@ def test_uv_resolution_order_explicit_sibling_package_and_path(tmp_path, monkeyp
         pkg_env,
         probe=_gpu_probe(),
         python_executable=py_exe,
-        uv_executable=None,
         environ=base_env,
     ).ensure()
     assert pkg_env.commands[0] == (str(pkg_uv), "--version")
 
-    # 4. Missing uv package falls back to PATH lookup.
+    # 3. Missing uv package falls back to PATH lookup.
     monkeypatch.setitem(sys.modules, "uv", None)
     path_env = FakePaddleEnvironment()
     _manager(
@@ -1098,7 +1091,6 @@ def test_uv_resolution_order_explicit_sibling_package_and_path(tmp_path, monkeyp
         path_env,
         probe=_gpu_probe(),
         python_executable=py_exe,
-        uv_executable=None,
         environ=base_env,
     ).ensure()
     assert path_env.commands[0] == (str(path_uv), "--version")
@@ -1114,7 +1106,6 @@ def test_missing_or_broken_uv_fails_once_without_cpu_fallback(tmp_path, monkeypa
             tmp_path / "missing",
             missing_env,
             probe=_gpu_probe(),
-            uv_executable=None,
             environ={},
         ).ensure()
     msg = str(missing_exc.value)
@@ -1127,14 +1118,15 @@ def test_missing_or_broken_uv_fails_once_without_cpu_fallback(tmp_path, monkeypa
     assert missing_env.commands == []
 
     # 2. Broken uv (--version exits non-zero) fails once with gpu_failure=None.
+    broken_root = tmp_path / "broken"
     broken_env = FakePaddleEnvironment(uv_available=False)
     with pytest.raises(PaddleSetupError) as broken_exc:
-        _manager(tmp_path / "broken", broken_env, probe=_gpu_probe()).ensure()
+        _manager(broken_root, broken_env, probe=_gpu_probe()).ensure()
     assert "uv is unavailable" in str(broken_exc.value)
     assert broken_exc.value.result is not None
     assert broken_exc.value.result.status == "error"
     assert broken_exc.value.result.gpu_failure is None
-    assert broken_env.commands == [("uv-test", "--version")]
+    assert broken_env.commands == [(str(broken_root / "uv-bin" / "uv"), "--version")]
 
     # 3. Existing isolated GPU target with conflicting venv Paddle and broken uv fails
     #    immediately without deleting the target or falling back to CPU.
@@ -1153,7 +1145,43 @@ def test_missing_or_broken_uv_fails_once_without_cpu_fallback(tmp_path, monkeypa
     assert conflict_exc.value.result.status == "error"
     assert conflict_exc.value.result.gpu_failure is None
     assert gpu_target.is_dir()
-    assert conflict_env.commands == [("uv-test", "--version")]
+    assert conflict_env.commands == [(str(conflict_root / "uv-bin" / "uv"), "--version")]
+
+    # 4. Existing isolated GPU target with failing uv pip uninstall preserves the
+    #    target dir and fails with gpu_failure=None instead of falling back to CPU.
+    uninstall_root = tmp_path / "uninstall-fail"
+    uninstall_gpu_target = (
+        uninstall_root
+        / "data"
+        / "keyframe"
+        / "paddle"
+        / python_abi_tag()
+        / f"{PADDLE_VERSION}-cu130"
+    )
+    _write_fake_dist_info(uninstall_gpu_target, "paddlepaddle-gpu", PADDLE_VERSION)
+    uninstall_env = FakePaddleEnvironment(
+        {"paddlepaddle": PADDLE_VERSION},
+        fail_uninstall=True,
+    )
+    with pytest.raises(PaddleSetupError) as uninstall_exc:
+        _manager(uninstall_root, uninstall_env, probe=_gpu_probe()).ensure()
+    assert uninstall_exc.value.result is not None
+    assert uninstall_exc.value.result.status == "error"
+    assert uninstall_exc.value.result.gpu_failure is None
+    assert uninstall_gpu_target.is_dir()
+    assert _distributions_in_dir(uninstall_gpu_target) == {
+        "paddlepaddle-gpu": PADDLE_VERSION
+    }
+    recorded = load_paddle_runtime_state(
+        uninstall_root / "state" / "paddle-runtime.json"
+    )
+    assert recorded is not None
+    assert recorded.status == "error"
+    assert recorded.gpu_failure is None
+    assert not any(
+        len(cmd) > 2 and "KEYFRAME_PADDLE_VERIFY" in cmd[2]
+        for cmd in uninstall_env.commands
+    )
 
 
 def test_warm_fast_paths_skip_uv_check(tmp_path, monkeypatch):
@@ -1163,7 +1191,6 @@ def test_warm_fast_paths_skip_uv_check(tmp_path, monkeypatch):
     cpu_result = _manager(
         tmp_path / "cpu",
         cpu_env,
-        uv_executable=None,
         environ={},
     ).ensure()
     assert cpu_result.status == "cpu"
@@ -1179,7 +1206,6 @@ def test_warm_fast_paths_skip_uv_check(tmp_path, monkeypatch):
         gpu_root,
         gpu_env,
         probe=_gpu_probe(),
-        uv_executable=None,
         environ={},
     ).ensure()
     assert gpu_result.status == "gpu"
@@ -1188,8 +1214,9 @@ def test_warm_fast_paths_skip_uv_check(tmp_path, monkeypatch):
 
 
 def test_uv_env_sanitization_and_http_timeout_defaults(tmp_path):
+    uv_bin = _make_executable(tmp_path / "uv-bin" / "uv")
     hostile_env = {
-        "PATH": "/usr/bin",
+        "PATH": f"{uv_bin.parent}{os.pathsep}/usr/bin",
         "VIRTUAL_ENV": "/should/be/removed",
         "SSL_CERT_FILE": "/etc/ssl/corp.pem",
         "HTTPS_PROXY": "https://proxy.internal:8443",
@@ -1213,7 +1240,7 @@ def test_uv_env_sanitization_and_http_timeout_defaults(tmp_path):
     uv_calls = [
         (cmd, kwargs)
         for cmd, kwargs in env_runner.calls
-        if cmd[0] == "uv-test"
+        if cmd[0] == str(uv_bin)
     ]
     assert len(uv_calls) == 3  # --version, pip install, pip uninstall
     for _, kwargs in uv_calls:
@@ -1276,12 +1303,13 @@ def test_download_timeout_defaults_env_cli_override_and_validation(tmp_path, mon
     assert timeouts_by_verb["install"] is None
     assert timeouts_by_verb["verify"] == DEFAULT_VERIFY_TIMEOUT == 300.0
 
+    uv_path = str(_make_executable(tmp_path / "uv-bin" / "uv").parent)
     env_override = FakePaddleEnvironment()
     _manager(
         tmp_path / "env",
         env_override,
         probe=_gpu_probe(),
-        environ={"KEYFRAME_PADDLE_TIMEOUT": "1800"},
+        environ={"PATH": uv_path, "KEYFRAME_PADDLE_TIMEOUT": "1800"},
     ).ensure()
     install_call = next(
         kwargs for cmd, kwargs in env_override.calls if cmd[1:3] == ("pip", "install")
@@ -1313,7 +1341,7 @@ def test_download_timeout_defaults_env_cli_override_and_validation(tmp_path, mon
         tmp_path / "zero",
         zero_override,
         probe=_gpu_probe(),
-        environ={"KEYFRAME_PADDLE_TIMEOUT": "1800"},
+        environ={"PATH": uv_path, "KEYFRAME_PADDLE_TIMEOUT": "1800"},
         download_timeout=0,
     ).ensure()
     zero_install_call = next(
@@ -1332,7 +1360,7 @@ def test_download_timeout_defaults_env_cli_override_and_validation(tmp_path, mon
         tmp_path / "zero-env",
         zero_env,
         probe=_gpu_probe(),
-        environ={"KEYFRAME_PADDLE_TIMEOUT": "0"},
+        environ={"PATH": uv_path, "KEYFRAME_PADDLE_TIMEOUT": "0"},
     ).ensure()
     zero_env_install_call = next(
         kwargs for cmd, kwargs in zero_env.calls if cmd[1:3] == ("pip", "install")
@@ -1482,6 +1510,7 @@ def test_download_progress_streams_to_stderr_without_polluting_setup_paddle_json
         return environment(command, **kwargs)
 
     real_init = PaddleRuntimeManager.__init__
+    uv_env = {"PATH": str(_make_executable(tmp_path / "uv-bin" / "uv").parent)}
 
     def patched_init(self, **kwargs):
         kwargs.update(
@@ -1492,8 +1521,7 @@ def test_download_progress_streams_to_stderr_without_polluting_setup_paddle_json
             distribution_version=environment.distribution_version,
             gpu_probe=_gpu_probe,
             python_executable="python-test",
-            uv_executable="uv-test",
-            environ={},
+            environ=uv_env,
         )
         real_init(self, **kwargs)
 
@@ -1533,12 +1561,11 @@ def test_real_subprocess_pipe_tee_streams_stderr_strips_ansi_and_classifies_http
     assert captured.out == ""
     assert "Downloading paddlepaddle-gpu (1.9GiB)" in captured.err
 
-    # 2. Failure retains bounded tail, strips ANSI + CR progress frames, preserves error text.
+    # 2. Failure retains bounded tail, strips ANSI escapes, and preserves error text.
     ansi_fail_script = (
         "import sys; "
         "sys.stderr.write('noise ' * 5000 + '\\n'); "
-        "sys.stderr.write('\\x1b[32mDownloading 50%\\x1b[0m\\r\\x1b[2K\\n'); "
-        "sys.stderr.write('Downloading 80%\\r\\x1b[1;31merror\\x1b[0m: wheel checksum mismatch\\n'); "
+        "sys.stderr.write('\\x1b[1;31merror\\x1b[0m: wheel checksum mismatch\\n'); "
         "sys.exit(2)"
     )
     with pytest.raises(PaddleSetupError) as ansi_exc:
@@ -1552,8 +1579,6 @@ def test_real_subprocess_pipe_tee_streams_stderr_strips_ansi_and_classifies_http
     assert not isinstance(ansi_exc.value, _PaddleCommandTimeoutError)
     assert "error: wheel checksum mismatch" in err_msg
     assert "\x1b[" not in err_msg
-    assert "Downloading 50%" not in err_msg
-    assert "Downloading 80%" not in err_msg
     assert len(err_msg) < 20_000
 
     # 3. uv HTTP timeout text on stderr classifies as _PaddleCommandTimeoutError.
@@ -1585,12 +1610,65 @@ def test_real_subprocess_pipe_tee_streams_stderr_strips_ansi_and_classifies_http
     assert "KEYFRAME_PADDLE_TIMEOUT" in str(wall_exc.value)
 
 
+def test_verify_stderr_timed_out_raises_plain_error_and_runs_target_cleanup_and_repair(
+    tmp_path,
+):
+    # 1. Direct _verify() stderr mentioning "timed out" raises plain PaddleSetupError
+    #    without UV_HTTP_TIMEOUT.
+    gpu_root = tmp_path / "gpu"
+    gpu_target = (
+        gpu_root / "data" / "keyframe" / "paddle" / python_abi_tag() / f"{PADDLE_VERSION}-cu130"
+    )
+    _write_fake_dist_info(gpu_target, "paddlepaddle-gpu", PADDLE_VERSION)
+    gpu_env = FakePaddleEnvironment(
+        fail_verify=lambda status, _dir: (
+            "cudaErrorLaunchTimeout: the launch timed out" if status == "gpu" else None
+        ),
+    )
+    gpu_manager = _manager(gpu_root, gpu_env, probe=_gpu_probe())
+    with pytest.raises(PaddleSetupError) as verify_exc:
+        gpu_manager._verify("gpu", "gpu:0", runtime_dir=gpu_target)
+    assert not isinstance(verify_exc.value, _PaddleCommandTimeoutError)
+    assert "cudaErrorLaunchTimeout: the launch timed out" in str(verify_exc.value)
+    assert "UV_HTTP_TIMEOUT" not in str(verify_exc.value)
+
+    # 2. Existing isolated GPU target still cleans up and falls back to CPU.
+    gpu_result = gpu_manager.ensure()
+    assert gpu_result.status == "cpu"
+    assert not gpu_target.exists()
+    assert gpu_result.gpu_failure is not None
+    assert "cudaErrorLaunchTimeout: the launch timed out" in gpu_result.gpu_failure
+    assert "UV_HTTP_TIMEOUT" not in gpu_result.gpu_failure
+
+    # 3. Existing isolated CPU target with "timed out" verify stderr still cleans up and repairs.
+    cpu_root = tmp_path / "cpu"
+    cpu_target = (
+        cpu_root / "data" / "keyframe" / "paddle" / python_abi_tag() / f"{PADDLE_VERSION}-cpu"
+    )
+    _write_fake_dist_info(cpu_target, "paddlepaddle", PADDLE_VERSION)
+    corrupt_marker = cpu_target / "corrupt.marker"
+    corrupt_marker.write_text("broken", encoding="utf-8")
+    cpu_env = FakePaddleEnvironment(
+        fail_verify=lambda status, runtime_dir: (
+            "runtime check timed out"
+            if status == "cpu" and runtime_dir and (Path(runtime_dir) / "corrupt.marker").exists()
+            else None
+        ),
+    )
+    cpu_result = _manager(cpu_root, cpu_env).ensure(force=True)
+    assert cpu_result.status == "cpu"
+    assert cpu_result.changed is True
+    assert not corrupt_marker.exists()
+    assert _distributions_in_dir(cpu_target) == {"paddlepaddle": PADDLE_VERSION}
+
+
 def test_isolated_target_install_offline_cache_reuse_miss_and_corrupt_recovery(
     tmp_path,
 ):
     import shutil
 
     xdg_env = {
+        "PATH": str(_make_executable(tmp_path / "uv-bin" / "uv").parent),
         "XDG_CACHE_HOME": str(tmp_path / "xdg-cache"),
         "XDG_DATA_HOME": str(tmp_path / "xdg-data"),
     }
@@ -2007,7 +2085,9 @@ def test_reinstall_warns_when_missing_and_reattaches_isolated_dir_without_redown
     # 2. Reinstall with isolated target dir surviving -> re-attaches without warning or download.
     reinstall_root = tmp_path / "survives"
     reinstall_env = _LiveNvidiaEnvironment()
+    uv_bin = _make_executable(reinstall_root / "uv-bin" / "uv")
     xdg_env = {
+        "PATH": str(uv_bin.parent),
         "XDG_CACHE_HOME": str(reinstall_root / "cache"),
         "XDG_DATA_HOME": str(reinstall_root / "data"),
     }
@@ -2019,7 +2099,6 @@ def test_reinstall_warns_when_missing_and_reattaches_isolated_dir_without_redown
         runner=reinstall_env,
         distribution_version=reinstall_env.distribution_version,
         python_executable=str(reinstall_root / "venv1" / "bin" / "python"),
-        uv_executable="uv-test",
         environ=xdg_env,
     ).ensure(force=False, verify_cached=True)
     assert first.status == "gpu"
@@ -2035,13 +2114,12 @@ def test_reinstall_warns_when_missing_and_reattaches_isolated_dir_without_redown
         distribution_version=reinstall_env.distribution_version,
         progress=reinstall_messages.append,
         python_executable=str(reinstall_root / "venv2" / "bin" / "python"),
-        uv_executable="uv-test",
         environ=xdg_env,
     ).ensure(force=False, verify_cached=False)
     assert reattached.status == "gpu"
     assert reattached.runtime_dir == first.runtime_dir
     assert not any("missing after reinstall" in msg for msg in reinstall_messages)
-    assert not any(cmd[0] == "uv-test" for cmd in reinstall_env.commands)
+    assert not any(cmd[0] == str(uv_bin) for cmd in reinstall_env.commands)
     assert sys.path[-1] == str(Path(first.runtime_dir).resolve())
 
     # 3. Python ABI upgrade does not reuse old ABI target dir; warns and installs new ABI dir.
@@ -2058,7 +2136,6 @@ def test_reinstall_warns_when_missing_and_reattaches_isolated_dir_without_redown
         distribution_version=reinstall_env.distribution_version,
         progress=abi_messages.append,
         python_executable=str(reinstall_root / "venv399" / "bin" / "python"),
-        uv_executable="uv-test",
         environ=xdg_env,
     ).ensure(force=False, verify_cached=False)
     assert upgraded.status == "gpu"
@@ -2109,8 +2186,7 @@ def test_legacy_unverified_gpu_state_triggers_reverification_once(tmp_path):
         runner=env,
         distribution_version=env.distribution_version,
         python_executable="python-test",
-        uv_executable="uv-test",
-        environ={},
+        environ={"PATH": str(_make_executable(tmp_path / "uv-bin" / "uv").parent)},
     )
     first = manager.ensure(force=False, verify_cached=True)
     assert first.ocr_verified is True
@@ -2139,6 +2215,7 @@ def test_repeated_ensure_with_default_distribution_lookup_reuses_activated_isola
     from importlib import metadata as importlib_metadata
 
     xdg_env = {
+        "PATH": str(_make_executable(tmp_path / "uv-bin" / "uv").parent),
         "XDG_CACHE_HOME": str(tmp_path / "cache"),
         "XDG_DATA_HOME": str(tmp_path / "data"),
     }
@@ -2149,7 +2226,6 @@ def test_repeated_ensure_with_default_distribution_lookup_reuses_activated_isola
         machine="x86_64",
         runner=env,
         python_executable="python-test",
-        uv_executable="uv-test",
         environ=xdg_env,
     )
 

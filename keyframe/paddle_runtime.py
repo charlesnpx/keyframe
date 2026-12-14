@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import codecs
 import csv
 import importlib
 import json
@@ -469,163 +470,80 @@ def _default_runner(command: Sequence[str], **kwargs: Any) -> subprocess.Complet
     return subprocess.run(command, **kwargs)
 
 
-def _clean_terminal_output(text: str) -> str:
-    if not text:
-        return ""
-    normalized = text.replace("\r\n", "\n")
-    cleaned_lines: list[str] = []
-    for raw_line in normalized.split("\n"):
-        stripped = _ANSI_ESCAPE_RE.sub("", raw_line)
-        if "\r" in stripped:
-            stripped = stripped.rsplit("\r", 1)[-1]
-        if stripped.strip():
-            cleaned_lines.append(stripped.rstrip())
-    if not cleaned_lines:
-        for raw_line in normalized.split("\n"):
-            stripped = _ANSI_ESCAPE_RE.sub("", raw_line)
-            for part in reversed(stripped.split("\r")):
-                if part.strip():
-                    cleaned_lines.append(part.rstrip())
-                    break
-    return "\n".join(cleaned_lines).strip()
-
-
-def _is_uv_timeout_error(detail: str) -> bool:
-    lowered = detail.lower()
-    return "operation timed out" in lowered or "timed out" in lowered
-
-
-def _append_bounded_tail(
-    buffer: bytearray,
-    chunk: bytes,
-    limit: int = _STREAM_TAIL_LIMIT_BYTES,
-) -> None:
-    if not chunk:
-        return
-    if len(chunk) >= limit:
-        buffer[:] = chunk[-limit:]
-        return
-    buffer.extend(chunk)
-    overflow = len(buffer) - limit
-    if overflow > 0:
-        del buffer[:overflow]
-
-
 def _run_streaming_to_stderr(
     command: Sequence[str],
     *,
     timeout: float | None = None,
     env: Mapping[str, str] | None = None,
-    stderr_stream: Any = None,
 ) -> subprocess.CompletedProcess:
-    stream = sys.stderr if stderr_stream is None else stderr_stream
-    popen_kwargs: dict[str, Any] = {
-        "stdout": subprocess.PIPE,
-        "stderr": subprocess.PIPE,
-    }
-    if env is not None:
-        popen_kwargs["env"] = dict(env)
-    proc = subprocess.Popen(tuple(command), **popen_kwargs)
-    assert proc.stdout is not None and proc.stderr is not None
-    open_fds = {proc.stdout.fileno(): "stdout", proc.stderr.fileno(): "stderr"}
-    stdout_tail = bytearray()
+    cmd = tuple(command)
+    proc = subprocess.Popen(
+        cmd,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.PIPE,
+        env=None if env is None else dict(env),
+    )
+    assert proc.stderr is not None
+    stderr_fd = proc.stderr.fileno()
     stderr_tail = bytearray()
+    decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
     deadline = None if timeout is None else time.monotonic() + timeout
-    stream_buffer = getattr(stream, "buffer", None)
-    utf8_decoder = None
-    if stream_buffer is None:
-        import codecs
+    forward_failed = False
 
-        utf8_decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
-
-    def _terminate_child() -> None:
-        if proc.poll() is not None:
+    def _forward(text: str) -> None:
+        nonlocal forward_failed
+        if not text or forward_failed:
             return
         try:
-            proc.terminate()
-            proc.wait(timeout=2.0)
-        except subprocess.TimeoutExpired:
-            proc.kill()
-            proc.wait()
+            sys.stderr.write(text)
+            sys.stderr.flush()
         except OSError:
-            pass
-
-    def _forward_stderr(chunk: bytes) -> None:
-        try:
-            if stream_buffer is not None:
-                stream.flush()
-                stream_buffer.write(chunk)
-                stream_buffer.flush()
-            elif utf8_decoder is not None:
-                decoded = utf8_decoder.decode(chunk, final=False)
-                if decoded:
-                    stream.write(decoded)
-                    stream.flush()
-        except BrokenPipeError:
-            pass
+            forward_failed = True
 
     try:
-        while open_fds:
-            if deadline is not None:
-                remaining = deadline - time.monotonic()
-                if remaining <= 0:
-                    _terminate_child()
-                    raise subprocess.TimeoutExpired(
-                        tuple(command),
-                        timeout if timeout is not None else 0.0,
-                        output=bytes(stdout_tail).decode("utf-8", errors="replace"),
-                        stderr=bytes(stderr_tail).decode("utf-8", errors="replace"),
-                    )
-                wait_seconds = min(0.25, remaining)
-            else:
-                wait_seconds = 0.25
-            ready, _, _ = select.select(list(open_fds), [], [], wait_seconds)
-            for fd in ready:
-                try:
-                    chunk = os.read(fd, 4096)
-                except OSError:
-                    chunk = b""
-                if not chunk:
-                    open_fds.pop(fd, None)
-                    continue
-                if open_fds[fd] == "stderr":
-                    _append_bounded_tail(stderr_tail, chunk)
-                    _forward_stderr(chunk)
-                else:
-                    _append_bounded_tail(stdout_tail, chunk)
-        if utf8_decoder is not None:
-            trailing = utf8_decoder.decode(b"", final=True)
-            if trailing:
-                try:
-                    stream.write(trailing)
-                    stream.flush()
-                except BrokenPipeError:
-                    pass
-        if deadline is not None:
-            remaining = max(0.0, deadline - time.monotonic())
+        while True:
+            wait_seconds = None if deadline is None else deadline - time.monotonic()
+            if wait_seconds is not None and wait_seconds <= 0:
+                raise TimeoutError
+            ready, _, _ = select.select([stderr_fd], [], [], wait_seconds)
+            if not ready:
+                continue
+            chunk = os.read(stderr_fd, 4096)
+            if not chunk:
+                break
+            stderr_tail.extend(chunk)
+            if len(stderr_tail) > _STREAM_TAIL_LIMIT_BYTES:
+                del stderr_tail[:-_STREAM_TAIL_LIMIT_BYTES]
+            _forward(decoder.decode(chunk, final=False))
+        _forward(decoder.decode(b"", final=True))
+        returncode = proc.wait(
+            timeout=None if deadline is None else max(0.0, deadline - time.monotonic())
+        )
+    except BaseException as exc:
+        if proc.poll() is None:
             try:
-                returncode = proc.wait(timeout=remaining)
+                proc.terminate()
+                proc.wait(timeout=2.0)
             except subprocess.TimeoutExpired:
-                _terminate_child()
-                raise subprocess.TimeoutExpired(
-                    tuple(command),
-                    timeout if timeout is not None else 0.0,
-                    output=bytes(stdout_tail).decode("utf-8", errors="replace"),
-                    stderr=bytes(stderr_tail).decode("utf-8", errors="replace"),
-                ) from None
-        else:
-            returncode = proc.wait()
-    except BaseException:
-        _terminate_child()
+                proc.kill()
+                proc.wait()
+            except OSError:
+                pass
+        if isinstance(exc, (subprocess.TimeoutExpired, TimeoutError)):
+            raise subprocess.TimeoutExpired(
+                cmd,
+                timeout if timeout is not None else 0.0,
+                output="",
+                stderr=bytes(stderr_tail).decode("utf-8", errors="replace"),
+            ) from None
         raise
     finally:
-        proc.stdout.close()
         proc.stderr.close()
 
     return subprocess.CompletedProcess(
-        tuple(command),
+        cmd,
         returncode,
-        bytes(stdout_tail).decode("utf-8", errors="replace"),
+        "",
         bytes(stderr_tail).decode("utf-8", errors="replace"),
     )
 
@@ -1100,7 +1018,6 @@ class PaddleRuntimeManager:
         gpu_probe: Callable[[], NvidiaProbe] | None = None,
         progress: Callable[[str], None] | None = None,
         python_executable: str = sys.executable,
-        uv_executable: str | None = None,
         environ: Mapping[str, str] | None = None,
         download_timeout: float | None = None,
     ) -> None:
@@ -1121,7 +1038,6 @@ class PaddleRuntimeManager:
         )
         self.progress = progress or (lambda _message: None)
         self.python_executable = python_executable
-        self._configured_uv_executable = uv_executable
         self._uv_executable: str | None = None
         self.download_timeout, self._timeout_disabled = _resolve_download_timeout(
             download_timeout,
@@ -1327,11 +1243,15 @@ class PaddleRuntimeManager:
         except (OSError, subprocess.SubprocessError) as exc:
             raise PaddleSetupError(f"command failed: {type(exc).__name__}: {exc}") from exc
         if result.returncode != 0:
-            cleaned_stderr = _clean_terminal_output(result.stderr or "")
-            cleaned_stdout = _clean_terminal_output(result.stdout or "")
+            cleaned_stderr = _ANSI_ESCAPE_RE.sub("", result.stderr or "").strip()
+            cleaned_stdout = _ANSI_ESCAPE_RE.sub("", result.stdout or "").strip()
             fallback_detail = "see output above" if stream_output else "no command output"
             detail = cleaned_stderr or cleaned_stdout or fallback_detail
-            if timeout_action is not None and _is_uv_timeout_error(cleaned_stderr):
+            if (
+                stream_output
+                and timeout_action is not None
+                and "timed out" in cleaned_stderr.lower()
+            ):
                 raise _PaddleCommandTimeoutError(
                     f"timed out {timeout_action}: {detail}; "
                     f"retry with UV_HTTP_TIMEOUT=<seconds> or {_TIMEOUT_RETRY_HINT}"
@@ -1340,14 +1260,6 @@ class PaddleRuntimeManager:
         return result
 
     def _resolve_uv_executable(self) -> str:
-        if self._configured_uv_executable is not None:
-            configured = str(self._configured_uv_executable).strip()
-            if configured:
-                return configured
-            raise PaddleSetupError(
-                "uv is unavailable for Paddle runtime setup (empty uv_executable override); "
-                "reinstall keyframe or install uv onto PATH and retry"
-            )
         if os.path.dirname(self.python_executable):
             sibling = Path(self.python_executable).parent / "uv"
             if sibling.is_file() and os.access(sibling, os.X_OK):
@@ -1772,14 +1684,12 @@ class PaddleRuntimeManager:
         if existing_isolated or existing_legacy:
             existing_dir: Path | None = target_dir if existing_isolated else None
             package_changed = False
-            if existing_dir is not None and self._installed():
+            if existing_dir is not None:
                 try:
-                    self._ensure_uv()
+                    package_changed = self._uninstall_venv_paddle()
                 except PaddleSetupError as exc:
                     self._fail_setup(exc, previous)
             try:
-                if existing_dir is not None:
-                    package_changed = self._uninstall_venv_paddle()
                 self._verify("gpu", ocr_device, runtime_dir=existing_dir)
                 self.progress(f"Paddle GPU runtime is ready on {ocr_device} ({flavor}).")
                 return self._persist(
