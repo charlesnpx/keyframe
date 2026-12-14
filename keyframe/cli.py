@@ -732,7 +732,6 @@ def cmd_setup_paddle(args) -> int:
     try:
         result = PaddleRuntimeManager(
             progress=progress,
-            progress_stream=sys.stderr,
             download_timeout=getattr(args, "timeout", None),
         ).ensure(
             force=bool(getattr(args, "force", False)),

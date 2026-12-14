@@ -131,7 +131,6 @@ def _manager(
     environ=None,
     download_timeout=None,
     progress=None,
-    progress_stream=None,
 ):
     return PaddleRuntimeManager(
         state_path=tmp_path / "state" / "paddle-runtime.json",
@@ -141,7 +140,6 @@ def _manager(
         distribution_version=environment.distribution_version,
         gpu_probe=lambda: probe or NvidiaProbe(reason="no visible NVIDIA GPU"),
         progress=progress,
-        progress_stream=progress_stream,
         python_executable="python-test",
         environ={} if environ is None else environ,
         download_timeout=download_timeout,
@@ -1073,10 +1071,11 @@ def test_gpu_download_timeout_reports_timeout_and_overrides(tmp_path):
         assert "timed out" in text.lower()
         assert "KEYFRAME_PADDLE_TIMEOUT" in text
         assert "keyframe setup-paddle --timeout" in text
+        assert "--force" in text
 
 
 def test_download_progress_streams_to_stderr_without_polluting_setup_paddle_json(
-    tmp_path, monkeypatch, capsys
+    tmp_path, monkeypatch, capfd
 ):
     environment = FakePaddleEnvironment()
 
@@ -1122,7 +1121,7 @@ def test_download_progress_streams_to_stderr_without_polluting_setup_paddle_json
     monkeypatch.setattr(PaddleRuntimeManager, "__init__", patched_init)
 
     exit_code = cli.cmd_setup_paddle(SimpleNamespace(json=True, force=False, timeout=None))
-    captured = capsys.readouterr()
+    captured = capfd.readouterr()
 
     assert exit_code == 0
     payload = json.loads(captured.out)
