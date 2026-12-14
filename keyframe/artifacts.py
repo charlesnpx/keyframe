@@ -133,24 +133,8 @@ def atomic_write_text(
     encoding: str = "utf-8",
 ) -> Path:
     """Flush text to a unique sibling file, then atomically replace the target."""
-    target = Path(path)
-    temporary_path: Path | None = None
-    descriptor: int | None = None
-    try:
-        descriptor, temporary_path = _open_unique_sibling(target)
-        with os.fdopen(descriptor, "w", encoding=encoding) as handle:
-            descriptor = None
-            handle.write(payload)
-            handle.flush()
-            os.fsync(handle.fileno())
-        os.replace(temporary_path, target)
-        temporary_path = None
-        return target
-    finally:
-        if descriptor is not None:
-            os.close(descriptor)
-        if temporary_path is not None:
-            temporary_path.unlink(missing_ok=True)
+    encoded = payload.encode(encoding)
+    return atomic_write_binary(path, lambda handle: handle.write(encoded))
 
 
 def atomic_write_binary(

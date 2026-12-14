@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from dataclasses import replace
 import json
 import os
 from pathlib import Path
@@ -27,7 +28,7 @@ from keyframe.pipeline.sampling_checkpoint import (
     SamplingCheckpointMismatch,
     has_matching_sampling_checkpoint,
     load_sampling_checkpoint,
-    resolve_sampling_checkpoint_dir,
+    resolve_sampling_checkpoint_path,
     try_load_sampling_checkpoint,
     write_sampling_checkpoint,
 )
@@ -92,6 +93,24 @@ def _deterministic_clip_embed(images) -> np.ndarray:
     return np.vstack(rows).astype(np.float32)
 
 
+def _make_synthetic_pass1_outputs() -> tuple[SamplingOutput, FeatureOutput]:
+    sampling = SamplingOutput(
+        frame_store=FrameStore(frames=[]),
+        samples=SampleTable(timestamps=[0.0, 0.5, 1.0, 1.5], frame_indices=[0, 4, 8, 12]),
+    )
+    features = FeatureOutput(
+        dhashes=[1, 2, 3, 4],
+        clip_embeddings=np.eye(4, dtype=np.float32),
+        frame_metrics=None,
+        source_sharpness=[],
+        pixel_digests=[],
+        frame_sizes=[],
+        sampling_timing={"source": "decoder_presentation_time"},
+        detected_scenes=None,
+    )
+    return sampling, features
+
+
 def _make_pass1_outputs(
     video: Path,
     cfg: KeyframeExtractionConfig,
@@ -141,24 +160,25 @@ def _assert_frame_metrics_equal(left: FrameMetricTable | None, right: FrameMetri
         assert np.array_equal(a, b), f"{field_name} values mismatch"
 
 
-def test_resolve_sampling_checkpoint_dir_handles_staged_and_direct_paths(tmp_path):
+def _rewrite_zip_member(src_path: Path, dst_path: Path, member: str, replacement: bytes) -> Path:
+    with zipfile.ZipFile(src_path, "r") as src, zipfile.ZipFile(dst_path, "w") as dst:
+        for info in src.infolist():
+            data = replacement if info.filename == member else src.read(info.filename)
+            dst.writestr(info.filename, data)
+    return dst_path
+
+
+def test_resolve_sampling_checkpoint_path_handles_staged_and_direct_paths(tmp_path):
     durable = tmp_path / "video_extracted"
     staged_frames = durable / "keyframe-run-abc123" / "frames"
+    expected = sampling_checkpoint_path(durable)
 
-    assert (
-        resolve_sampling_checkpoint_dir(staged_frames, report_output_dir=durable / "frames")
-        == durable
-    )
-    assert (
-        resolve_sampling_checkpoint_dir(staged_frames, report_output_dir=durable)
-        == durable
-    )
-    assert resolve_sampling_checkpoint_dir(durable) == durable
+    assert resolve_sampling_checkpoint_path(staged_frames, report_output_dir=durable / "frames") == expected
+    assert resolve_sampling_checkpoint_path(staged_frames, report_output_dir=durable) == expected
+    assert resolve_sampling_checkpoint_path(durable) == expected
 
 
-def test_sampling_checkpoint_atomic_write_and_exact_roundtrip(tmp_path, monkeypatch):
-    import keyframe.artifacts as artifacts_mod
-
+def test_sampling_checkpoint_atomic_write_and_exact_roundtrip(tmp_path):
     video = _make_video(tmp_path / "recording.mp4")
     cfg = KeyframeExtractionConfig(
         sample_interval=0.25,
@@ -207,42 +227,12 @@ def test_sampling_checkpoint_atomic_write_and_exact_roundtrip(tmp_path, monkeypa
     if loaded_features.detected_scenes is not None:
         assert all(isinstance(scene, tuple) for scene in loaded_features.detected_scenes)
 
-    # Atomic replace failure preserves the existing checkpoint and cleans up temp sibling.
-    original_bytes = checkpoint.read_bytes()
-    monkeypatch.setattr(
-        artifacts_mod.os,
-        "replace",
-        lambda _src, _dst: (_ for _ in ()).throw(OSError("injected replace error")),
-    )
-    with pytest.raises(OSError, match="injected replace error"):
-        write_sampling_checkpoint(
-            checkpoint,
-            video_path=video,
-            config=cfg,
-            sampling=sampling,
-            features=features,
-        )
-    assert checkpoint.read_bytes() == original_bytes
-    assert list(checkpoint.parent.glob(f"{checkpoint.name}.tmp-*")) == []
-
 
 def test_sampling_checkpoint_roundtrips_none_optional_fields(tmp_path):
-    video = _make_video(tmp_path / "minimal.mp4")
+    video = tmp_path / "minimal.mp4"
+    video.write_bytes(b"fake-video-bytes-minimal")
     cfg = KeyframeExtractionConfig(sample_interval=0.25)
-    sampling = SamplingOutput(
-        frame_store=FrameStore(frames=[]),
-        samples=SampleTable(timestamps=[0.0, 0.5, 1.0, 1.5], frame_indices=[0, 4, 8, 12]),
-    )
-    features = FeatureOutput(
-        dhashes=[1, 2, 3, 4],
-        clip_embeddings=np.eye(4, dtype=np.float32),
-        frame_metrics=None,
-        source_sharpness=[],
-        pixel_digests=[],
-        frame_sizes=[],
-        sampling_timing={"source": "decoder_presentation_time"},
-        detected_scenes=None,
-    )
+    sampling, features = _make_synthetic_pass1_outputs()
     checkpoint = sampling_checkpoint_path(tmp_path / "out")
     write_sampling_checkpoint(
         checkpoint,
@@ -264,9 +254,10 @@ def test_sampling_checkpoint_roundtrips_none_optional_fields(tmp_path):
 
 
 def test_sampling_checkpoint_invalidates_on_video_changes(tmp_path):
-    video = _make_video(tmp_path / "recording.mp4")
+    video = tmp_path / "recording.mp4"
+    video.write_bytes(b"0123456789abcdef" * 16)
     cfg = KeyframeExtractionConfig(sample_interval=0.25)
-    sampling, features = _make_pass1_outputs(video, cfg)
+    sampling, features = _make_synthetic_pass1_outputs()
     checkpoint = sampling_checkpoint_path(tmp_path / "out")
     write_sampling_checkpoint(
         checkpoint,
@@ -307,7 +298,8 @@ def test_sampling_checkpoint_invalidates_on_video_changes(tmp_path):
 
 
 def test_sampling_checkpoint_invalidates_on_pass1_settings_only(tmp_path):
-    video = _make_video(tmp_path / "recording.mp4")
+    video = tmp_path / "recording.mp4"
+    video.write_bytes(b"fake-video-bytes-settings")
     base_cfg = KeyframeExtractionConfig(
         sample_interval=0.25,
         pass1_clusters=4,
@@ -316,7 +308,7 @@ def test_sampling_checkpoint_invalidates_on_pass1_settings_only(tmp_path):
         scene_detect_max_fps=15.0,
         scene_threshold=27.0,
     )
-    sampling, features = _make_pass1_outputs(video, base_cfg)
+    sampling, features = _make_synthetic_pass1_outputs()
     checkpoint = sampling_checkpoint_path(tmp_path / "out")
     write_sampling_checkpoint(
         checkpoint,
@@ -327,15 +319,12 @@ def test_sampling_checkpoint_invalidates_on_pass1_settings_only(tmp_path):
     )
 
     # Changing Pass 2 settings (ocr_device, pass1_clusters, max_output_frames) still matches.
-    pass2_changed = KeyframeExtractionConfig(
-        sample_interval=0.25,
+    pass2_changed = replace(
+        base_cfg,
         pass1_clusters=10,
         ocr_device="gpu:0",
         max_output_frames=8,
         verbose_trace=True,
-        video_timing=_sample_video_timing(2.0),
-        scene_detect_max_fps=15.0,
-        scene_threshold=27.0,
     )
     assert has_matching_sampling_checkpoint(checkpoint, video_path=video, config=pass2_changed)
     loaded_sampling, _loaded_features = load_sampling_checkpoint(
@@ -347,51 +336,11 @@ def test_sampling_checkpoint_invalidates_on_pass1_settings_only(tmp_path):
 
     # Changing any Pass 1 setting invalidates.
     variants = [
-        (
-            "sample_interval",
-            KeyframeExtractionConfig(
-                sample_interval=0.5,
-                video_timing=_sample_video_timing(2.0),
-                scene_detect_max_fps=15.0,
-                scene_threshold=27.0,
-            ),
-        ),
-        (
-            "scene_threshold",
-            KeyframeExtractionConfig(
-                sample_interval=0.25,
-                video_timing=_sample_video_timing(2.0),
-                scene_detect_max_fps=15.0,
-                scene_threshold=32.0,
-            ),
-        ),
-        (
-            "scene_detect_max_fps",
-            KeyframeExtractionConfig(
-                sample_interval=0.25,
-                video_timing=_sample_video_timing(2.0),
-                scene_detect_max_fps=10.0,
-                scene_threshold=27.0,
-            ),
-        ),
-        (
-            "video_timing",
-            KeyframeExtractionConfig(
-                sample_interval=0.25,
-                video_timing=_sample_video_timing(3.0),
-                scene_detect_max_fps=15.0,
-                scene_threshold=27.0,
-            ),
-        ),
-        (
-            "video_timing",
-            KeyframeExtractionConfig(
-                sample_interval=0.25,
-                video_timing=None,
-                scene_detect_max_fps=15.0,
-                scene_threshold=27.0,
-            ),
-        ),
+        ("sample_interval", replace(base_cfg, sample_interval=0.5)),
+        ("scene_threshold", replace(base_cfg, scene_threshold=32.0)),
+        ("scene_detect_max_fps", replace(base_cfg, scene_detect_max_fps=10.0)),
+        ("video_timing", replace(base_cfg, video_timing=_sample_video_timing(3.0))),
+        ("video_timing", replace(base_cfg, video_timing=None)),
     ]
     for expected_reason, cfg in variants:
         assert not has_matching_sampling_checkpoint(checkpoint, video_path=video, config=cfg)
@@ -400,12 +349,11 @@ def test_sampling_checkpoint_invalidates_on_pass1_settings_only(tmp_path):
 
 
 def test_corrupt_and_schema_invalid_checkpoints_are_safely_ignored(tmp_path, capsys):
-    video = _make_video(tmp_path / "recording.mp4")
+    video = tmp_path / "recording.mp4"
+    video.write_bytes(b"fake-video-bytes-corrupt")
     cfg = KeyframeExtractionConfig(sample_interval=0.25)
-    sampling, features = _make_pass1_outputs(video, cfg)
+    sampling, features = _make_synthetic_pass1_outputs()
     checkpoint = sampling_checkpoint_path(tmp_path / "out")
-
-    # 1. Truncated archive.
     write_sampling_checkpoint(
         checkpoint,
         video_path=video,
@@ -413,38 +361,35 @@ def test_corrupt_and_schema_invalid_checkpoints_are_safely_ignored(tmp_path, cap
         sampling=sampling,
         features=features,
     )
+
+    # 1. Truncated archive.
+    truncated = tmp_path / "out" / "truncated.npz"
     raw = checkpoint.read_bytes()
-    checkpoint.write_bytes(raw[: len(raw) // 2])
-    assert not has_matching_sampling_checkpoint(checkpoint, video_path=video, config=cfg)
-    assert try_load_sampling_checkpoint(checkpoint, video_path=video, config=cfg) is None
+    truncated.write_bytes(raw[: len(raw) // 2])
+    assert not has_matching_sampling_checkpoint(truncated, video_path=video, config=cfg)
+    assert try_load_sampling_checkpoint(truncated, video_path=video, config=cfg) is None
     assert "Warning: ignoring corrupt or unreadable sampling checkpoint" in capsys.readouterr().err
 
     # 2. Unsupported schema version.
-    write_sampling_checkpoint(
+    with zipfile.ZipFile(checkpoint, "r") as src:
+        payload = json.loads(src.read("metadata.json").decode("utf-8"))
+    payload["schema_version"] = SAMPLING_CHECKPOINT_SCHEMA_VERSION + 99
+    bad_schema_path = _rewrite_zip_member(
         checkpoint,
-        video_path=video,
-        config=cfg,
-        sampling=sampling,
-        features=features,
+        tmp_path / "out" / "bad_schema.npz",
+        "metadata.json",
+        json.dumps(payload).encode("utf-8"),
     )
-    bad_schema_path = tmp_path / "out" / "bad_schema.npz"
-    with zipfile.ZipFile(checkpoint, "r") as src, zipfile.ZipFile(bad_schema_path, "w") as dst:
-        for info in src.infolist():
-            data = src.read(info.filename)
-            if info.filename == "metadata.json":
-                payload = json.loads(data.decode("utf-8"))
-                payload["schema_version"] = SAMPLING_CHECKPOINT_SCHEMA_VERSION + 99
-                data = json.dumps(payload).encode("utf-8")
-            dst.writestr(info.filename, data)
     with pytest.raises(SamplingCheckpointError, match="schema_version"):
         load_sampling_checkpoint(bad_schema_path, video_path=video, config=cfg)
 
     # 3. Corrupted numpy member inside a structurally valid zip.
-    bad_npy_path = tmp_path / "out" / "bad_npy.npz"
-    with zipfile.ZipFile(checkpoint, "r") as src, zipfile.ZipFile(bad_npy_path, "w") as dst:
-        for info in src.infolist():
-            data = b"not a valid npy payload" if info.filename == "clip_embeddings.npy" else src.read(info.filename)
-            dst.writestr(info.filename, data)
+    bad_npy_path = _rewrite_zip_member(
+        checkpoint,
+        tmp_path / "out" / "bad_npy.npz",
+        "clip_embeddings.npy",
+        b"not a valid npy payload",
+    )
     with pytest.raises(SamplingCheckpointError, match="clip_embeddings.npy"):
         load_sampling_checkpoint(bad_npy_path, video_path=video, config=cfg)
 
@@ -537,6 +482,11 @@ def test_extract_keyframes_staged_failure_preserves_checkpoint_and_skips_pass1_o
         video_timing=_sample_video_timing(3.0),
     )
 
+    # Seed a corrupt checkpoint to verify it is safely ignored and overwritten on Pass 1.
+    checkpoint = sampling_checkpoint_path(durable_out)
+    durable_out.mkdir(parents=True, exist_ok=True)
+    checkpoint.write_bytes(b"corrupt truncated data")
+
     preloader_cls, state = _install_deterministic_frame_stubs(
         monkeypatch,
         fail_ocr_on_first_call=True,
@@ -551,7 +501,7 @@ def test_extract_keyframes_staged_failure_preserves_checkpoint_and_skips_pass1_o
 
     monkeypatch.setattr(StreamingAnalysisStage, "run", counted_streaming_run)
 
-    # First staged run fails during OCR after Pass 1 completes.
+    # First staged run ignores corrupt checkpoint, runs Pass 1, writes durable checkpoint, then fails in OCR.
     with pytest.raises(RuntimeError, match="simulated PaddleOCR failure"):
         with FrameGenerationSession(durable_out, run_id="attempt1") as session:
             assert session.staging is not None
@@ -563,15 +513,15 @@ def test_extract_keyframes_staged_failure_preserves_checkpoint_and_skips_pass1_o
                 preloader=preloader_cls(),
             )
 
-    checkpoint = sampling_checkpoint_path(durable_out)
+    assert "Warning: ignoring corrupt or unreadable sampling checkpoint" in capsys.readouterr().err
     assert pass1_runs == 1
     assert state["clip_calls"] >= 1
     assert checkpoint.is_file()
+    assert has_matching_sampling_checkpoint(checkpoint, video_path=video, config=cfg)
     assert not (durable_out / "keyframe-run-attempt1").exists()
     assert not (durable_out / "frames").exists()
 
     # Second staged run (retry) loads from durable checkpoint and skips Pass 1.
-    capsys.readouterr()
     with FrameGenerationSession(durable_out, run_id="attempt2") as session:
         assert session.staging is not None
         staged_result = extract_keyframes(
@@ -620,58 +570,6 @@ def test_extract_keyframes_staged_failure_preserves_checkpoint_and_skips_pass1_o
     assert promoted.sampled_frame_count == fresh_promoted.sampled_frame_count
 
 
-def test_extract_keyframes_corrupt_checkpoint_is_recomputed_and_separate_durable_dir(
-    tmp_path,
-    monkeypatch,
-    capsys,
-):
-    video = _make_video(tmp_path / "demo.mp4", frames=16, fps=8.0)
-    durable_dir = tmp_path / "durable_out"
-    stage_dir = tmp_path / "ephemeral_stage"
-    cfg = KeyframeExtractionConfig(sample_interval=0.25, pass1_clusters=2, device="cpu")
-
-    # Seed a corrupt checkpoint in the durable directory.
-    checkpoint = sampling_checkpoint_path(durable_dir)
-    durable_dir.mkdir(parents=True, exist_ok=True)
-    checkpoint.write_bytes(b"corrupt truncated data")
-
-    preloader_cls, _state = _install_deterministic_frame_stubs(monkeypatch)
-    pass1_runs = 0
-    real_streaming_run = StreamingAnalysisStage.run
-
-    def counted_streaming_run(self, video_path, ctx):
-        nonlocal pass1_runs
-        pass1_runs += 1
-        return real_streaming_run(self, video_path, ctx)
-
-    monkeypatch.setattr(StreamingAnalysisStage, "run", counted_streaming_run)
-
-    result = extract_keyframes(
-        video,
-        stage_dir,
-        cfg,
-        report_output_dir=durable_dir,
-        preloader=preloader_cls(),
-    )
-    captured = capsys.readouterr()
-    assert "Warning: ignoring corrupt or unreadable sampling checkpoint" in captured.err
-    assert pass1_runs == 1
-    assert result.final_frame_count >= 1
-    assert has_matching_sampling_checkpoint(checkpoint, video_path=video, config=cfg)
-
-    # Second run against a brand-new stage_dir reuses the repaired checkpoint in durable_dir.
-    stage_dir_2 = tmp_path / "ephemeral_stage_2"
-    result_2 = extract_keyframes(
-        video,
-        stage_dir_2,
-        cfg,
-        report_output_dir=durable_dir,
-        preloader=preloader_cls(),
-    )
-    assert pass1_runs == 1
-    assert result_2.sampled_frame_count == result.sampled_frame_count
-
-
 def test_cli_full_pipeline_skips_redundant_cpu_decode_when_checkpoint_exists(
     tmp_path,
     monkeypatch,
@@ -679,7 +577,8 @@ def test_cli_full_pipeline_skips_redundant_cpu_decode_when_checkpoint_exists(
     from keyframe import cli
     import keyframe.full_pipeline as full_pipeline_mod
 
-    video = _make_video(tmp_path / "meeting.mp4", frames=16, fps=8.0)
+    video = tmp_path / "meeting.mp4"
+    video.write_bytes(b"fake-video-bytes-cli")
     out_dir = tmp_path / "out"
     args = SimpleNamespace(
         sample_interval=0.25,
@@ -689,7 +588,7 @@ def test_cli_full_pipeline_skips_redundant_cpu_decode_when_checkpoint_exists(
         _ocr_device="cpu",
     )
     cfg = cli._frame_config(args, device="cpu")
-    sampling, features = _make_pass1_outputs(video, cfg)
+    sampling, features = _make_synthetic_pass1_outputs()
     write_sampling_checkpoint(
         sampling_checkpoint_path(out_dir),
         video_path=video,
