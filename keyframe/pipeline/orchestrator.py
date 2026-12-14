@@ -1388,6 +1388,34 @@ def extract_keyframes(
     frame_cache = None
 
     try:
+        verify_ocr = getattr(preloader, "verify_ocr_ready", None)
+        needs_ocr_verify = getattr(preloader, "needs_ocr_verification", True)
+        if callable(verify_ocr) and needs_ocr_verify:
+            t_ocr_preflight = time.monotonic()
+            ocr_device = str(getattr(preloader, "ocr_device", "cpu") or "cpu")
+            if gpu_scheduler is not None and ocr_device.startswith("gpu:"):
+                from keyframe.stage_scheduler import frame_phase_demand
+
+                ran_ocr_preflight = gpu_scheduler.run_phase(
+                    frame_phase_demand("frames.rescue_ocr", device=ocr_device),
+                    lambda lease: verify_ocr(
+                        propagate_cuda_oom=bool(
+                            getattr(lease, "coscheduled_at_launch", False)
+                        )
+                    ),
+                    cleanup_on_oom=lambda: (
+                        preloader.shutdown(),
+                        gc.collect(),
+                        _empty_device_cache(device),
+                    ),
+                )
+            else:
+                ran_ocr_preflight = verify_ocr()
+            if ran_ocr_preflight:
+                stage_timings["ocr_preflight"] = round(
+                    time.monotonic() - t_ocr_preflight, 3
+                )
+
         checkpoint_path = resolve_sampling_checkpoint_path(
             output_dir,
             report_output_dir=report_output_dir,

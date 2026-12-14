@@ -26,6 +26,14 @@ STATE_SCHEMA_VERSION = 1
 MINIMUM_COMPUTE_CAPABILITY = (7, 5)
 TIMEOUT_ENV_VAR = "KEYFRAME_PADDLE_TIMEOUT"
 DEFAULT_LOCK_TIMEOUT = 600.0
+DEFAULT_VERIFY_TIMEOUT = 300.0
+_DEFAULT_PADDLE_CPU_THREADS = 2
+_DEFAULT_PADDLE_REC_BATCH_SIZE = 16
+_PADDLE_THREAD_ENV_VARS = (
+    "OMP_NUM_THREADS",
+    "OPENBLAS_NUM_THREADS",
+    "MKL_NUM_THREADS",
+)
 PADDLE_INDEXES = {
     "cpu": "https://www.paddlepaddle.org.cn/packages/stable/cpu/",
     "cu118": "https://www.paddlepaddle.org.cn/packages/stable/cu118/",
@@ -137,6 +145,7 @@ class PaddleRuntimeSelection:
     pending_cpu_install: bool = False
     runtime_fingerprint: dict[str, str] | None = None
     runtime_dir: str | None = None
+    ocr_verified: bool = False
     state_path: Path | None = field(default=None, compare=False, repr=False)
 
     @property
@@ -157,6 +166,7 @@ class PaddleRuntimeSelection:
         if include_internal:
             payload["gpu_failure"] = self.gpu_failure
             payload["pending_cpu_install"] = self.pending_cpu_install
+            payload["ocr_verified"] = bool(self.ocr_verified)
             if self.runtime_fingerprint is not None:
                 payload["runtime_fingerprint"] = dict(self.runtime_fingerprint)
             if self.runtime_dir is not None:
@@ -676,6 +686,7 @@ def _load_state(path: Path) -> PaddleRuntimeSelection | None:
             if payload.get("runtime_dir") is not None
             else None
         ),
+        ocr_verified=bool(payload.get("ocr_verified", False)),
         state_path=path,
     )
 
@@ -740,8 +751,103 @@ class _InterprocessLock:
             self._handle = None
 
 
+def _resolve_paddle_cpu_threads() -> int:
+    raw = os.environ.get("OMP_NUM_THREADS")
+    if raw is not None:
+        try:
+            parsed = int(raw)
+            if parsed >= 1:
+                return min(parsed, _DEFAULT_PADDLE_CPU_THREADS)
+        except ValueError:
+            pass
+    return _DEFAULT_PADDLE_CPU_THREADS
+
+
+def _cap_paddle_thread_env(cpu_threads: int) -> None:
+    limit = max(1, int(cpu_threads))
+    for var in _PADDLE_THREAD_ENV_VARS:
+        raw = os.environ.get(var)
+        try:
+            current = int(raw) if raw is not None else None
+        except ValueError:
+            current = None
+        if current is None or current < 1 or current > limit:
+            os.environ[var] = str(limit)
+
+
+def _unsupported_paddle_kwargs(
+    exc: BaseException,
+    active_keys: Sequence[str],
+) -> tuple[str, ...]:
+    message = str(exc)
+    lowered = message.lower()
+    if (
+        "unexpected keyword argument" not in lowered
+        and "unknown argument" not in lowered
+    ):
+        return ()
+    return tuple(key for key in active_keys if key in message)
+
+
+def make_ocr_smoke_image() -> Any:
+    """Return a deterministic high-contrast RGB text image for PaddleOCR smoke checks."""
+    import numpy as np
+    from PIL import Image, ImageDraw, ImageFont
+
+    canvas = Image.new("RGB", (320, 96), (255, 255, 255))
+    draw = ImageDraw.Draw(canvas)
+    try:
+        font = ImageFont.load_default(size=28)
+    except TypeError:
+        font = ImageFont.load_default()
+    draw.text((16, 30), "KEYFRAME OCR 123", fill=(0, 0, 0), font=font)
+    return np.ascontiguousarray(np.asarray(canvas, dtype=np.uint8))
+
+
+def create_paddle_ocr(device: str) -> Any:
+    """Construct a PaddleOCR engine with oneDNN disabled and bounded CPU threads."""
+    os.environ["FLAGS_use_mkldnn"] = "0"
+    os.environ.setdefault("PADDLE_PDX_DISABLE_MODEL_SOURCE_CHECK", "True")
+    resolved_threads = _resolve_paddle_cpu_threads()
+    _cap_paddle_thread_env(resolved_threads)
+    from paddleocr import PaddleOCR
+
+    kwargs: dict[str, Any] = {
+        "lang": "en",
+        "device": device,
+        "use_doc_orientation_classify": False,
+        "use_doc_unwarping": False,
+        "use_textline_orientation": False,
+        "cpu_threads": resolved_threads,
+        "text_recognition_batch_size": _DEFAULT_PADDLE_REC_BATCH_SIZE,
+    }
+    optional_keys = ["cpu_threads", "text_recognition_batch_size"]
+    if not str(device).startswith("gpu:"):
+        kwargs["enable_mkldnn"] = False
+        optional_keys.append("enable_mkldnn")
+    while True:
+        try:
+            return PaddleOCR(**kwargs)
+        except (TypeError, ValueError) as exc:
+            unsupported = _unsupported_paddle_kwargs(exc, optional_keys)
+            if not unsupported:
+                raise
+            for key in unsupported:
+                kwargs.pop(key, None)
+                optional_keys.remove(key)
+
+
+def run_ocr_smoke_check(engine: Any) -> list[Any] | None:
+    """Run one end-to-end PaddleOCR smoke prediction and consume any iterator result."""
+    prediction = engine.predict(make_ocr_smoke_image())
+    if prediction is not None and hasattr(prediction, "__iter__"):
+        return list(prediction)
+    return prediction
+
+
 _VERIFY_SCRIPT = r"""# KEYFRAME_PADDLE_VERIFY
 import json
+import os
 from pathlib import Path
 import sys
 mode = sys.argv[1]
@@ -749,6 +855,8 @@ device = sys.argv[2]
 runtime_dir = sys.argv[3] if len(sys.argv) > 3 else ""
 if runtime_dir and runtime_dir not in sys.path:
     sys.path.append(runtime_dir)
+os.environ["FLAGS_use_mkldnn"] = "0"
+os.environ.setdefault("PADDLE_PDX_DISABLE_MODEL_SOURCE_CHECK", "True")
 import torch
 import paddle
 if runtime_dir:
@@ -778,7 +886,9 @@ if mode == "gpu":
     paddle.device.cuda.synchronize()
 if value.numpy().sum() != 4:
     raise RuntimeError("Paddle tensor verification returned the wrong value")
-print(json.dumps({"compiled_with_cuda": bool(paddle.is_compiled_with_cuda()), "device": device, "torch_version": getattr(torch, "__version__", None)}))
+from keyframe.paddle_runtime import create_paddle_ocr, run_ocr_smoke_check
+run_ocr_smoke_check(create_paddle_ocr(device))
+print(json.dumps({"compiled_with_cuda": bool(paddle.is_compiled_with_cuda()), "device": device, "torch_version": getattr(torch, "__version__", None), "ocr_verified": True}))
 """
 
 
@@ -898,6 +1008,7 @@ class PaddleRuntimeManager:
             previous is None
             or previous.status != "gpu"
             or previous.gpu_failure
+            or not previous.ocr_verified
             or previous.distribution != "paddlepaddle-gpu"
             or previous.version != PADDLE_VERSION
             or not previous.ocr_device
@@ -1146,6 +1257,11 @@ class PaddleRuntimeManager:
         runtime_dir: Path | str | None = None,
     ) -> None:
         self.progress(f"Verifying Paddle {status.upper()} runtime on {device}...")
+        verify_timeout = (
+            max(DEFAULT_VERIFY_TIMEOUT, self.download_timeout)
+            if self.download_timeout is not None
+            else DEFAULT_VERIFY_TIMEOUT
+        )
         self._run(
             (
                 self.python_executable,
@@ -1155,7 +1271,8 @@ class PaddleRuntimeManager:
                 device,
                 "" if runtime_dir is None else str(runtime_dir),
             ),
-            timeout=60.0,
+            timeout=verify_timeout,
+            timeout_action=f"verifying Paddle {status} runtime ({device})",
         )
 
     def _persist(
@@ -1178,6 +1295,7 @@ class PaddleRuntimeManager:
         *,
         gpu_failure: str | None = None,
         runtime_dir: str | None = None,
+        ocr_verified: bool = True,
     ) -> PaddleRuntimeSelection:
         return PaddleRuntimeSelection(
             schema_version=STATE_SCHEMA_VERSION,
@@ -1189,6 +1307,7 @@ class PaddleRuntimeManager:
             reason=reason,
             gpu_failure=gpu_failure,
             runtime_dir=runtime_dir,
+            ocr_verified=ocr_verified,
             state_path=self.state_path,
         )
 
@@ -1238,6 +1357,13 @@ class PaddleRuntimeManager:
                 )
             try:
                 self._verify("cpu", "cpu", runtime_dir=target_dir)
+            except _PaddleCommandTimeoutError as exc:
+                self._fail_setup(
+                    exc,
+                    previous,
+                    package_changed=package_changed,
+                    gpu_failure=gpu_failure,
+                )
             except PaddleSetupError:
                 self._remove_target_dir(target_dir)
             else:
@@ -1324,6 +1450,7 @@ class PaddleRuntimeManager:
             ),
             runtime_fingerprint=runtime_fingerprint,
             runtime_dir=str(target_dir),
+            ocr_verified=True,
             state_path=self.state_path,
         )
         recorded_match = (
@@ -1361,12 +1488,23 @@ class PaddleRuntimeManager:
                     package_changed=package_changed,
                 )
             except PaddleSetupError as exc:
-                if existing_dir is not None:
+                if existing_dir is not None and not isinstance(
+                    exc, _PaddleCommandTimeoutError
+                ):
                     self._remove_target_dir(existing_dir)
-                failure = f"recorded GPU runtime verification failed: {exc}"
+                if isinstance(exc, _PaddleCommandTimeoutError):
+                    failure = f"recorded GPU runtime verification timed out: {exc}"
+                    reason = (
+                        "GPU verification timed out; using verified CPU Paddle. "
+                        f"Retry with {TIMEOUT_ENV_VAR}=<seconds> keyframe setup-paddle --force "
+                        "or `keyframe setup-paddle --timeout <seconds> --force`"
+                    )
+                else:
+                    failure = f"recorded GPU runtime verification failed: {exc}"
+                    reason = "GPU verification failed; using verified CPU Paddle"
                 self.progress(f"Warning: {failure}; falling back to CPU.")
                 return self._ensure_cpu(
-                    "GPU verification failed; using verified CPU Paddle",
+                    reason,
                     previous,
                     gpu_failure=failure,
                 )
