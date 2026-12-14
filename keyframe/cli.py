@@ -788,7 +788,7 @@ def _build_setup_paddle_parser() -> argparse.ArgumentParser:
         type=_non_negative_float_arg,
         default=None,
         help=(
-            "Timeout in seconds for Paddle pip download/install commands "
+            "Timeout in seconds for Paddle runtime download/install commands "
             "(0 disables the timeout; overrides KEYFRAME_PADDLE_TIMEOUT)"
         ),
     )
