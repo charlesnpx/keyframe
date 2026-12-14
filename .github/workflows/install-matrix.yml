@@ -58,3 +58,55 @@ jobs:
         run: |
           python -m pip install pytest
           PYTHONDONTWRITEBYTECODE=1 python -m pytest -p no:cacheprovider
+      - name: Verify pip-free seedless virtualenv Paddle setup on Linux
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          rm -rf /tmp/no-pip-venv /tmp/no-pip-xdg
+          trap 'rm -rf /tmp/no-pip-venv /tmp/no-pip-xdg' EXIT
+
+          python -m venv --without-pip /tmp/no-pip-venv
+          if /tmp/no-pip-venv/bin/python -m pip --version >/dev/null 2>&1; then
+            echo "Expected /tmp/no-pip-venv to have no pip before install" >&2
+            exit 1
+          fi
+
+          UV_BIN=$(python -c "import uv; print(uv.find_uv_bin())")
+          "$UV_BIN" pip install --python /tmp/no-pip-venv/bin/python \
+            --default-index https://download.pytorch.org/whl/cpu \
+            torch==2.8.0 torchaudio==2.8.0 torchvision==0.23.0
+          "$UV_BIN" pip install --python /tmp/no-pip-venv/bin/python \
+            --extra-index-url https://download.pytorch.org/whl/cpu \
+            --index-strategy unsafe-best-match \
+            .
+
+          test -x /tmp/no-pip-venv/bin/uv
+          if /tmp/no-pip-venv/bin/python -m pip --version >/dev/null 2>&1; then
+            echo "Expected /tmp/no-pip-venv to have no pip after install" >&2
+            exit 1
+          fi
+
+          SETUP_JSON=$(
+            XDG_STATE_HOME=/tmp/no-pip-xdg/state \
+            XDG_DATA_HOME=/tmp/no-pip-xdg/data \
+            XDG_CACHE_HOME=/tmp/no-pip-xdg/cache \
+            /tmp/no-pip-venv/bin/keyframe setup-paddle --json
+          )
+          SETUP_JSON="$SETUP_JSON" /tmp/no-pip-venv/bin/python -c '
+          import json
+          import os
+
+          payload = json.loads(os.environ["SETUP_JSON"])
+          assert payload["status"] == "cpu", payload
+          assert payload["distribution"] == "paddlepaddle", payload
+          assert payload["version"] == "3.3.1", payload
+          assert payload["changed"] is True, payload
+          '
+
+          if /tmp/no-pip-venv/bin/python -m pip --version >/dev/null 2>&1; then
+            echo "Expected /tmp/no-pip-venv to have no pip after setup-paddle" >&2
+            exit 1
+          fi
+
+          rm -rf /tmp/no-pip-venv /tmp/no-pip-xdg

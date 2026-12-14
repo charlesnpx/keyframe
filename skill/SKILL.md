@@ -104,7 +104,7 @@ Extract key frames and/or a timestamped transcript from a video or audio file.
 
 ## Error handling
 
-- If `keyframe` is not found, tell the user to install it with Python 3.12: `pipx install --python python3.12 git+ssh://git@github.com/charlesnpx/keyframe.git && keyframe install-skills`
+- If `keyframe` is not found, tell the user to install it with Python 3.12 using `pipx` (`pipx install --python python3.12 git+ssh://git@github.com/charlesnpx/keyframe.git && keyframe install-skills`) or `uv tool` (`uv tool install --python 3.12 git+ssh://git@github.com/charlesnpx/keyframe.git && keyframe install-skills`)
 - If models fail to download (SSL errors), suggest: `/Applications/Python\ 3.12/Install\ Certificates.command`
 - If ffmpeg is missing (Whisper needs it), suggest: `brew install ffmpeg`
 - If Linux Paddle setup fails, run `keyframe setup-paddle --force`; use
