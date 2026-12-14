@@ -429,6 +429,39 @@ def _run_full_pipeline(
     )
     gpu_scheduler = GpuScheduler(stage_concurrency)
 
+    from keyframe.artifacts import sampling_checkpoint_path
+
+    checkpoint_file = sampling_checkpoint_path(out_dir)
+    checkpoint_ready = False
+    if predecoded is None and checkpoint_file.is_file():
+        from keyframe.pipeline.sampling_checkpoint import (
+            has_matching_sampling_checkpoint,
+        )
+
+        checkpoint_ready = has_matching_sampling_checkpoint(
+            checkpoint_file,
+            video_path=video,
+            config=_frame_config(args, device=frame_device),
+        )
+
+    will_decode = predecoded is None and not checkpoint_ready
+    active_preloader = preloader
+    owns_preloader = False
+    if active_preloader is None and will_decode:
+        paddle_runtime = getattr(args, "_paddle_runtime", None)
+        if paddle_runtime is not None:
+            from keyframe.frames import ModelPreloader, _is_macos
+
+            if not _is_macos():
+                active_preloader = ModelPreloader(
+                    device=frame_device,
+                    need_florence=True,
+                    need_ocr=True,
+                    ocr_device=getattr(args, "_ocr_device", None) or "cpu",
+                    paddle_runtime=paddle_runtime,
+                )
+                owns_preloader = True
+
     def frame_decode_runner(cancel_event=None):
         if supervisor.staging is None:
             raise RuntimeError("frame decode session did not initialize staging paths")
@@ -452,8 +485,8 @@ def _run_full_pipeline(
             frame_kwargs["predecoded"] = effective_predecoded
         if gpu_scheduler is not None:
             frame_kwargs["gpu_scheduler"] = gpu_scheduler
-        if preloader is not None:
-            frame_kwargs["preloader"] = preloader
+        if active_preloader is not None:
+            frame_kwargs["preloader"] = active_preloader
         return _run_frame_generation(
             video,
             out_dir,
@@ -462,40 +495,41 @@ def _run_full_pipeline(
             **frame_kwargs,
         )
 
-    from keyframe.artifacts import sampling_checkpoint_path
+    try:
+        if active_preloader is not None:
+            verify_ocr = getattr(active_preloader, "verify_ocr_ready", None)
+            if callable(verify_ocr) and getattr(
+                active_preloader, "needs_ocr_verification", True
+            ):
+                verify_ocr()
 
-    checkpoint_file = sampling_checkpoint_path(out_dir)
-    checkpoint_ready = False
-    if predecoded is None and checkpoint_file.is_file():
-        from keyframe.pipeline.sampling_checkpoint import (
-            has_matching_sampling_checkpoint,
+        pipeline_kwargs = {
+            "supervisor": supervisor,
+            "frame_device": frame_device,
+            "frame_runner": frame_runner,
+            "frame_decode_runner": (
+                frame_decode_runner if will_decode else None
+            ),
+            "gpu_scheduler": gpu_scheduler,
+        }
+        live_ocr_device = (
+            getattr(active_preloader, "ocr_device", None)
+            if active_preloader is not None
+            else None
         )
-
-        checkpoint_ready = has_matching_sampling_checkpoint(
-            checkpoint_file,
-            video_path=video,
-            config=_frame_config(args, device=frame_device),
+        if isinstance(live_ocr_device, str) and live_ocr_device:
+            pipeline_kwargs["ocr_device"] = live_ocr_device
+        elif hasattr(args, "_ocr_device"):
+            pipeline_kwargs["ocr_device"] = getattr(args, "_ocr_device")
+        return run_supervised_full_pipeline(
+            video,
+            out_dir,
+            preflight,
+            **pipeline_kwargs,
         )
-
-    pipeline_kwargs = {
-        "supervisor": supervisor,
-        "frame_device": frame_device,
-        "frame_runner": frame_runner,
-        "frame_decode_runner": (
-            None
-            if predecoded is not None or checkpoint_ready
-            else frame_decode_runner
-        ),
-        "gpu_scheduler": gpu_scheduler,
-    }
-    if hasattr(args, "_ocr_device"):
-        pipeline_kwargs["ocr_device"] = getattr(args, "_ocr_device")
-    return run_supervised_full_pipeline(
-        video,
-        out_dir,
-        preflight,
-        **pipeline_kwargs,
-    )
+    finally:
+        if owns_preloader and active_preloader is not None:
+            active_preloader.shutdown()
 
 
 def _frame_session(out_dir: Path, *, with_transcript: bool):

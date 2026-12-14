@@ -73,35 +73,6 @@ def _get_ocr_engine(preloader: Any, *, propagate_cuda_oom: bool = False) -> Any:
     return engine
 
 
-def _call_verify_ocr_ready(
-    verify_ocr: Callable[..., Any],
-    *,
-    propagate_cuda_oom: bool = False,
-) -> Any:
-    accepts_flag = False
-    try:
-        params = inspect.signature(verify_ocr).parameters.values()
-        accepts_flag = any(
-            param.kind == inspect.Parameter.VAR_KEYWORD
-            or (
-                param.name == "propagate_cuda_oom"
-                and param.kind
-                in (
-                    inspect.Parameter.POSITIONAL_OR_KEYWORD,
-                    inspect.Parameter.KEYWORD_ONLY,
-                )
-            )
-            for param in params
-        )
-    except (TypeError, ValueError):
-        accepts_flag = False
-    return (
-        verify_ocr(propagate_cuda_oom=propagate_cuda_oom)
-        if accepts_flag
-        else verify_ocr()
-    )
-
-
 def _candidate_batch(stage: str, candidates, metadata: dict[str, Any] | None = None) -> CandidateBatch:
     return CandidateBatch(stage=stage, candidates=candidate_records(candidates), metadata=metadata or {})
 
@@ -1427,11 +1398,10 @@ def extract_keyframes(
 
                 ran_ocr_preflight = gpu_scheduler.run_phase(
                     frame_phase_demand("frames.rescue_ocr", device=ocr_device),
-                    lambda lease: _call_verify_ocr_ready(
-                        verify_ocr,
+                    lambda lease: verify_ocr(
                         propagate_cuda_oom=bool(
                             getattr(lease, "coscheduled_at_launch", False)
-                        ),
+                        )
                     ),
                     cleanup_on_oom=lambda: (
                         preloader.shutdown(),
@@ -1440,7 +1410,7 @@ def extract_keyframes(
                     ),
                 )
             else:
-                ran_ocr_preflight = _call_verify_ocr_ready(verify_ocr)
+                ran_ocr_preflight = verify_ocr()
             if ran_ocr_preflight:
                 stage_timings["ocr_preflight"] = round(
                     time.monotonic() - t_ocr_preflight, 3

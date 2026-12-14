@@ -2338,3 +2338,70 @@ def test_faster_whisper_auto_fallback_accounts_for_running_frame_decode_handle(t
     assert cuda_result.transcript.fallback_used is True
     assert fallback_thread_budgets == [8]
     assert cuda_result.critical_path == "max(T, F_cpu) + F_gpu + M + E"
+
+
+def test_cli_full_pipeline_verifies_ocr_before_decode_and_aborts_on_failure(
+    tmp_path,
+    monkeypatch,
+):
+    from keyframe import cli, frames as frames_mod, full_pipeline
+
+    orchestrator_called = False
+    decode_called = False
+
+    def fail_if_orchestrator_runs(*_args, **_kwargs):
+        nonlocal orchestrator_called
+        orchestrator_called = True
+        raise AssertionError("run_supervised_full_pipeline must not start when OCR fails")
+
+    def fail_if_decode_runs(*_args, **_kwargs):
+        nonlocal decode_called
+        decode_called = True
+        raise AssertionError("Pass 1 decode must not start when OCR fails")
+
+    class _BrokenEngine:
+        device = "cpu"
+        runtime_selection = None
+
+        def predict(self, _image):
+            raise frames_mod.PaddleOCRRuntimeError("broken oneDNN in full pipeline")
+
+    monkeypatch.setattr(frames_mod, "_is_macos", lambda: False)
+    monkeypatch.setattr(
+        frames_mod,
+        "_load_ocr_engine",
+        lambda *_a, **_kw: _BrokenEngine(),
+    )
+    monkeypatch.setattr(
+        full_pipeline,
+        "run_supervised_full_pipeline",
+        fail_if_orchestrator_runs,
+    )
+    monkeypatch.setattr(cli, "_run_decode_phase", fail_if_decode_runs)
+
+    preflight = _preflight(
+        runtime=LINUX,
+        backend="faster-whisper",
+        transcription_device="cuda",
+        diarization_device=None,
+        speaker_detection=False,
+    )
+    args = SimpleNamespace(
+        sample_interval=0.5,
+        pass1_clusters=8,
+        similarity_threshold=0.85,
+        stage_concurrency="auto",
+        _ocr_device="cpu",
+        _paddle_runtime=SimpleNamespace(status="cpu", ocr_device="cpu"),
+    )
+
+    with pytest.raises(frames_mod.PaddleOCRRuntimeError, match="broken oneDNN in full pipeline"):
+        cli._run_full_pipeline(
+            tmp_path / "recording.mp4",
+            tmp_path / "out",
+            args,
+            preflight,
+            object(),
+        )
+    assert orchestrator_called is False
+    assert decode_called is False

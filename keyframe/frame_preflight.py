@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import importlib
+import os
 import platform
 from collections.abc import Callable
 from dataclasses import dataclass, field, replace
@@ -82,6 +83,8 @@ def preflight_frame_runtime(
     try:
         importer("keyframe.frames")
         if runtime.requires_paddle:
+            os.environ["FLAGS_use_mkldnn"] = "0"
+            os.environ.setdefault("PADDLE_PDX_DISABLE_MODEL_SOURCE_CHECK", "True")
             paddleocr = importer("paddleocr")
             constructor = getattr(paddleocr, "PaddleOCR")
             if not callable(constructor):

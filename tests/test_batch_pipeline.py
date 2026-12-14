@@ -1389,3 +1389,50 @@ def test_batch_stage_concurrency_serial_disables_prefetch_overlap(
         "extract-start:v2.mp4",
         "extract-end:v2.mp4",
     ]
+
+
+def test_batch_aborts_on_ocr_preflight_failure_before_prefetch_decodes_video_one(
+    tmp_path,
+    monkeypatch,
+):
+    v1 = _make_media_file(tmp_path, "v1.mp4")
+    out_parent = tmp_path / "batch_out"
+    decode_started = False
+
+    def fail_if_prefetch_runs(*_args, **_kwargs):
+        nonlocal decode_started
+        decode_started = True
+        raise AssertionError("prefetch decode must not start when OCR verification fails")
+
+    class _FailingPreloader:
+        needs_ocr_verification = True
+
+        def __init__(self) -> None:
+            self.shutdown_calls = 0
+
+        def verify_ocr_ready(self) -> bool:
+            raise frames_mod.PaddleOCRRuntimeError("batch OCR preflight failed")
+
+        def shutdown(self) -> None:
+            self.shutdown_calls += 1
+
+    monkeypatch.setattr(
+        frame_preflight,
+        "preflight_frame_runtime",
+        lambda: frame_preflight.FrameRuntimePlatform("Linux", "x86_64"),
+    )
+    monkeypatch.setattr(frame_preflight, "resolve_frame_execution_device", lambda _r: "cpu")
+    monkeypatch.setattr(media_preflight, "probe_media", lambda _p: _video_only_probe())
+
+    failing_preloader = _FailingPreloader()
+    args = cli._parse_batch_args([str(v1), "-o", str(out_parent), "--frames-only"])
+    with pytest.raises(frames_mod.PaddleOCRRuntimeError, match="batch OCR preflight failed"):
+        batch.run_batch(
+            args,
+            videos=args.videos,
+            preloader=failing_preloader,
+            prefetch_decode=fail_if_prefetch_runs,
+            install_signal_handlers=False,
+        )
+    assert decode_started is False
+    assert failing_preloader.shutdown_calls == 1

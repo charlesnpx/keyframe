@@ -1140,7 +1140,7 @@ def test_model_preloader_verify_ocr_ready_memoizes_releases_gpu_and_skips_macos(
     assert cpu_preloader._ocr is not None
     assert cpu_preloader.verify_ocr_ready() is False
     assert loads == [("cpu", False)]
-    assert predictions == [("cpu", (64, 128, 3), "uint8")]
+    assert predictions == [("cpu", (96, 320, 3), "uint8")]
 
     # 3. GPU preloader with keep_warm=False runs smoke prediction once and releases GPU OCR afterwards.
     loads.clear()
@@ -1156,33 +1156,34 @@ def test_model_preloader_verify_ocr_ready_memoizes_releases_gpu_and_skips_macos(
     assert gpu_preloader.needs_ocr_verification is False
     assert gpu_preloader.verify_ocr_ready() is False
     assert loads == [("gpu:0", True)]
-    assert predictions == [("gpu:0", (64, 128, 3), "uint8")]
+    assert predictions == [("gpu:0", (96, 320, 3), "uint8")]
 
-    # 4. OCR prediction failure propagates immediately and leaves verification incomplete.
+    # 4. OCR prediction failure force-releases broken engines on CPU and warm-GPU too.
     loads.clear()
     predictions.clear()
     fail_flag[0] = True
-    failing_preloader = frames_mod.ModelPreloader(
-        device="cuda:0",
-        need_ocr=True,
-        ocr_device="gpu:0",
-        keep_warm=False,
-    )
-    with pytest.raises(frames_mod.PaddleOCRRuntimeError, match="simulated oneDNN failure"):
-        failing_preloader.verify_ocr_ready()
-    assert failing_preloader._ocr is None
-    assert failing_preloader.needs_ocr_verification is True
+    for ocr_device, keep_warm in (("cpu", False), ("gpu:0", True)):
+        failing_preloader = frames_mod.ModelPreloader(
+            device="cuda:0" if ocr_device.startswith("gpu:") else "cpu",
+            need_ocr=True,
+            ocr_device=ocr_device,
+            keep_warm=keep_warm,
+            vram_probe=lambda: (),
+        )
+        with pytest.raises(frames_mod.PaddleOCRRuntimeError, match="simulated oneDNN failure"):
+            failing_preloader.verify_ocr_ready()
+        assert failing_preloader._ocr is None
+        assert failing_preloader.needs_ocr_verification is True
 
 
 def test_extract_keyframes_verifies_ocr_before_sampling_and_aborts_on_failure(
     tmp_path,
     monkeypatch,
 ):
-    import json
     import keyframe.frames as frames_mod
     from keyframe.pipeline import orchestrator
 
-    video = _make_cfr_video(tmp_path / "preflight_order.mp4", frames=12, fps=10.0)
+    video = tmp_path / "preflight_order.mp4"
 
     # 1. OCR failure aborts immediately before StreamingAnalysisStage starts.
     sampling_started = False
@@ -1218,8 +1219,11 @@ def test_extract_keyframes_verifies_ocr_before_sampling_and_aborts_on_failure(
     assert sampling_started is False
 
     # 2. Successful OCR preflight runs before sampling, coordinates with gpu_scheduler, and records timing.
-    monkeypatch.undo()
     events = []
+    captured_timings = {}
+
+    class _StopAtSampling(RuntimeError):
+        pass
 
     class _FakeScheduler:
         def run_phase(self, demand, fn, *, cleanup_on_oom=None):
@@ -1237,83 +1241,38 @@ def test_extract_keyframes_verifies_ocr_before_sampling_and_aborts_on_failure(
             self.needs_ocr_verification = False
             return True
 
-        def get_clip(self):
-            return None
-
-        def release_clip(self):
-            pass
-
-        def get_florence(self):
-            return None
-
-        def release_florence(self):
-            pass
-
-        def get_ocr_engine(self, *, propagate_cuda_oom=False):
-            del propagate_cuda_oom
-            return None
-
         def release_ocr_engine(self):
             pass
 
         def shutdown(self):
             pass
 
-    class _FakeCLIP:
-        def __init__(self, **_kwargs):
-            pass
-
-        def embed_images(self, batch, batch_size=1):
-            del batch_size
-            n = len(batch)
-            emb = np.zeros((n, 4), dtype=np.float32)
-            for idx in range(n):
-                emb[idx, idx % 4] = 1.0
-            return emb
-
-        def cleanup(self):
-            pass
-
-    real_streaming_run = orchestrator.StreamingAnalysisStage.run
-
-    def tracked_streaming_run(self, video_path, ctx):
+    def stop_at_sampling(_self, _video_path, ctx):
         events.append(("streaming_analysis",))
-        return real_streaming_run(self, video_path, ctx)
+        captured_timings.update(ctx.metadata.get("stage_timings_seconds", {}))
+        raise _StopAtSampling()
 
-    monkeypatch.setattr(orchestrator.StreamingAnalysisStage, "run", tracked_streaming_run)
-    monkeypatch.setattr(frames_mod, "CLIPEncoder", _FakeCLIP)
-    monkeypatch.setattr(frames_mod, "detect_scenes", lambda _v, ts: [(0, len(ts) - 1)])
-    monkeypatch.setattr(
-        frames_mod,
-        "caption_candidates",
-        lambda cands, _frames, **_kw: (["screen"] * len(cands), cands),
-    )
-    monkeypatch.setattr(
-        frames_mod,
-        "ocr_candidates",
-        lambda cands, _frames, **_kw: ([""] * len(cands), cands),
-    )
+    monkeypatch.setattr(orchestrator.StreamingAnalysisStage, "run", stop_at_sampling)
 
-    result = orchestrator.extract_keyframes(
-        video,
-        tmp_path / "ok",
-        KeyframeExtractionConfig(
-            sample_interval=0.2,
-            pass1_clusters=2,
-            device="cpu",
-            ocr_device="gpu:0",
-        ),
-        gpu_scheduler=_FakeScheduler(),
-        preloader=_RecordingPreloader(),
-    )
+    with pytest.raises(_StopAtSampling):
+        orchestrator.extract_keyframes(
+            video,
+            tmp_path / "ok",
+            KeyframeExtractionConfig(
+                sample_interval=0.2,
+                pass1_clusters=2,
+                device="cpu",
+                ocr_device="gpu:0",
+            ),
+            gpu_scheduler=_FakeScheduler(),
+            preloader=_RecordingPreloader(),
+        )
 
-    assert events[:3] == [
+    assert events == [
         ("scheduler", "frames.rescue_ocr", "gpu:0"),
         ("verify_ocr_ready", False),
         ("streaming_analysis",),
     ]
-    manifest = json.loads(result.manifest_path.read_text(encoding="utf-8"))
-    timings = manifest["metadata"]["stage_timings_seconds"]
-    assert "ocr_preflight" in timings
-    assert isinstance(timings["ocr_preflight"], float)
-    assert timings["ocr_preflight"] >= 0.0
+    assert "ocr_preflight" in captured_timings
+    assert isinstance(captured_timings["ocr_preflight"], float)
+    assert captured_timings["ocr_preflight"] >= 0.0

@@ -415,6 +415,38 @@ def run_batch(
         ocr_device = preflight.ocr_device
         frame_device = preflight.frame_device
 
+        warm_preloader = preloader
+
+        def _ensure_warm_preloader() -> Any:
+            nonlocal warm_preloader
+            if warm_preloader is None:
+                warm_preloader = _create_warm_preloader(
+                    frame_device=frame_device or "cpu",
+                    ocr_device=ocr_device,
+                    paddle_runtime=paddle_runtime,
+                )
+            return warm_preloader
+
+        if not transcript_only:
+            active_preloader = _ensure_warm_preloader()
+            verify_ocr = getattr(active_preloader, "verify_ocr_ready", None)
+            if callable(verify_ocr) and getattr(
+                active_preloader, "needs_ocr_verification", True
+            ):
+                try:
+                    verify_ocr()
+                except BaseException:
+                    _shutdown_preloader(warm_preloader)
+                    raise
+                live_ocr_device = getattr(active_preloader, "ocr_device", None)
+                if isinstance(live_ocr_device, str) and live_ocr_device:
+                    ocr_device = live_ocr_device
+                live_paddle_runtime = getattr(
+                    active_preloader, "paddle_runtime", None
+                )
+                if live_paddle_runtime is not None:
+                    paddle_runtime = live_paddle_runtime
+
         stage_concurrency = getattr(args, "stage_concurrency", "auto")
         if transcript_preflight is not None:
             preflight_config = getattr(transcript_preflight, "config", None)
@@ -576,20 +608,9 @@ def run_batch(
         )
         prefetch_thread.start()
 
-        warm_preloader = preloader
         results: list[BatchItemResult] = []
         used_output_dirs: set[Path] = set()
         active_item: _PrefetchedItem | None = None
-
-        def _ensure_warm_preloader() -> Any:
-            nonlocal warm_preloader
-            if warm_preloader is None:
-                warm_preloader = _create_warm_preloader(
-                    frame_device=frame_device or "cpu",
-                    ocr_device=ocr_device,
-                    paddle_runtime=paddle_runtime,
-                )
-            return warm_preloader
 
         try:
             while True:
