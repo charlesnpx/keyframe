@@ -81,6 +81,18 @@ def _is_supported_mlx_runtime() -> bool:
         return False
 
 
+def _is_unconditional_linux_x86_64_marker(marker: str) -> bool:
+    normalized = " ".join(marker.lower().replace('"', "'").split())
+    return (
+        "extra" not in normalized
+        and " or " not in normalized
+        and "!=" not in normalized
+        and " and " in normalized
+        and "sys_platform == 'linux'" in normalized
+        and "platform_machine == 'x86_64'" in normalized
+    )
+
+
 def _validate_expected_platform(expected: str) -> None:
     actual = (platform.system(), platform.machine().lower())
     if expected == "auto":
@@ -158,44 +170,29 @@ def validate_install(
                 f"unsupported platform installed MLX distributions: {unexpected}"
             )
 
-    if EXPECTED_LINUX_X86_64_PADDLE_OCR not in requirements_by_name:
-        raise InstallValidationError(
-            "installed keyframe metadata is missing the PaddleOCR dependency"
-        )
-    paddleocr_markers = [
-        requirement.partition(";")[2].lower()
-        for requirement in requirements_by_name[EXPECTED_LINUX_X86_64_PADDLE_OCR]
-    ]
-    if not any(
-        "sys_platform" in marker
-        and "linux" in marker
-        and "platform_machine" in marker
-        and "x86_64" in marker
-        for marker in paddleocr_markers
-    ):
-        raise InstallValidationError(
-            "installed paddleocr requirement is missing the Linux x86_64 platform gate"
-        )
-
-    if EXPECTED_LINUX_X86_64_UV not in requirements_by_name:
-        raise InstallValidationError(
-            "installed keyframe metadata is missing the uv dependency"
-        )
-    uv_markers = [
-        requirement.partition(";")[2].lower()
-        for requirement in requirements_by_name[EXPECTED_LINUX_X86_64_UV]
-    ]
-    if not any(
-        "sys_platform" in marker
-        and "linux" in marker
-        and "platform_machine" in marker
-        and "x86_64" in marker
-        and "extra" not in marker
-        for marker in uv_markers
-    ):
-        raise InstallValidationError(
-            "installed uv requirement is missing the unconditional Linux x86_64 platform gate"
-        )
+    for dep_name in (EXPECTED_LINUX_X86_64_PADDLE_OCR, EXPECTED_LINUX_X86_64_UV):
+        dep_requirements = requirements_by_name.get(dep_name)
+        if not dep_requirements:
+            raise InstallValidationError(
+                f"installed keyframe metadata is missing the {dep_name} dependency"
+            )
+        dep_markers = [
+            requirement.partition(";")[2] for requirement in dep_requirements
+        ]
+        if not any(
+            _is_unconditional_linux_x86_64_marker(marker) for marker in dep_markers
+        ):
+            raise InstallValidationError(
+                f"installed {dep_name} requirement is missing the unconditional Linux x86_64 platform gate"
+            )
+        if dep_name == EXPECTED_LINUX_X86_64_UV and any(
+            "extra" not in marker.lower()
+            and not _is_unconditional_linux_x86_64_marker(marker)
+            for marker in dep_markers
+        ):
+            raise InstallValidationError(
+                "installed uv requirement includes an ungated or wrong-platform Linux x86_64 entry"
+            )
 
     paddle_engine_requirements = requirements_by_name.get("paddlepaddle", [])
     if not any(
@@ -305,7 +302,6 @@ def validate_install(
         "supports_mlx": supports_mlx,
         "installed_mlx": installed_mlx,
         "linux_x86_64_paddleocr_requirement": EXPECTED_LINUX_X86_64_PADDLE_OCR,
-        "linux_x86_64_uv_requirement": EXPECTED_LINUX_X86_64_UV,
         "initial_paddle_engines": initial_paddle_engines,
         "installed_paddleocr": installed_paddleocr,
         "installed_uv": installed_uv,

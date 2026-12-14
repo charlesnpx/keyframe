@@ -9,6 +9,17 @@ from scripts import validate_install
 
 
 ROOT = Path(__file__).resolve().parents[1]
+BASE_REQUIREMENTS = [
+    "mlx==0.32.0; sys_platform == 'darwin' and platform_machine == 'arm64' and platform_release >= '23.0.0'",
+    "mlx-whisper==0.4.3; sys_platform == 'darwin' and platform_machine == 'arm64' and platform_release >= '23.0.0'",
+    "paddlepaddle==3.3.1; sys_platform == 'linux' and platform_machine == 'x86_64' and extra == 'paddle'",
+    "paddleocr; extra == 'paddle'",
+]
+VALID_REQUIREMENTS = [
+    *BASE_REQUIREMENTS,
+    "paddleocr; sys_platform == 'linux' and platform_machine == 'x86_64'",
+    "uv>=0.8.14; sys_platform == 'linux' and platform_machine == 'x86_64'",
+]
 
 
 def test_project_metadata_defers_engine_selection_but_retains_paddleocr():
@@ -27,24 +38,18 @@ def test_project_metadata_defers_engine_selection_but_retains_paddleocr():
         for requirement in dependencies
     )
     assert any(
-        requirement.startswith("paddlepaddle==3.3.1;")
-        for requirement in paddle_extra
-    )
-
-
-def test_project_metadata_declares_linux_x86_64_uv_dependency():
-    project = tomllib.loads((ROOT / "pyproject.toml").read_text())["project"]
-    dependencies = project["dependencies"]
-
-    assert any(
         requirement.startswith("uv>=0.8.14;")
         and "sys_platform == 'linux'" in requirement
         and "platform_machine == 'x86_64'" in requirement
         for requirement in dependencies
     )
+    assert any(
+        requirement.startswith("paddlepaddle==3.3.1;")
+        for requirement in paddle_extra
+    )
 
 
-def _stub_clean_install_metadata(monkeypatch, requirements):
+def _stub_clean_install_metadata(monkeypatch, requirements=VALID_REQUIREMENTS):
     monkeypatch.setattr(
         validate_install.importlib_metadata,
         "requires",
@@ -61,17 +66,7 @@ def _stub_clean_install_metadata(monkeypatch, requirements):
 
 
 def test_validate_install_accepts_gated_paddleocr_and_pinned_cpu_extra(monkeypatch):
-    _stub_clean_install_metadata(
-        monkeypatch,
-        [
-            "mlx==0.32.0; sys_platform == 'darwin' and platform_machine == 'arm64' and platform_release >= '23.0.0'",
-            "mlx-whisper==0.4.3; sys_platform == 'darwin' and platform_machine == 'arm64' and platform_release >= '23.0.0'",
-            "paddlepaddle==3.3.1; sys_platform == 'linux' and platform_machine == 'x86_64' and extra == 'paddle'",
-            "paddleocr; extra == 'paddle'",
-            "paddleocr; sys_platform == 'linux' and platform_machine == 'x86_64'",
-            "uv>=0.8.14; sys_platform == 'linux' and platform_machine == 'x86_64'",
-        ],
-    )
+    _stub_clean_install_metadata(monkeypatch)
 
     report = validate_install.validate_install()
 
@@ -79,15 +74,7 @@ def test_validate_install_accepts_gated_paddleocr_and_pinned_cpu_extra(monkeypat
 
 
 def test_validate_install_rejects_paddle_extras_without_default_linux_marker(monkeypatch):
-    _stub_clean_install_metadata(
-        monkeypatch,
-        [
-            "mlx==0.32.0; sys_platform == 'darwin' and platform_machine == 'arm64' and platform_release >= '23.0.0'",
-            "mlx-whisper==0.4.3; sys_platform == 'darwin' and platform_machine == 'arm64' and platform_release >= '23.0.0'",
-            "paddlepaddle==3.3.1; sys_platform == 'linux' and platform_machine == 'x86_64' and extra == 'paddle'",
-            "paddleocr; extra == 'paddle'",
-        ],
-    )
+    _stub_clean_install_metadata(monkeypatch, BASE_REQUIREMENTS)
 
     with pytest.raises(validate_install.InstallValidationError, match="Linux x86_64"):
         validate_install.validate_install()
@@ -99,17 +86,8 @@ def test_validate_install_reports_model_acquisition_attempted_only_on_linux_padd
 ):
     from keyframe import paddle_runtime
 
-    valid_requirements = [
-        "mlx==0.32.0; sys_platform == 'darwin' and platform_machine == 'arm64' and platform_release >= '23.0.0'",
-        "mlx-whisper==0.4.3; sys_platform == 'darwin' and platform_machine == 'arm64' and platform_release >= '23.0.0'",
-        "paddlepaddle==3.3.1; sys_platform == 'linux' and platform_machine == 'x86_64' and extra == 'paddle'",
-        "paddleocr; extra == 'paddle'",
-        "paddleocr; sys_platform == 'linux' and platform_machine == 'x86_64'",
-        "uv>=0.8.14; sys_platform == 'linux' and platform_machine == 'x86_64'",
-    ]
-
     # 1. Darwin ARM64 with setup_paddle=True: no Paddle setup, no model acquisition.
-    _stub_clean_install_metadata(monkeypatch, valid_requirements)
+    _stub_clean_install_metadata(monkeypatch)
     monkeypatch.setattr(validate_install.platform, "system", lambda: "Darwin")
     monkeypatch.setattr(validate_install.platform, "machine", lambda: "arm64")
     monkeypatch.setattr(validate_install, "_is_supported_mlx_runtime", lambda: True)
@@ -132,7 +110,7 @@ def test_validate_install_reports_model_acquisition_attempted_only_on_linux_padd
     assert darwin_report["model_acquisition_attempted"] is False
 
     # 2. Linux x86_64 with setup_paddle=False: no Paddle setup, no model acquisition.
-    _stub_clean_install_metadata(monkeypatch, valid_requirements)
+    _stub_clean_install_metadata(monkeypatch)
     monkeypatch.setattr(validate_install.platform, "system", lambda: "Linux")
     monkeypatch.setattr(validate_install.platform, "machine", lambda: "x86_64")
     linux_versions = {
@@ -198,6 +176,10 @@ def test_validate_install_reports_model_acquisition_attempted_only_on_linux_padd
             ["uv>=0.8.14; sys_platform == 'linux' and platform_machine == 'x86_64' and extra == 'paddle'"],
             "unconditional Linux x86_64 platform gate",
         ),
+        (
+            ["uv>=0.8.14; sys_platform == 'linux' or platform_machine == 'x86_64'"],
+            "unconditional Linux x86_64 platform gate",
+        ),
     ],
 )
 def test_validate_install_rejects_missing_or_improperly_gated_uv_requirement(
@@ -208,10 +190,7 @@ def test_validate_install_rejects_missing_or_improperly_gated_uv_requirement(
     _stub_clean_install_metadata(
         monkeypatch,
         [
-            "mlx==0.32.0; sys_platform == 'darwin' and platform_machine == 'arm64' and platform_release >= '23.0.0'",
-            "mlx-whisper==0.4.3; sys_platform == 'darwin' and platform_machine == 'arm64' and platform_release >= '23.0.0'",
-            "paddlepaddle==3.3.1; sys_platform == 'linux' and platform_machine == 'x86_64' and extra == 'paddle'",
-            "paddleocr; extra == 'paddle'",
+            *BASE_REQUIREMENTS,
             "paddleocr; sys_platform == 'linux' and platform_machine == 'x86_64'",
             *uv_requirements,
         ],
@@ -222,15 +201,7 @@ def test_validate_install_rejects_missing_or_improperly_gated_uv_requirement(
 
 
 def test_validate_install_rejects_unexpected_uv_on_darwin_arm64(monkeypatch):
-    valid_requirements = [
-        "mlx==0.32.0; sys_platform == 'darwin' and platform_machine == 'arm64' and platform_release >= '23.0.0'",
-        "mlx-whisper==0.4.3; sys_platform == 'darwin' and platform_machine == 'arm64' and platform_release >= '23.0.0'",
-        "paddlepaddle==3.3.1; sys_platform == 'linux' and platform_machine == 'x86_64' and extra == 'paddle'",
-        "paddleocr; extra == 'paddle'",
-        "paddleocr; sys_platform == 'linux' and platform_machine == 'x86_64'",
-        "uv>=0.8.14; sys_platform == 'linux' and platform_machine == 'x86_64'",
-    ]
-    _stub_clean_install_metadata(monkeypatch, valid_requirements)
+    _stub_clean_install_metadata(monkeypatch)
     monkeypatch.setattr(validate_install.platform, "system", lambda: "Darwin")
     monkeypatch.setattr(validate_install.platform, "machine", lambda: "arm64")
     monkeypatch.setattr(validate_install, "_is_supported_mlx_runtime", lambda: True)
@@ -251,15 +222,7 @@ def test_validate_install_rejects_unexpected_uv_on_darwin_arm64(monkeypatch):
 
 
 def test_validate_install_linux_setup_paddle_requires_usable_uv(monkeypatch, tmp_path):
-    valid_requirements = [
-        "mlx==0.32.0; sys_platform == 'darwin' and platform_machine == 'arm64' and platform_release >= '23.0.0'",
-        "mlx-whisper==0.4.3; sys_platform == 'darwin' and platform_machine == 'arm64' and platform_release >= '23.0.0'",
-        "paddlepaddle==3.3.1; sys_platform == 'linux' and platform_machine == 'x86_64' and extra == 'paddle'",
-        "paddleocr; extra == 'paddle'",
-        "paddleocr; sys_platform == 'linux' and platform_machine == 'x86_64'",
-        "uv>=0.8.14; sys_platform == 'linux' and platform_machine == 'x86_64'",
-    ]
-    _stub_clean_install_metadata(monkeypatch, valid_requirements)
+    _stub_clean_install_metadata(monkeypatch)
     monkeypatch.setattr(validate_install.platform, "system", lambda: "Linux")
     monkeypatch.setattr(validate_install.platform, "machine", lambda: "x86_64")
 
