@@ -567,23 +567,12 @@ def run_batch(
                                 ocr_device=ocr_device,
                                 frame_device=frame_device,
                             )
-                            from keyframe.artifacts import sampling_checkpoint_path
-
-                            checkpoint_ready = False
-                            checkpoint_file = sampling_checkpoint_path(predicted_out_dir)
-                            if checkpoint_file.is_file():
-                                from keyframe.pipeline.sampling_checkpoint import (
-                                    has_matching_sampling_checkpoint,
-                                )
-
-                                checkpoint_ready = has_matching_sampling_checkpoint(
-                                    checkpoint_file,
-                                    video_path=video,
-                                    config=cli._frame_config(
-                                        prefetch_args,
-                                        device=frame_device,
-                                    ),
-                                )
+                            checkpoint_ready = cli._has_matching_sampling_checkpoint(
+                                predicted_out_dir,
+                                video,
+                                prefetch_args,
+                                frame_device=frame_device,
+                            )
                             if not checkpoint_ready:
                                 if spill_parent is not None:
                                     spill_parent.mkdir(parents=True, exist_ok=True)

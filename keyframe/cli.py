@@ -394,6 +394,29 @@ def _run_frame_generation(
     return StagedFrameGeneration.from_extraction(session, result)
 
 
+def _has_matching_sampling_checkpoint(
+    out_dir: Path,
+    video: Path,
+    args: argparse.Namespace,
+    *,
+    frame_device: str | None,
+) -> bool:
+    from keyframe.artifacts import sampling_checkpoint_path
+
+    checkpoint_file = sampling_checkpoint_path(out_dir)
+    if not checkpoint_file.is_file():
+        return False
+    from keyframe.pipeline.sampling_checkpoint import (
+        has_matching_sampling_checkpoint,
+    )
+
+    return has_matching_sampling_checkpoint(
+        checkpoint_file,
+        video_path=video,
+        config=_frame_config(args, device=frame_device),
+    )
+
+
 def _run_full_pipeline(
     video: Path,
     out_dir: Path,
@@ -418,21 +441,16 @@ def _run_full_pipeline(
     )
     gpu_scheduler = GpuScheduler(stage_concurrency)
 
-    checkpoint_ready = False
-    if predecoded is None:
-        from keyframe.artifacts import sampling_checkpoint_path
-
-        checkpoint_file = sampling_checkpoint_path(out_dir)
-        if checkpoint_file.is_file():
-            from keyframe.pipeline.sampling_checkpoint import (
-                has_matching_sampling_checkpoint,
-            )
-
-            checkpoint_ready = has_matching_sampling_checkpoint(
-                checkpoint_file,
-                video_path=video,
-                config=_frame_config(args, device=frame_device),
-            )
+    checkpoint_ready = (
+        _has_matching_sampling_checkpoint(
+            out_dir,
+            video,
+            args,
+            frame_device=frame_device,
+        )
+        if predecoded is None
+        else False
+    )
 
     will_decode = predecoded is None and not checkpoint_ready
     active_preloader = preloader

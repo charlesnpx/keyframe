@@ -588,6 +588,7 @@ def _runtime_selection(tmp_path):
         ocr_device="gpu:0",
         cuda_flavor="cu130",
         reason="test",
+        runtime_dir=str(tmp_path / "runtime"),
         state_path=tmp_path / "paddle-runtime.json",
     )
 
@@ -626,6 +627,7 @@ def test_first_gpu_prediction_retries_once_on_explicit_cpu_and_records_failure(t
     recorded = load_paddle_runtime_state(tmp_path / "paddle-runtime.json")
     assert recorded.status == "cpu"
     assert recorded.pending_cpu_install
+    assert recorded.runtime_dir == str(tmp_path / "runtime")
     assert "first prediction" in recorded.gpu_failure
 
 
@@ -2255,3 +2257,45 @@ def test_create_paddle_ocr_auto_activates_saved_runtime_dir_on_linux(tmp_path, m
     assert engine.kwargs["device"] == "cpu"
     assert engine.kwargs["enable_mkldnn"] is False
     assert Path(engine.paddle_file).resolve().is_relative_to(runtime_dir.resolve())
+
+
+def test_xdg_filesystem_oserror_raises_paddle_setup_error(tmp_path):
+    blocker = tmp_path / "not-a-dir"
+    blocker.write_text("file", encoding="utf-8")
+
+    # 1. Unwritable XDG_STATE_HOME (lock/state path under a regular file).
+    env = FakePaddleEnvironment()
+    state_mgr = PaddleRuntimeManager(
+        state_path=blocker / "keyframe" / "paddle-runtime.json",
+        system="Linux",
+        machine="x86_64",
+        runner=env,
+        distribution_version=env.distribution_version,
+        gpu_probe=NvidiaProbe,
+        python_executable="python-test",
+        environ={"PATH": str(_make_executable(tmp_path / "uv-bin" / "uv").parent)},
+    )
+    with pytest.raises(PaddleSetupError, match="filesystem operation failed"):
+        state_mgr.ensure()
+
+    # 2. Unwritable XDG_DATA_HOME persists status="error" when state path is writable.
+    data_state = tmp_path / "state" / "paddle-runtime.json"
+    data_mgr = PaddleRuntimeManager(
+        state_path=data_state,
+        system="Linux",
+        machine="x86_64",
+        runner=env,
+        distribution_version=env.distribution_version,
+        gpu_probe=NvidiaProbe,
+        python_executable="python-test",
+        environ={
+            "PATH": str(_make_executable(tmp_path / "uv-bin" / "uv").parent),
+            "XDG_DATA_HOME": str(blocker),
+            "XDG_CACHE_HOME": str(tmp_path / "cache"),
+        },
+    )
+    with pytest.raises(PaddleSetupError, match="filesystem operation failed") as exc_info:
+        data_mgr.ensure()
+    assert exc_info.value.result is not None
+    assert exc_info.value.result.status == "error"
+    assert load_paddle_runtime_state(data_state).status == "error"

@@ -1715,6 +1715,12 @@ class PaddleRuntimeManager:
             else:
                 self._promote_staged_dir(staged_dir, target_dir)
                 package_changed = True
+        except OSError as exc:
+            self._fail_setup(
+                PaddleSetupError(f"Paddle runtime filesystem operation failed: {exc}"),
+                previous,
+                package_changed=package_changed,
+            )
         finally:
             if staged_dir is not None and staged_dir.exists():
                 shutil.rmtree(staged_dir, ignore_errors=True)
@@ -1892,44 +1898,49 @@ class PaddleRuntimeManager:
             if self.download_timeout is None
             else max(DEFAULT_LOCK_TIMEOUT, self.download_timeout)
         )
-        with _InterprocessLock(lock_path, timeout=lock_timeout):
-            previous = _load_state(self.state_path)
-            self._warn_if_runtime_missing(previous)
-            cached_cpu = (
-                self._try_cached_cpu(previous)
-                if not force and not verify_cached
-                else None
-            )
-            if cached_cpu is not None:
-                selection = cached_cpu
-            elif previous is not None and previous.gpu_failure and not force:
-                selection = self._ensure_cpu(
-                    "a recorded GPU failure suppresses automatic retry; use keyframe setup-paddle --force",
-                    previous,
-                    gpu_failure=previous.gpu_failure,
-                )
-            elif previous is not None and previous.status == "cpu" and not force:
-                selection = self._ensure_cpu(previous.reason, previous)
-            else:
-                cached = (
-                    self._try_cached_gpu(previous)
-                    if not force and not verify_cached and not self._custom_gpu_probe
+        try:
+            with _InterprocessLock(lock_path, timeout=lock_timeout):
+                previous = _load_state(self.state_path)
+                self._warn_if_runtime_missing(previous)
+                cached_cpu = (
+                    self._try_cached_cpu(previous)
+                    if not force and not verify_cached
                     else None
                 )
-                if cached is not None:
-                    selection = cached
+                if cached_cpu is not None:
+                    selection = cached_cpu
+                elif previous is not None and previous.gpu_failure and not force:
+                    selection = self._ensure_cpu(
+                        "a recorded GPU failure suppresses automatic retry; use keyframe setup-paddle --force",
+                        previous,
+                        gpu_failure=previous.gpu_failure,
+                    )
+                elif previous is not None and previous.status == "cpu" and not force:
+                    selection = self._ensure_cpu(previous.reason, previous)
                 else:
-                    probe = self.gpu_probe()
-                    if (
-                        probe.rocm
-                        or probe.selected_device is None
-                        or cuda_flavor_for_version(probe.cuda_version) is None
-                    ):
-                        selection = self._ensure_cpu(probe.reason, previous)
+                    cached = (
+                        self._try_cached_gpu(previous)
+                        if not force and not verify_cached and not self._custom_gpu_probe
+                        else None
+                    )
+                    if cached is not None:
+                        selection = cached
                     else:
-                        selection = self._ensure_gpu(probe, previous)
-            self._activate(selection.runtime_dir)
-            return selection
+                        probe = self.gpu_probe()
+                        if (
+                            probe.rocm
+                            or probe.selected_device is None
+                            or cuda_flavor_for_version(probe.cuda_version) is None
+                        ):
+                            selection = self._ensure_cpu(probe.reason, previous)
+                        else:
+                            selection = self._ensure_gpu(probe, previous)
+                self._activate(selection.runtime_dir)
+                return selection
+        except OSError as exc:
+            raise PaddleSetupError(
+                f"Paddle runtime filesystem operation failed: {exc}"
+            ) from exc
 
 
 def ensure_paddle_runtime(
@@ -1972,6 +1983,7 @@ def record_gpu_runtime_failure(
         changed=True,
         gpu_failure=failure,
         pending_cpu_install=True,
+        runtime_dir=selection.runtime_dir,
         state_path=path,
     )
     with _InterprocessLock(path.with_name("paddle-runtime.lock")):
