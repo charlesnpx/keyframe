@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import codecs
 import csv
+import http.client
 import importlib
 import json
 import math
@@ -12,10 +13,13 @@ import platform
 import re
 import select
 import shutil
+import socket
+import ssl
 import subprocess
 import sys
 import tempfile
 import time
+import urllib.error
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from importlib import metadata as importlib_metadata
@@ -84,6 +88,78 @@ class _PaddleCommandTimeoutError(PaddleSetupError):
     """A Paddle setup subprocess exceeded its timeout."""
 
 
+class _PaddleModelAcquisitionError(PaddleSetupError):
+    """PP-OCR model download or remote host access failed during verification."""
+
+
+class _GpuFallback(Exception):
+    def __init__(self, exc: PaddleSetupError, phase: str):
+        self.exc = exc
+        self.phase = phase
+
+
+_MODEL_ACQUISITION_EXC_ROOTS = frozenset(
+    {"requests", "urllib3", "httpx", "aiohttp", "huggingface_hub"}
+)
+_MODEL_ACQUISITION_EXC_NAMES = frozenset({
+    "RequestException",
+    "HTTPError",
+    "ClientError",
+    "HfHubHTTPError",
+    "EntryNotFoundError",
+    "FileMetadataError",
+})
+_MODEL_ACQUISITION_MSG_EXCLUSIONS = ("cuda", "cudnn", "cublas", "onednn", "mkldnn", "pir::")
+_MODEL_ACQUISITION_MSG_MARKERS = (
+    "model hoster", "failed to download", "cannot download",
+    "could not resolve host", "name or service not known", "temporary failure in name resolution",
+    "nodename nor servname", "network is unreachable", "connection refused", "connection reset",
+    "connection timed out", "remote end closed connection", "max retries exceeded",
+    "failed to establish a new connection", "offline mode",
+)
+_STDLIB_NETWORK_ERRORS = (
+    urllib.error.URLError,
+    ConnectionError,
+    TimeoutError,
+    socket.gaierror,
+    http.client.HTTPException,
+    ssl.SSLError,
+)
+_NON_ACQUISITION_ERRORS = (ImportError, NotImplementedError)
+
+
+def _is_model_acquisition_error(exc: BaseException) -> bool:
+    if isinstance(exc, _NON_ACQUISITION_ERRORS):
+        return False
+    pending: list[BaseException] = [exc]
+    seen: set[int] = set()
+    while pending:
+        current = pending.pop()
+        if id(current) in seen:
+            continue
+        seen.add(id(current))
+        if not isinstance(current, _NON_ACQUISITION_ERRORS):
+            if isinstance(current, _STDLIB_NETWORK_ERRORS):
+                return True
+            if any(
+                (getattr(cls, "__module__", "") or "").split(".", 1)[0]
+                in _MODEL_ACQUISITION_EXC_ROOTS
+                and cls.__name__ in _MODEL_ACQUISITION_EXC_NAMES
+                for cls in type(current).__mro__
+            ):
+                return True
+            lowered = str(current).lower()
+            if not any(e in lowered for e in _MODEL_ACQUISITION_MSG_EXCLUSIONS) and any(
+                m in lowered for m in _MODEL_ACQUISITION_MSG_MARKERS
+            ):
+                return True
+        if current.__cause__ is not None:
+            pending.append(current.__cause__)
+        if current.__context__ is not None:
+            pending.append(current.__context__)
+    return False
+
+
 def _resolve_download_timeout(
     download_timeout: float | int | str | None = None,
     environ: Mapping[str, str] | None = None,
@@ -99,24 +175,18 @@ def _resolve_download_timeout(
         source = "download_timeout"
     else:
         env = os.environ if environ is None else environ
-        env_raw = env.get(TIMEOUT_ENV_VAR)
-        if env_raw is None or not str(env_raw).strip():
-            return None, False
-        raw_value = str(env_raw)
+        raw_value = env.get(TIMEOUT_ENV_VAR)
         source = TIMEOUT_ENV_VAR
 
-    if isinstance(raw_value, str) and not raw_value.strip():
+    if raw_value is None or (isinstance(raw_value, str) and not raw_value.strip()):
         return None, False
 
     parsed: float | None = None
     if not isinstance(raw_value, bool):
-        if isinstance(raw_value, (int, float)):
-            parsed = float(raw_value)
-        elif isinstance(raw_value, str):
-            try:
-                parsed = float(raw_value.strip())
-            except ValueError:
-                parsed = None
+        try:
+            parsed = float(str(raw_value).strip())
+        except ValueError:
+            parsed = None
 
     if parsed is None or not math.isfinite(parsed) or parsed < 0:
         raise PaddleSetupError(
@@ -236,6 +306,29 @@ def paddle_data_dir(environ: Mapping[str, str] | None = None) -> Path:
     return root / "keyframe" / "paddle"
 
 
+def _filter_non_managed_paths(
+    paths: Sequence[str],
+    managed_root: Path,
+    *,
+    exclude: Path | None = None,
+) -> list[str]:
+    filtered: list[str] = []
+    for entry in paths:
+        resolved: Path | None = None
+        if entry:
+            try:
+                resolved = Path(entry).expanduser().resolve()
+            except OSError:
+                resolved = None
+        if resolved is not None and (
+            resolved.is_relative_to(managed_root)
+            or (exclude is not None and resolved == exclude)
+        ):
+            continue
+        filtered.append(entry)
+    return filtered
+
+
 def activate_paddle_runtime(
     runtime_dir: Path | str | None,
     *,
@@ -252,27 +345,8 @@ def activate_paddle_runtime(
         else None
     )
     managed_root = (data_dir or paddle_data_dir(environ)).expanduser().resolve()
-
-    new_path: list[str] = []
-    target_present = False
-    for entry in path_list:
-        resolved: Path | None = None
-        if entry:
-            try:
-                resolved = Path(entry).expanduser().resolve()
-            except OSError:
-                resolved = None
-        if resolved is not None and resolved.is_relative_to(managed_root):
-            if target is None or resolved != target or target_present:
-                continue
-            target_present = True
-        elif target is not None and resolved == target:
-            if target_present:
-                continue
-            target_present = True
-        new_path.append(entry)
-
-    if target is not None and not target_present:
+    new_path = _filter_non_managed_paths(path_list, managed_root, exclude=target)
+    if target is not None:
         new_path.append(str(target))
 
     if new_path != path_list:
@@ -915,10 +989,28 @@ def make_ocr_smoke_image() -> Any:
     return np.ascontiguousarray(np.asarray(canvas, dtype=np.uint8))
 
 
-def create_paddle_ocr(device: str) -> Any:
-    """Construct a PaddleOCR engine with oneDNN disabled and bounded CPU threads."""
+def configure_paddle_process_env() -> None:
     os.environ["FLAGS_use_mkldnn"] = "0"
     os.environ.setdefault("PADDLE_PDX_DISABLE_MODEL_SOURCE_CHECK", "True")
+
+
+def create_paddle_ocr(device: str) -> Any:
+    """Construct a PaddleOCR engine with oneDNN disabled and bounded CPU threads."""
+    configure_paddle_process_env()
+    if (
+        "paddle" not in sys.modules
+        and "paddleocr" not in sys.modules
+        and (platform.system(), platform.machine().lower()) == ("Linux", "x86_64")
+        and not _paddle_distributions_in_paths(sys.path)
+    ):
+        saved = load_paddle_runtime_state()
+        if (
+            saved is not None
+            and saved.usable
+            and saved.runtime_dir
+            and Path(saved.runtime_dir).parent.name == python_abi_tag()
+        ):
+            activate_paddle_runtime(saved.runtime_dir)
     resolved_threads = _resolve_paddle_cpu_threads()
     _cap_paddle_thread_env(resolved_threads)
     from paddleocr import PaddleOCR
@@ -958,7 +1050,6 @@ def run_ocr_smoke_check(engine: Any) -> list[Any] | None:
 
 _VERIFY_SCRIPT = r"""# KEYFRAME_PADDLE_VERIFY
 import json
-import os
 from pathlib import Path
 import sys
 mode = sys.argv[1]
@@ -966,8 +1057,13 @@ device = sys.argv[2]
 runtime_dir = sys.argv[3] if len(sys.argv) > 3 else ""
 if runtime_dir and runtime_dir not in sys.path:
     sys.path.append(runtime_dir)
-os.environ["FLAGS_use_mkldnn"] = "0"
-os.environ.setdefault("PADDLE_PDX_DISABLE_MODEL_SOURCE_CHECK", "True")
+from keyframe.paddle_runtime import (
+    _is_model_acquisition_error,
+    configure_paddle_process_env,
+    create_paddle_ocr,
+    run_ocr_smoke_check,
+)
+configure_paddle_process_env()
 import torch
 import paddle
 if runtime_dir:
@@ -997,8 +1093,14 @@ if mode == "gpu":
     paddle.device.cuda.synchronize()
 if value.numpy().sum() != 4:
     raise RuntimeError("Paddle tensor verification returned the wrong value")
-from keyframe.paddle_runtime import create_paddle_ocr, run_ocr_smoke_check
-run_ocr_smoke_check(create_paddle_ocr(device))
+try:
+    engine = create_paddle_ocr(device)
+    run_ocr_smoke_check(engine)
+except Exception as exc:
+    if _is_model_acquisition_error(exc):
+        print(f"OCR model acquisition failed: {type(exc).__name__}: {exc}", file=sys.stderr)
+        sys.exit(3)
+    raise
 print(json.dumps({"compiled_with_cuda": bool(paddle.is_compiled_with_cuda()), "device": device, "torch_version": getattr(torch, "__version__", None), "ocr_verified": True}))
 """
 
@@ -1075,17 +1177,9 @@ class PaddleRuntimeManager:
     def _installed(self) -> dict[str, str]:
         if self.distribution_version is _distribution_version:
             managed_root = paddle_data_dir(self._current_environ()).expanduser().resolve()
-            non_managed_paths: list[str] = []
-            for entry in sys.path:
-                resolved: Path | None = None
-                try:
-                    resolved = Path(entry).expanduser().resolve()
-                except OSError:
-                    resolved = None
-                if resolved is not None and resolved.is_relative_to(managed_root):
-                    continue
-                non_managed_paths.append(entry)
-            return _paddle_distributions_in_paths(non_managed_paths)
+            return _paddle_distributions_in_paths(
+                _filter_non_managed_paths(sys.path, managed_root)
+            )
         return {
             name: version
             for name in ("paddlepaddle", "paddlepaddle-gpu")
@@ -1123,6 +1217,27 @@ class PaddleRuntimeManager:
         self.progress(
             "Warning: Paddle runtime missing after reinstall; run `keyframe setup-paddle`"
         )
+
+    def _try_cached_cpu(
+        self,
+        previous: PaddleRuntimeSelection | None,
+    ) -> PaddleRuntimeSelection | None:
+        if (
+            previous is None
+            or previous.status != "cpu"
+            or previous.pending_cpu_install
+            or not previous.ocr_verified
+            or previous.distribution != "paddlepaddle"
+            or previous.version != PADDLE_VERSION
+            or previous.ocr_device != "cpu"
+        ):
+            return None
+        if not self._selection_is_present(previous):
+            return None
+        if previous.runtime_dir and self._installed():
+            return None
+        self.progress("Using verified Paddle CPU runtime.")
+        return replace(previous, changed=False, state_path=self.state_path)
 
     def _try_cached_gpu(
         self,
@@ -1206,6 +1321,7 @@ class PaddleRuntimeManager:
         stream_output: bool = False,
         timeout_action: str | None = None,
         env: Mapping[str, str] | None = None,
+        model_acquisition_exit_code: int | None = None,
     ) -> subprocess.CompletedProcess:
         try:
             if stream_output and self.runner is _default_runner:
@@ -1242,6 +1358,11 @@ class PaddleRuntimeManager:
             cleaned_stderr = _ANSI_ESCAPE_RE.sub("", result.stderr or "").strip()
             cleaned_stdout = _ANSI_ESCAPE_RE.sub("", result.stdout or "").strip()
             detail = cleaned_stderr or cleaned_stdout or "no command output"
+            if (
+                model_acquisition_exit_code is not None
+                and result.returncode == model_acquisition_exit_code
+            ):
+                raise _PaddleModelAcquisitionError(detail)
             if (
                 stream_output
                 and timeout_action is not None
@@ -1319,6 +1440,12 @@ class PaddleRuntimeManager:
         importlib.invalidate_caches()
         return True
 
+    @staticmethod
+    def _promote_staged_dir(staged_dir: Path, target_dir: Path) -> None:
+        if target_dir.exists():
+            shutil.rmtree(target_dir)
+        os.replace(staged_dir, target_dir)
+
     def _uv_install_to_staged_target(
         self,
         distribution: str,
@@ -1328,7 +1455,7 @@ class PaddleRuntimeManager:
         *,
         offline: bool,
         stream_output: bool,
-    ) -> None:
+    ) -> Path:
         uv_bin = self._ensure_uv()
         cache_dir.mkdir(parents=True, exist_ok=True)
         target_dir.parent.mkdir(parents=True, exist_ok=True)
@@ -1374,12 +1501,11 @@ class PaddleRuntimeManager:
                     "Paddle transition did not leave exactly the selected distribution: "
                     f"expected {expected}, found {installed}"
                 )
-            if target_dir.exists():
-                shutil.rmtree(target_dir)
-            os.replace(staged_dir, target_dir)
-        finally:
+            return staged_dir
+        except BaseException:
             if staged_dir.exists():
                 shutil.rmtree(staged_dir, ignore_errors=True)
+            raise
 
     def _install_flavor(
         self,
@@ -1388,7 +1514,7 @@ class PaddleRuntimeManager:
         target_dir: Path,
         *,
         progress_label: str,
-    ) -> None:
+    ) -> Path:
         cache_dir = uv_cache_dir(flavor, self._current_environ())
         had_cache = cache_dir.is_dir() and any(cache_dir.iterdir())
         if had_cache:
@@ -1396,7 +1522,7 @@ class PaddleRuntimeManager:
                 f"Trying cached {distribution}=={PADDLE_VERSION} ({flavor}) install from {cache_dir}..."
             )
             try:
-                self._uv_install_to_staged_target(
+                return self._uv_install_to_staged_target(
                     distribution,
                     flavor,
                     cache_dir,
@@ -1404,7 +1530,6 @@ class PaddleRuntimeManager:
                     offline=True,
                     stream_output=False,
                 )
-                return
             except _PaddleCommandTimeoutError:
                 raise
             except PaddleSetupError as exc:
@@ -1414,7 +1539,7 @@ class PaddleRuntimeManager:
                 )
         self.progress(progress_label)
         try:
-            self._uv_install_to_staged_target(
+            return self._uv_install_to_staged_target(
                 distribution,
                 flavor,
                 cache_dir,
@@ -1432,7 +1557,7 @@ class PaddleRuntimeManager:
                 f"existing uv cache ({exc}); clearing {cache_dir} and retrying..."
             )
             shutil.rmtree(cache_dir, ignore_errors=True)
-            self._uv_install_to_staged_target(
+            return self._uv_install_to_staged_target(
                 distribution,
                 flavor,
                 cache_dir,
@@ -1455,6 +1580,7 @@ class PaddleRuntimeManager:
             verify_timeout = max(DEFAULT_VERIFY_TIMEOUT, self.download_timeout)
         else:
             verify_timeout = DEFAULT_VERIFY_TIMEOUT
+        verify_env = {**self._current_environ(), "PYTHONDONTWRITEBYTECODE": "1"}
         self._run(
             (
                 self.python_executable,
@@ -1466,6 +1592,8 @@ class PaddleRuntimeManager:
             ),
             timeout=verify_timeout,
             timeout_action=f"verifying Paddle {status} runtime ({device})",
+            env=verify_env,
+            model_acquisition_exit_code=3,
         )
 
     def _persist(
@@ -1488,8 +1616,12 @@ class PaddleRuntimeManager:
         previous: PaddleRuntimeSelection | None,
         *,
         package_changed: bool = False,
-        gpu_failure: str | None = None,
     ) -> NoReturn:
+        preserved_gpu_failure = (
+            previous.gpu_failure
+            if previous is not None and previous.status in {"cpu", "error"}
+            else None
+        )
         result = PaddleRuntimeSelection(
             schema_version=STATE_SCHEMA_VERSION,
             status="error",
@@ -1498,11 +1630,96 @@ class PaddleRuntimeManager:
             ocr_device=None,
             cuda_flavor=None,
             reason=f"no usable Paddle runtime: {exc}",
-            gpu_failure=gpu_failure,
+            gpu_failure=preserved_gpu_failure,
             state_path=self.state_path,
         )
         result = self._persist(result, previous, package_changed=package_changed)
         raise PaddleSetupError(result.reason, result) from exc
+
+    def _ensure_target(
+        self,
+        *,
+        status: str,
+        distribution: str,
+        flavor: str,
+        ocr_device: str,
+        target_dir: Path,
+        previous: PaddleRuntimeSelection | None,
+        allow_legacy_venv: bool,
+        install_progress_label: str,
+        fallback_on_error: bool = False,
+    ) -> tuple[Path | None, bool]:
+        package_changed = False
+        expected = {distribution: PADDLE_VERSION}
+
+        existing_isolated = _distributions_in_dir(target_dir) == expected
+        if existing_isolated or allow_legacy_venv:
+            existing_dir = target_dir if existing_isolated else None
+            if existing_dir is not None:
+                try:
+                    package_changed = self._uninstall_venv_paddle()
+                except PaddleSetupError as exc:
+                    self._fail_setup(exc, previous, package_changed=package_changed)
+            try:
+                self._verify(status, ocr_device, runtime_dir=existing_dir)
+            except _PaddleModelAcquisitionError as exc:
+                self._fail_setup(exc, previous, package_changed=package_changed)
+            except _PaddleCommandTimeoutError as exc:
+                if fallback_on_error:
+                    raise _GpuFallback(exc, "verification") from exc
+                self._fail_setup(exc, previous, package_changed=package_changed)
+            except PaddleSetupError as exc:
+                if existing_dir is not None:
+                    self._remove_target_dir(existing_dir)
+                if fallback_on_error:
+                    raise _GpuFallback(exc, "verification") from exc
+            else:
+                return existing_dir, package_changed
+
+        try:
+            self._ensure_uv()
+        except PaddleSetupError as exc:
+            self._fail_setup(exc, previous, package_changed=package_changed)
+
+        staged_dir: Path | None = None
+        try:
+            try:
+                staged_dir = self._install_flavor(
+                    distribution,
+                    flavor,
+                    target_dir,
+                    progress_label=install_progress_label,
+                )
+            except PaddleSetupError as exc:
+                if fallback_on_error:
+                    raise _GpuFallback(exc, "setup") from exc
+                self._fail_setup(exc, previous, package_changed=package_changed)
+
+            try:
+                if self._uninstall_venv_paddle():
+                    package_changed = True
+            except PaddleSetupError as exc:
+                self._fail_setup(exc, previous, package_changed=package_changed)
+
+            try:
+                self._verify(status, ocr_device, runtime_dir=staged_dir)
+            except _PaddleModelAcquisitionError as exc:
+                if staged_dir is not None and staged_dir.exists():
+                    self._promote_staged_dir(staged_dir, target_dir)
+                    package_changed = True
+                self._fail_setup(exc, previous, package_changed=package_changed)
+            except PaddleSetupError as exc:
+                if fallback_on_error:
+                    raise _GpuFallback(exc, "setup") from exc
+                self._fail_setup(exc, previous, package_changed=package_changed)
+            else:
+                self._promote_staged_dir(staged_dir, target_dir)
+                package_changed = True
+        finally:
+            if staged_dir is not None and staged_dir.exists():
+                shutil.rmtree(staged_dir, ignore_errors=True)
+
+        return target_dir, package_changed
 
     def _ensure_cpu(
         self,
@@ -1511,75 +1728,17 @@ class PaddleRuntimeManager:
         *,
         gpu_failure: str | None = None,
     ) -> PaddleRuntimeSelection:
-        target_dir = self._target_dir("cpu")
-        package_changed = False
-        runtime_dir: Path | None = None
-        verified = False
-
-        if _distributions_in_dir(target_dir) == {"paddlepaddle": PADDLE_VERSION}:
-            try:
-                package_changed = self._uninstall_venv_paddle()
-            except PaddleSetupError as exc:
-                self._fail_setup(
-                    exc,
-                    previous,
-                    package_changed=package_changed,
-                    gpu_failure=gpu_failure,
-                )
-            try:
-                self._verify("cpu", "cpu", runtime_dir=target_dir)
-            except _PaddleCommandTimeoutError as exc:
-                self._fail_setup(
-                    exc,
-                    previous,
-                    package_changed=package_changed,
-                    gpu_failure=gpu_failure,
-                )
-            except PaddleSetupError:
-                self._remove_target_dir(target_dir)
-            else:
-                runtime_dir = target_dir
-                verified = True
-        elif self._installed() == {"paddlepaddle": PADDLE_VERSION}:
-            try:
-                self._verify("cpu", "cpu", runtime_dir=None)
-            except _PaddleCommandTimeoutError as exc:
-                self._fail_setup(
-                    exc,
-                    previous,
-                    package_changed=False,
-                    gpu_failure=gpu_failure,
-                )
-            except PaddleSetupError:
-                pass
-            else:
-                verified = True
-
-        if not verified:
-            installed_target = False
-            try:
-                self._ensure_uv()
-                self._install_flavor(
-                    "paddlepaddle",
-                    "cpu",
-                    target_dir,
-                    progress_label="Installing pinned Paddle CPU fallback...",
-                )
-                installed_target = True
-                package_changed = True
-                self._uninstall_venv_paddle()
-                self._verify("cpu", "cpu", runtime_dir=target_dir)
-            except PaddleSetupError as exc:
-                if installed_target:
-                    self._remove_target_dir(target_dir)
-                self._fail_setup(
-                    exc,
-                    previous,
-                    package_changed=package_changed,
-                    gpu_failure=gpu_failure,
-                )
-            runtime_dir = target_dir
-
+        runtime_dir, package_changed = self._ensure_target(
+            status="cpu",
+            distribution="paddlepaddle",
+            flavor="cpu",
+            ocr_device="cpu",
+            target_dir=self._target_dir("cpu"),
+            previous=previous,
+            allow_legacy_venv=self._installed() == {"paddlepaddle": PADDLE_VERSION},
+            install_progress_label="Installing pinned Paddle CPU fallback...",
+            fallback_on_error=False,
+        )
         self.progress("Paddle CPU runtime is ready.")
         return self._persist(
             PaddleRuntimeSelection(
@@ -1633,6 +1792,35 @@ class PaddleRuntimeManager:
             return self._ensure_cpu(probe.reason, previous)
         ocr_device = f"gpu:{device.logical_index}"
         target_dir = self._target_dir(flavor)
+        recorded_match = (
+            previous is not None
+            and previous.status == "gpu"
+            and previous.version == PADDLE_VERSION
+            and previous.cuda_flavor == flavor
+            and previous.ocr_device == ocr_device
+            and not previous.gpu_failure
+        )
+        try:
+            runtime_dir, package_changed = self._ensure_target(
+                status="gpu",
+                distribution="paddlepaddle-gpu",
+                flavor=flavor,
+                ocr_device=ocr_device,
+                target_dir=target_dir,
+                previous=previous,
+                allow_legacy_venv=(
+                    recorded_match
+                    and previous is not None
+                    and previous.runtime_dir is None
+                    and self._installed() == {"paddlepaddle-gpu": PADDLE_VERSION}
+                ),
+                install_progress_label=f"Installing Paddle GPU {flavor} for {ocr_device}...",
+                fallback_on_error=True,
+            )
+        except _GpuFallback as fallback:
+            return self._fallback_gpu_to_cpu(
+                fallback.exc, previous, phase=fallback.phase
+            )
         runtime_fingerprint = _build_runtime_fingerprint(
             distribution="paddlepaddle-gpu",
             version=PADDLE_VERSION,
@@ -1642,88 +1830,27 @@ class PaddleRuntimeManager:
             driver_version=device.driver_version,
             cuda_flavor=flavor,
         )
-        desired = PaddleRuntimeSelection(
-            schema_version=STATE_SCHEMA_VERSION,
-            status="gpu",
-            distribution="paddlepaddle-gpu",
-            version=PADDLE_VERSION,
-            ocr_device=ocr_device,
-            cuda_flavor=flavor,
-            reason=(
-                f"selected {device.name} (compute capability "
-                f"{device.capability[0]}.{device.capability[1]}) with {flavor}"
-            ),
-            runtime_fingerprint=runtime_fingerprint,
-            runtime_dir=str(target_dir),
-            ocr_verified=True,
-            state_path=self.state_path,
-        )
-        recorded_match = (
-            previous is not None
-            and previous.status == "gpu"
-            and previous.version == PADDLE_VERSION
-            and previous.cuda_flavor == flavor
-            and previous.ocr_device == ocr_device
-            and not previous.gpu_failure
-        )
-        existing_isolated = _distributions_in_dir(target_dir) == {
-            "paddlepaddle-gpu": PADDLE_VERSION
-        }
-        existing_legacy = (
-            not existing_isolated
-            and recorded_match
-            and previous is not None
-            and previous.runtime_dir is None
-            and self._installed() == {"paddlepaddle-gpu": PADDLE_VERSION}
-        )
-        if existing_isolated or existing_legacy:
-            existing_dir: Path | None = target_dir if existing_isolated else None
-            package_changed = False
-            if existing_dir is not None:
-                try:
-                    package_changed = self._uninstall_venv_paddle()
-                except PaddleSetupError as exc:
-                    self._fail_setup(exc, previous)
-            try:
-                self._verify("gpu", ocr_device, runtime_dir=existing_dir)
-                self.progress(f"Paddle GPU runtime is ready on {ocr_device} ({flavor}).")
-                return self._persist(
-                    replace(
-                        desired,
-                        runtime_dir=str(existing_dir) if existing_dir is not None else None,
-                    ),
-                    previous,
-                    package_changed=package_changed,
-                )
-            except PaddleSetupError as exc:
-                if existing_dir is not None and not isinstance(
-                    exc, _PaddleCommandTimeoutError
-                ):
-                    self._remove_target_dir(existing_dir)
-                return self._fallback_gpu_to_cpu(exc, previous, phase="verification")
-
-        try:
-            self._ensure_uv()
-        except PaddleSetupError as exc:
-            self._fail_setup(exc, previous)
-
-        package_changed = False
-        try:
-            self._install_flavor(
-                "paddlepaddle-gpu",
-                flavor,
-                target_dir,
-                progress_label=f"Installing Paddle GPU {flavor} for {ocr_device}...",
-            )
-            package_changed = True
-            self._uninstall_venv_paddle()
-            self._verify("gpu", ocr_device, runtime_dir=target_dir)
-        except PaddleSetupError as exc:
-            if package_changed:
-                self._remove_target_dir(target_dir)
-            return self._fallback_gpu_to_cpu(exc, previous, phase="setup")
         self.progress(f"Paddle GPU runtime is ready on {ocr_device} ({flavor}).")
-        return self._persist(desired, previous, package_changed=package_changed)
+        return self._persist(
+            PaddleRuntimeSelection(
+                schema_version=STATE_SCHEMA_VERSION,
+                status="gpu",
+                distribution="paddlepaddle-gpu",
+                version=PADDLE_VERSION,
+                ocr_device=ocr_device,
+                cuda_flavor=flavor,
+                reason=(
+                    f"selected {device.name} (compute capability "
+                    f"{device.capability[0]}.{device.capability[1]}) with {flavor}"
+                ),
+                runtime_fingerprint=runtime_fingerprint,
+                runtime_dir=str(runtime_dir) if runtime_dir is not None else None,
+                ocr_verified=True,
+                state_path=self.state_path,
+            ),
+            previous,
+            package_changed=package_changed,
+        )
 
     def ensure(
         self,
@@ -1768,7 +1895,14 @@ class PaddleRuntimeManager:
         with _InterprocessLock(lock_path, timeout=lock_timeout):
             previous = _load_state(self.state_path)
             self._warn_if_runtime_missing(previous)
-            if previous is not None and previous.gpu_failure and not force:
+            cached_cpu = (
+                self._try_cached_cpu(previous)
+                if not force and not verify_cached
+                else None
+            )
+            if cached_cpu is not None:
+                selection = cached_cpu
+            elif previous is not None and previous.gpu_failure and not force:
                 selection = self._ensure_cpu(
                     "a recorded GPU failure suppresses automatic retry; use keyframe setup-paddle --force",
                     previous,

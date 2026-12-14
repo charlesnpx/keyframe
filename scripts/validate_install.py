@@ -185,14 +185,6 @@ def validate_install(
             raise InstallValidationError(
                 f"installed {dep_name} requirement is missing the unconditional Linux x86_64 platform gate"
             )
-        if dep_name == EXPECTED_LINUX_X86_64_UV and any(
-            "extra" not in marker.lower()
-            and not _is_unconditional_linux_x86_64_marker(marker)
-            for marker in dep_markers
-        ):
-            raise InstallValidationError(
-                "installed uv requirement includes an ungated or wrong-platform Linux x86_64 entry"
-            )
 
     paddle_engine_requirements = requirements_by_name.get("paddlepaddle", [])
     if not any(

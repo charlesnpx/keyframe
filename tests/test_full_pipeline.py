@@ -2340,9 +2340,11 @@ def test_faster_whisper_auto_fallback_accounts_for_running_frame_decode_handle(t
     assert cuda_result.critical_path == "max(T, F_cpu) + F_gpu + M + E"
 
 
+@pytest.mark.parametrize("with_checkpoint", [False, True])
 def test_cli_full_pipeline_verifies_ocr_before_decode_and_aborts_on_failure(
     tmp_path,
     monkeypatch,
+    with_checkpoint,
 ):
     from keyframe import cli, frames as frames_mod, full_pipeline
 
@@ -2394,14 +2396,36 @@ def test_cli_full_pipeline_verifies_ocr_before_decode_and_aborts_on_failure(
         _ocr_device="cpu",
         _paddle_runtime=SimpleNamespace(status="cpu", ocr_device="cpu"),
     )
+    video = tmp_path / "recording.mp4"
+    out_dir = tmp_path / "out"
+    if with_checkpoint:
+        import numpy as np
+        from keyframe.artifacts import sampling_checkpoint_path
+        from keyframe.pipeline.contracts import FeatureOutput, FrameStore, SampleTable, SamplingOutput
+        from keyframe.pipeline.sampling_checkpoint import write_sampling_checkpoint
+
+        video.write_bytes(b"checkpointed-video")
+        write_sampling_checkpoint(
+            sampling_checkpoint_path(out_dir),
+            video_path=video,
+            config=cli._frame_config(args, device="cuda"),
+            sampling=SamplingOutput(
+                frame_store=FrameStore(frames=[]),
+                samples=SampleTable(timestamps=[0.0, 0.5], frame_indices=[0, 15]),
+            ),
+            features=FeatureOutput(
+                dhashes=[1, 2],
+                clip_embeddings=np.zeros((2, 4), dtype=np.float32),
+                frame_metrics=None,
+                source_sharpness=[],
+                pixel_digests=[],
+                frame_sizes=[],
+                sampling_timing={"source": "decoder_presentation_time"},
+                detected_scenes=None,
+            ),
+        )
 
     with pytest.raises(frames_mod.PaddleOCRRuntimeError, match="broken oneDNN in full pipeline"):
-        cli._run_full_pipeline(
-            tmp_path / "recording.mp4",
-            tmp_path / "out",
-            args,
-            preflight,
-            object(),
-        )
+        cli._run_full_pipeline(video, out_dir, args, preflight, object())
     assert orchestrator_called is False
     assert decode_called is False

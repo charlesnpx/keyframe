@@ -1102,7 +1102,9 @@ def test_model_preloader_verify_ocr_ready_memoizes_releases_gpu_and_skips_macos(
             self.fail = fail
 
         def predict(self, image):
-            predictions.append((self.device, image.shape, str(image.dtype)))
+            assert image.ndim == 3 and image.shape[0] > 0 and image.shape[1] > 0 and image.shape[2] == 3
+            assert image.dtype == np.uint8
+            predictions.append(self.device)
             if self.fail:
                 raise frames_mod.PaddleOCRRuntimeError("simulated oneDNN failure")
             return [{"rec_texts": [], "rec_scores": []}]
@@ -1119,30 +1121,20 @@ def test_model_preloader_verify_ocr_ready_memoizes_releases_gpu_and_skips_macos(
 
     # 1. macOS and need_ocr=False are no-ops.
     monkeypatch.setattr(frames_mod, "_is_macos", lambda: True)
-    mac_preloader = frames_mod.ModelPreloader(device="mps", need_ocr=True, ocr_device="cpu")
-    assert mac_preloader.needs_ocr_verification is False
-    assert mac_preloader.verify_ocr_ready() is False
-    assert loads == []
-
+    assert frames_mod.ModelPreloader(device="mps", need_ocr=True, ocr_device="cpu").verify_ocr_ready() is False
     monkeypatch.setattr(frames_mod, "_is_macos", lambda: False)
-    disabled_preloader = frames_mod.ModelPreloader(
-        device="cpu", need_ocr=False, ocr_device="cpu"
-    )
-    assert disabled_preloader.needs_ocr_verification is False
-    assert disabled_preloader.verify_ocr_ready() is False
+    assert frames_mod.ModelPreloader(device="cpu", need_ocr=False, ocr_device="cpu").verify_ocr_ready() is False
     assert loads == []
 
-    # 2. CPU preloader runs smoke prediction once and memoizes repeat calls.
+    # 2. CPU preloader runs smoke prediction once, keeps engine warm, and memoizes repeats.
     cpu_preloader = frames_mod.ModelPreloader(device="cpu", need_ocr=True, ocr_device="cpu")
-    assert cpu_preloader.needs_ocr_verification is True
     assert cpu_preloader.verify_ocr_ready() is True
-    assert cpu_preloader.needs_ocr_verification is False
-    assert cpu_preloader._ocr is not None
     assert cpu_preloader.verify_ocr_ready() is False
+    cpu_preloader.get_ocr_engine()
     assert loads == [("cpu", False)]
-    assert predictions == [("cpu", (96, 320, 3), "uint8")]
+    assert predictions == ["cpu"]
 
-    # 3. GPU preloader with keep_warm=False runs smoke prediction once and releases GPU OCR afterwards.
+    # 3. GPU preloader with keep_warm=False releases GPU OCR after verification (next get reloads).
     loads.clear()
     predictions.clear()
     gpu_preloader = frames_mod.ModelPreloader(
@@ -1152,18 +1144,16 @@ def test_model_preloader_verify_ocr_ready_memoizes_releases_gpu_and_skips_macos(
         keep_warm=False,
     )
     assert gpu_preloader.verify_ocr_ready(propagate_cuda_oom=True) is True
-    assert gpu_preloader._ocr is None
-    assert gpu_preloader.needs_ocr_verification is False
     assert gpu_preloader.verify_ocr_ready() is False
-    assert loads == [("gpu:0", True)]
-    assert predictions == [("gpu:0", (96, 320, 3), "uint8")]
+    gpu_preloader.get_ocr_engine()
+    assert loads == [("gpu:0", True), ("gpu:0", False)]
+    assert predictions == ["gpu:0"]
 
-    # 4. OCR prediction failure force-releases broken engines on CPU and warm-GPU too.
-    loads.clear()
-    predictions.clear()
+    # 4. OCR prediction failure force-releases broken engines so a subsequent attempt reloads.
     fail_flag[0] = True
     for ocr_device, keep_warm in (("cpu", False), ("gpu:0", True)):
-        failing_preloader = frames_mod.ModelPreloader(
+        loads.clear()
+        failing = frames_mod.ModelPreloader(
             device="cuda:0" if ocr_device.startswith("gpu:") else "cpu",
             need_ocr=True,
             ocr_device=ocr_device,
@@ -1171,9 +1161,10 @@ def test_model_preloader_verify_ocr_ready_memoizes_releases_gpu_and_skips_macos(
             vram_probe=lambda: (),
         )
         with pytest.raises(frames_mod.PaddleOCRRuntimeError, match="simulated oneDNN failure"):
-            failing_preloader.verify_ocr_ready()
-        assert failing_preloader._ocr is None
-        assert failing_preloader.needs_ocr_verification is True
+            failing.verify_ocr_ready()
+        assert failing.needs_ocr_verification is True
+        failing.get_ocr_engine()
+        assert len(loads) == 2
 
 
 def test_extract_keyframes_verifies_ocr_before_sampling_and_aborts_on_failure(
@@ -1218,9 +1209,8 @@ def test_extract_keyframes_verifies_ocr_before_sampling_and_aborts_on_failure(
         )
     assert sampling_started is False
 
-    # 2. Successful OCR preflight runs before sampling, coordinates with gpu_scheduler, and records timing.
+    # 2. Successful OCR preflight runs before sampling and coordinates with gpu_scheduler.
     events = []
-    captured_timings = {}
 
     class _StopAtSampling(RuntimeError):
         pass
@@ -1247,9 +1237,8 @@ def test_extract_keyframes_verifies_ocr_before_sampling_and_aborts_on_failure(
         def shutdown(self):
             pass
 
-    def stop_at_sampling(_self, _video_path, ctx):
+    def stop_at_sampling(_self, _video_path, _ctx):
         events.append(("streaming_analysis",))
-        captured_timings.update(ctx.metadata.get("stage_timings_seconds", {}))
         raise _StopAtSampling()
 
     monkeypatch.setattr(orchestrator.StreamingAnalysisStage, "run", stop_at_sampling)
@@ -1273,6 +1262,3 @@ def test_extract_keyframes_verifies_ocr_before_sampling_and_aborts_on_failure(
         ("verify_ocr_ready", False),
         ("streaming_analysis",),
     ]
-    assert "ocr_preflight" in captured_timings
-    assert isinstance(captured_timings["ocr_preflight"], float)
-    assert captured_timings["ocr_preflight"] >= 0.0

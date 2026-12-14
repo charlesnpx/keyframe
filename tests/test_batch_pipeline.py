@@ -1438,21 +1438,38 @@ def test_batch_aborts_on_ocr_preflight_failure_before_prefetch_decodes_video_one
     assert failing_preloader.shutdown_calls == 1
 
 
+def _write_minimal_sampling_checkpoint(out_dir: Path, video: Path, args) -> None:
+    import numpy as np
+    from keyframe.artifacts import sampling_checkpoint_path
+    from keyframe.pipeline.contracts import FeatureOutput, FrameStore, SampleTable, SamplingOutput
+    from keyframe.pipeline.sampling_checkpoint import write_sampling_checkpoint
+
+    out_dir.mkdir(parents=True, exist_ok=True)
+    write_sampling_checkpoint(
+        sampling_checkpoint_path(out_dir),
+        video_path=video,
+        config=cli._frame_config(args, device="cpu"),
+        sampling=SamplingOutput(
+            frame_store=FrameStore(frames=[]),
+            samples=SampleTable(timestamps=[0.0, 0.5], frame_indices=[0, 15]),
+        ),
+        features=FeatureOutput(
+            dhashes=[1, 2],
+            clip_embeddings=np.zeros((2, 4), dtype=np.float32),
+            frame_metrics=None,
+            source_sharpness=[],
+            pixel_digests=[],
+            frame_sizes=[],
+            sampling_timing={"source": "decoder_presentation_time"},
+            detected_scenes=None,
+        ),
+    )
+
+
 def test_batch_prefetch_skips_decode_when_matching_sampling_checkpoint_exists(
     tmp_path,
     monkeypatch,
 ):
-    import numpy as np
-
-    from keyframe.artifacts import sampling_checkpoint_path
-    from keyframe.pipeline.contracts import (
-        FeatureOutput,
-        FrameStore,
-        SampleTable,
-        SamplingOutput,
-    )
-    from keyframe.pipeline.sampling_checkpoint import write_sampling_checkpoint
-
     v1 = _make_media_file(tmp_path, "resumed.mp4")
     v2 = _make_media_file(tmp_path, "fresh.mp4")
     out_parent = tmp_path / "batch_out"
@@ -1469,27 +1486,7 @@ def test_batch_prefetch_skips_decode_when_matching_sampling_checkpoint_exists(
             str(spill_root),
         ]
     )
-    v1_out = out_parent / "resumed_extracted"
-    v1_out.mkdir(parents=True)
-    write_sampling_checkpoint(
-        sampling_checkpoint_path(v1_out),
-        video_path=v1,
-        config=cli._frame_config(args, device="cpu"),
-        sampling=SamplingOutput(
-            frame_store=FrameStore(frames=[]),
-            samples=SampleTable(timestamps=[0.0, 0.5], frame_indices=[0, 15]),
-        ),
-        features=FeatureOutput(
-            dhashes=[1, 2],
-            clip_embeddings=np.zeros((2, 4), dtype=np.float32),
-            frame_metrics=None,
-            source_sharpness=[10.0, 12.0],
-            pixel_digests=["aa", "bb"],
-            frame_sizes=[(640, 360), (640, 360)],
-            sampling_timing={"source": "decoder_presentation_time"},
-            detected_scenes=None,
-        ),
-    )
+    _write_minimal_sampling_checkpoint(out_parent / "resumed_extracted", v1, args)
 
     decoded_videos: list[str] = []
     seen_predecoded: list[tuple[str, bool]] = []
@@ -1525,3 +1522,54 @@ def test_batch_prefetch_skips_decode_when_matching_sampling_checkpoint_exists(
     assert decoded_videos == ["fresh.mp4"]
     assert seen_predecoded == [("resumed.mp4", False), ("fresh.mp4", True)]
     assert list(spill_root.glob("keyframe-prefetch-*")) == []
+
+
+def test_batch_failed_prefetch_keeps_same_stem_checkpoint_dir_aligned(
+    tmp_path,
+    monkeypatch,
+):
+    dir_a, dir_b = tmp_path / "a", tmp_path / "b"
+    dir_a.mkdir()
+    dir_b.mkdir()
+    v1 = _make_media_file(dir_a, "clip.mp4")
+    v2 = _make_media_file(dir_b, "clip.mp4")
+    out_parent = tmp_path / "batch_out"
+    args = cli._parse_batch_args([str(v1), str(v2), "-o", str(out_parent), "--frames-only"])
+
+    v2_out = out_parent / "clip_extracted"
+    _write_minimal_sampling_checkpoint(v2_out, v2, args)
+    decoded_paths: list[Path] = []
+
+    def fake_prefetch_decode(video, _video_args, *, frame_device, spill_dir, stop_event):
+        del frame_device, spill_dir, stop_event
+        decoded_paths.append(Path(video))
+        if Path(video) == v1.resolve():
+            raise RuntimeError("corrupt first clip")
+        raise AssertionError("v2 should have matched sampling checkpoint in clip_extracted")
+
+    monkeypatch.setattr(
+        frame_preflight,
+        "preflight_frame_runtime",
+        lambda: frame_preflight.FrameRuntimePlatform("Darwin", "arm64"),
+    )
+    monkeypatch.setattr(frame_preflight, "resolve_frame_execution_device", lambda _r: "cpu")
+    monkeypatch.setattr(media_preflight, "probe_media", lambda _p: _video_only_probe())
+    monkeypatch.setattr(
+        "keyframe.pipeline.extract_keyframes",
+        lambda video, output_dir, _cfg, **_kw: _write_staged_frame_result(
+            Path(output_dir), Path(video).stem
+        ),
+    )
+
+    run_result = batch.run_batch(
+        args,
+        videos=args.videos,
+        preloader=_StubWarmPreloader(),
+        prefetch_decode=fake_prefetch_decode,
+        install_signal_handlers=False,
+    )
+
+    assert run_result.exit_code == 1
+    assert [r.status for r in run_result.results] == ["error", "ok"]
+    assert run_result.results[1].output_dir == str(v2_out.resolve())
+    assert decoded_paths == [v1.resolve()]

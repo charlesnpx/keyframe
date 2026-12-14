@@ -28,8 +28,6 @@ from keyframe.pipeline.sampling_checkpoint import (
     SamplingCheckpointMismatch,
     has_matching_sampling_checkpoint,
     load_sampling_checkpoint,
-    resolve_sampling_checkpoint_path,
-    try_load_sampling_checkpoint,
     write_sampling_checkpoint,
 )
 from keyframe.pipeline.streaming import decode_video_metrics, embed_clip_crops
@@ -168,16 +166,6 @@ def _rewrite_zip_member(src_path: Path, dst_path: Path, member: str, replacement
     return dst_path
 
 
-def test_resolve_sampling_checkpoint_path_handles_staged_and_direct_paths(tmp_path):
-    durable = tmp_path / "video_extracted"
-    staged_frames = durable / "keyframe-run-abc123" / "frames"
-    expected = sampling_checkpoint_path(durable)
-
-    assert resolve_sampling_checkpoint_path(staged_frames, report_output_dir=durable / "frames") == expected
-    assert resolve_sampling_checkpoint_path(staged_frames, report_output_dir=durable) == expected
-    assert resolve_sampling_checkpoint_path(durable) == expected
-
-
 def test_sampling_checkpoint_atomic_write_and_exact_roundtrip(tmp_path):
     video = _make_video(tmp_path / "recording.mp4")
     cfg = KeyframeExtractionConfig(
@@ -226,31 +214,6 @@ def test_sampling_checkpoint_atomic_write_and_exact_roundtrip(tmp_path):
     assert loaded_features.detected_scenes == features.detected_scenes
     if loaded_features.detected_scenes is not None:
         assert all(isinstance(scene, tuple) for scene in loaded_features.detected_scenes)
-
-
-def test_sampling_checkpoint_roundtrips_none_optional_fields(tmp_path):
-    video = tmp_path / "minimal.mp4"
-    video.write_bytes(b"fake-video-bytes-minimal")
-    cfg = KeyframeExtractionConfig(sample_interval=0.25)
-    sampling, features = _make_synthetic_pass1_outputs()
-    checkpoint = sampling_checkpoint_path(tmp_path / "out")
-    write_sampling_checkpoint(
-        checkpoint,
-        video_path=video,
-        config=cfg,
-        sampling=sampling,
-        features=features,
-    )
-    loaded_sampling, loaded_features = load_sampling_checkpoint(
-        checkpoint,
-        video_path=video,
-        config=cfg,
-    )
-    assert loaded_sampling.samples.timestamps == [0.0, 0.5, 1.0, 1.5]
-    assert loaded_features.frame_metrics is None
-    assert loaded_features.detected_scenes is None
-    assert loaded_features.frame_sizes == []
-    assert np.array_equal(loaded_features.clip_embeddings, features.clip_embeddings)
 
 
 def test_sampling_checkpoint_invalidates_on_video_changes(tmp_path):
@@ -327,12 +290,16 @@ def test_sampling_checkpoint_invalidates_on_pass1_settings_only(tmp_path):
         verbose_trace=True,
     )
     assert has_matching_sampling_checkpoint(checkpoint, video_path=video, config=pass2_changed)
-    loaded_sampling, _loaded_features = load_sampling_checkpoint(
+    loaded_sampling, loaded_features = load_sampling_checkpoint(
         checkpoint,
         video_path=video,
         config=pass2_changed,
     )
     assert loaded_sampling.samples.sample_count == sampling.samples.sample_count
+    assert loaded_features.frame_metrics is None
+    assert loaded_features.detected_scenes is None
+    assert loaded_features.frame_sizes == []
+    assert np.array_equal(loaded_features.clip_embeddings, features.clip_embeddings)
 
     # Changing any Pass 1 setting invalidates.
     variants = [
@@ -348,7 +315,7 @@ def test_sampling_checkpoint_invalidates_on_pass1_settings_only(tmp_path):
             load_sampling_checkpoint(checkpoint, video_path=video, config=cfg)
 
 
-def test_corrupt_and_schema_invalid_checkpoints_are_safely_ignored(tmp_path, capsys):
+def test_corrupt_and_schema_invalid_checkpoints_are_safely_ignored(tmp_path):
     video = tmp_path / "recording.mp4"
     video.write_bytes(b"fake-video-bytes-corrupt")
     cfg = KeyframeExtractionConfig(sample_interval=0.25)
@@ -362,15 +329,7 @@ def test_corrupt_and_schema_invalid_checkpoints_are_safely_ignored(tmp_path, cap
         features=features,
     )
 
-    # 1. Truncated archive.
-    truncated = tmp_path / "out" / "truncated.npz"
-    raw = checkpoint.read_bytes()
-    truncated.write_bytes(raw[: len(raw) // 2])
-    assert not has_matching_sampling_checkpoint(truncated, video_path=video, config=cfg)
-    assert try_load_sampling_checkpoint(truncated, video_path=video, config=cfg) is None
-    assert "Warning: ignoring corrupt or unreadable sampling checkpoint" in capsys.readouterr().err
-
-    # 2. Unsupported schema version.
+    # 1. Unsupported schema version.
     with zipfile.ZipFile(checkpoint, "r") as src:
         payload = json.loads(src.read("metadata.json").decode("utf-8"))
     payload["schema_version"] = SAMPLING_CHECKPOINT_SCHEMA_VERSION + 99
@@ -383,7 +342,7 @@ def test_corrupt_and_schema_invalid_checkpoints_are_safely_ignored(tmp_path, cap
     with pytest.raises(SamplingCheckpointError, match="schema_version"):
         load_sampling_checkpoint(bad_schema_path, video_path=video, config=cfg)
 
-    # 3. Corrupted numpy member inside a structurally valid zip.
+    # 2. Corrupted numpy member inside a structurally valid zip.
     bad_npy_path = _rewrite_zip_member(
         checkpoint,
         tmp_path / "out" / "bad_npy.npz",

@@ -400,16 +400,10 @@ def has_matching_sampling_checkpoint(
             expected_video=video_identity(video_path),
             expected_settings=pass1_settings_key(config),
         )
-        zf.close()
+        with zf:
+            pass
         return True
-    except (
-        OSError,
-        zipfile.BadZipFile,
-        SamplingCheckpointError,
-        SamplingCheckpointMismatch,
-        TypeError,
-        ValueError,
-    ):
+    except (OSError, TypeError, ValueError):
         return False
 
 

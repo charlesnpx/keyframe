@@ -214,37 +214,14 @@ def _pick_unused_out_dir(
     return candidate
 
 
-def _predict_batch_out_dir(
-    video: Path,
-    output_parent: str | None,
-    used_output_dirs: set[Path],
-) -> Path:
-    """Predict a batch item's output directory without creating it on disk."""
-
-    if output_parent:
-        candidate = _pick_unused_out_dir(
-            Path(output_parent),
-            video.stem,
-            used_output_dirs,
-        )
-        used_output_dirs.add(candidate.resolve())
-        return candidate
-
-    preferred = _pick_unused_out_dir(video.parent, video.stem, used_output_dirs)
-    if preferred.exists() or os.access(video.parent, os.W_OK):
-        used_output_dirs.add(preferred.resolve())
-        return preferred
-    fallback = _pick_unused_out_dir(Path("/tmp"), video.stem, used_output_dirs)
-    used_output_dirs.add(fallback.resolve())
-    return fallback
-
-
 def _resolve_batch_out_dir(
     video: Path,
     output_parent: str | None,
     used_output_dirs: set[Path],
+    *,
+    create: bool = True,
 ) -> Path:
-    """Resolve and create a per-video output directory for a batch item."""
+    """Resolve (and optionally create) a per-video output directory for a batch item."""
 
     if output_parent:
         candidate = _pick_unused_out_dir(
@@ -252,20 +229,25 @@ def _resolve_batch_out_dir(
             video.stem,
             used_output_dirs,
         )
-        candidate.mkdir(parents=True, exist_ok=True)
-        used_output_dirs.add(candidate.resolve())
+        if create:
+            candidate.mkdir(parents=True, exist_ok=True)
+            used_output_dirs.add(candidate.resolve())
         return candidate
 
     preferred = _pick_unused_out_dir(video.parent, video.stem, used_output_dirs)
-    try:
-        preferred.mkdir(parents=True, exist_ok=True)
-        used_output_dirs.add(preferred.resolve())
+    if create:
+        try:
+            preferred.mkdir(parents=True, exist_ok=True)
+            used_output_dirs.add(preferred.resolve())
+            return preferred
+        except OSError:
+            fallback = _pick_unused_out_dir(Path("/tmp"), video.stem, used_output_dirs)
+            fallback.mkdir(parents=True, exist_ok=True)
+            used_output_dirs.add(fallback.resolve())
+            return fallback
+    if preferred.exists() or os.access(video.parent, os.W_OK):
         return preferred
-    except OSError:
-        fallback = _pick_unused_out_dir(Path("/tmp"), video.stem, used_output_dirs)
-        fallback.mkdir(parents=True, exist_ok=True)
-        used_output_dirs.add(fallback.resolve())
-        return fallback
+    return _pick_unused_out_dir(Path("/tmp"), video.stem, used_output_dirs)
 
 
 def _clone_args_for_video(
@@ -452,6 +434,17 @@ def run_batch(
                 )
             return warm_preloader
 
+        def _sync_preloader_ocr_state() -> None:
+            nonlocal ocr_device, paddle_runtime
+            if warm_preloader is None:
+                return
+            live_ocr_device = getattr(warm_preloader, "ocr_device", None)
+            if isinstance(live_ocr_device, str) and live_ocr_device:
+                ocr_device = live_ocr_device
+            live_paddle_runtime = getattr(warm_preloader, "paddle_runtime", None)
+            if live_paddle_runtime is not None:
+                paddle_runtime = live_paddle_runtime
+
         if not transcript_only:
             active_preloader = _ensure_warm_preloader()
             verify_ocr = getattr(active_preloader, "verify_ocr_ready", None)
@@ -461,6 +454,7 @@ def run_batch(
                 except BaseException:
                     _shutdown_preloader(warm_preloader)
                     raise
+                _sync_preloader_ocr_state()
 
         stage_concurrency = getattr(args, "stage_concurrency", "auto")
         if transcript_preflight is not None:
@@ -524,7 +518,6 @@ def run_batch(
 
         def _prefetch_worker() -> None:
             nonlocal pending_item, producer_done
-            from keyframe.artifacts import sampling_checkpoint_path
 
             prefetch_used_output_dirs: set[Path] = set()
             try:
@@ -557,10 +550,11 @@ def run_batch(
                             transcript_only=transcript_only,
                         )
                         item.mode = mode
-                        predicted_out_dir = _predict_batch_out_dir(
+                        predicted_out_dir = _resolve_batch_out_dir(
                             video,
                             getattr(args, "output", None),
                             prefetch_used_output_dirs,
+                            create=False,
                         )
                         if mode.do_frames:
                             if stop_event.is_set():
@@ -573,6 +567,8 @@ def run_batch(
                                 ocr_device=ocr_device,
                                 frame_device=frame_device,
                             )
+                            from keyframe.artifacts import sampling_checkpoint_path
+
                             checkpoint_ready = False
                             checkpoint_file = sampling_checkpoint_path(predicted_out_dir)
                             if checkpoint_file.is_file():
@@ -618,6 +614,7 @@ def run_batch(
                                         spill_dir=spill_dir,
                                         cancel_event=stop_event,
                                     )
+                        prefetch_used_output_dirs.add(predicted_out_dir.resolve())
                     except BaseException as exc:
                         if stop_event.is_set() or type(exc).__name__ == "FrameDecodeCancelled":
                             item.cleanup()
@@ -703,17 +700,7 @@ def run_batch(
                         getattr(args, "output", None),
                         used_output_dirs,
                     )
-                    if warm_preloader is not None:
-                        live_ocr_device = getattr(warm_preloader, "ocr_device", None)
-                        if isinstance(live_ocr_device, str) and live_ocr_device:
-                            ocr_device = live_ocr_device
-                        live_paddle_runtime = getattr(
-                            warm_preloader,
-                            "paddle_runtime",
-                            None,
-                        )
-                        if live_paddle_runtime is not None:
-                            paddle_runtime = live_paddle_runtime
+                    _sync_preloader_ocr_state()
                     video_args = _clone_args_for_video(
                         args,
                         video_timing=media.selected_video_timing,
