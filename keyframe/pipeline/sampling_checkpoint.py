@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Mapping
+from collections.abc import Mapping
 import hashlib
 import json
 from pathlib import Path
@@ -405,23 +405,6 @@ def has_matching_sampling_checkpoint(
         return True
     except (OSError, TypeError, ValueError):
         return False
-
-
-def sampling_checkpoint_matches(
-    out_dir: str | Path,
-    *,
-    video_path: str | Path,
-    config: KeyframeExtractionConfig | Callable[[], KeyframeExtractionConfig],
-) -> bool:
-    checkpoint_file = sampling_checkpoint_path(out_dir)
-    if not checkpoint_file.is_file():
-        return False
-    resolved_config = config() if callable(config) else config
-    return has_matching_sampling_checkpoint(
-        checkpoint_file,
-        video_path=video_path,
-        config=resolved_config,
-    )
 
 
 def try_load_sampling_checkpoint(

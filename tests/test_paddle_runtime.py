@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import importlib
 import json
 import os
 import subprocess
@@ -34,6 +35,7 @@ from keyframe.paddle_runtime import (
     parse_nvidia_smi_devices,
     probe_nvidia,
     python_abi_tag,
+    record_gpu_runtime_failure,
     state_file_path,
     uv_cache_dir,
 )
@@ -2130,6 +2132,29 @@ def test_host_wide_error_does_not_persist_gpu_failure_or_lock_out_gpu(tmp_path):
     recovered = manager.ensure(force=False)
     assert recovered.status == "gpu"
 
+    record_gpu_runtime_failure(
+        recovered,
+        "CUDA error during OCR",
+        state_path=tmp_path / "state" / "paddle-runtime.json",
+    )
+    environment.fail_install = {"paddlepaddle"}
+    with pytest.raises(PaddleSetupError) as repair_err:
+        manager.ensure(force=False)
+    assert repair_err.value.result is not None
+    assert repair_err.value.result.status == "error"
+    assert repair_err.value.result.gpu_failure == "CUDA error during OCR"
+    recorded_after_repair_err = load_paddle_runtime_state(
+        tmp_path / "state" / "paddle-runtime.json"
+    )
+    assert recorded_after_repair_err is not None
+    assert recorded_after_repair_err.status == "error"
+    assert recorded_after_repair_err.gpu_failure == "CUDA error during OCR"
+
+    environment.fail_install = None
+    retried = manager.ensure(force=False)
+    assert retried.status == "cpu"
+    assert retried.gpu_failure == "CUDA error during OCR"
+
 
 def test_cached_cpu_fast_path_skips_verify_until_verify_cached_or_pending_repair(tmp_path):
     environment = FakePaddleEnvironment()
@@ -2170,14 +2195,20 @@ def test_cached_cpu_fast_path_skips_verify_until_verify_cached_or_pending_repair
 def test_create_paddle_ocr_auto_activates_saved_runtime_dir_on_linux(tmp_path, monkeypatch):
     state_home = tmp_path / "state"
     data_home = tmp_path / "data"
-    runtime_dir = data_home / "keyframe" / "paddle" / python_abi_tag() / f"{PADDLE_VERSION}-cpu"
-    runtime_dir.mkdir(parents=True)
-    (runtime_dir / "paddleocr.py").write_text(
+    site_dir = tmp_path / "site"
+    site_dir.mkdir(parents=True)
+    (site_dir / "paddleocr.py").write_text(
+        "import paddle\n"
+        "\n"
         "class PaddleOCR:\n"
         "    def __init__(self, **kwargs):\n"
-        "        self.kwargs = kwargs\n",
+        "        self.kwargs = kwargs\n"
+        "        self.paddle_file = paddle.__file__\n",
         encoding="utf-8",
     )
+    runtime_dir = data_home / "keyframe" / "paddle" / python_abi_tag() / f"{PADDLE_VERSION}-cpu"
+    runtime_dir.mkdir(parents=True)
+    (runtime_dir / "paddle.py").write_text("VALUE = 1\n", encoding="utf-8")
     state_file = state_home / "keyframe" / "paddle-runtime.json"
     state_file.parent.mkdir(parents=True)
     state_file.write_text(
@@ -2199,11 +2230,28 @@ def test_create_paddle_ocr_auto_activates_saved_runtime_dir_on_linux(tmp_path, m
 
     monkeypatch.setenv("XDG_STATE_HOME", str(state_home))
     monkeypatch.setenv("XDG_DATA_HOME", str(data_home))
+    for env_var in (
+        "FLAGS_use_mkldnn",
+        "PADDLE_PDX_DISABLE_MODEL_SOURCE_CHECK",
+        "OMP_NUM_THREADS",
+        "OPENBLAS_NUM_THREADS",
+        "MKL_NUM_THREADS",
+    ):
+        monkeypatch.delenv(env_var, raising=False)
     monkeypatch.setattr("keyframe.paddle_runtime.platform.system", lambda: "Linux")
     monkeypatch.setattr("keyframe.paddle_runtime.platform.machine", lambda: "x86_64")
+    monkeypatch.setattr(sys, "path", [str(site_dir)])
     monkeypatch.delitem(sys.modules, "paddle", raising=False)
     monkeypatch.delitem(sys.modules, "paddleocr", raising=False)
 
-    engine = create_paddle_ocr("cpu")
-    assert engine.kwargs["device"] == "cpu"
+    try:
+        engine = create_paddle_ocr("cpu")
+    finally:
+        sys.modules.pop("paddle", None)
+        sys.modules.pop("paddleocr", None)
+        importlib.invalidate_caches()
+
     assert sys.path[-1] == str(runtime_dir.resolve())
+    assert engine.kwargs["device"] == "cpu"
+    assert engine.kwargs["enable_mkldnn"] is False
+    assert Path(engine.paddle_file).resolve().is_relative_to(runtime_dir.resolve())

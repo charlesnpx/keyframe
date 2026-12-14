@@ -14,6 +14,7 @@ import re
 import select
 import shutil
 import socket
+import ssl
 import subprocess
 import sys
 import tempfile
@@ -101,16 +102,16 @@ _MODEL_ACQUISITION_EXC_ROOTS = frozenset(
     {"requests", "urllib3", "httpx", "aiohttp", "huggingface_hub"}
 )
 _MODEL_ACQUISITION_EXC_NAMES = frozenset({
-    "RequestException", "ConnectionError", "Timeout", "TimeoutError", "TimeoutException",
-    "HTTPError", "HTTPStatusError", "MaxRetryError", "NewConnectionError",
-    "NameResolutionError", "ProtocolError", "ProxyError", "SSLError", "TransportError",
-    "NetworkError", "ClientError", "HfHubHTTPError", "LocalEntryNotFoundError",
-    "OfflineModeIsEnabled", "RemoteEntryNotFoundError", "EntryNotFoundError",
+    "RequestException",
+    "HTTPError",
+    "ClientError",
+    "HfHubHTTPError",
+    "EntryNotFoundError",
     "FileMetadataError",
 })
 _MODEL_ACQUISITION_MSG_EXCLUSIONS = ("cuda", "cudnn", "cublas", "onednn", "mkldnn", "pir::")
 _MODEL_ACQUISITION_MSG_MARKERS = (
-    "no model hoster is available", "model hoster", "failed to download", "cannot download",
+    "model hoster", "failed to download", "cannot download",
     "could not resolve host", "name or service not known", "temporary failure in name resolution",
     "nodename nor servname", "network is unreachable", "connection refused", "connection reset",
     "connection timed out", "remote end closed connection", "max retries exceeded",
@@ -118,14 +119,13 @@ _MODEL_ACQUISITION_MSG_MARKERS = (
 )
 _STDLIB_NETWORK_ERRORS = (
     urllib.error.URLError,
-    urllib.error.HTTPError,
     ConnectionError,
     TimeoutError,
-    socket.timeout,
     socket.gaierror,
     http.client.HTTPException,
+    ssl.SSLError,
 )
-_NON_ACQUISITION_ERRORS = (ImportError, ModuleNotFoundError, NotImplementedError)
+_NON_ACQUISITION_ERRORS = (ImportError, NotImplementedError)
 
 
 def _is_model_acquisition_error(exc: BaseException) -> bool:
@@ -1442,23 +1442,9 @@ class PaddleRuntimeManager:
 
     @staticmethod
     def _promote_staged_dir(staged_dir: Path, target_dir: Path) -> None:
-        backup_dir: Path | None = None
         if target_dir.exists():
-            backup_dir = Path(
-                tempfile.mkdtemp(
-                    prefix=f"{target_dir.name}-backup-",
-                    dir=target_dir.parent,
-                )
-            )
-            os.replace(target_dir, backup_dir)
-        try:
-            os.replace(staged_dir, target_dir)
-        except BaseException:
-            if backup_dir is not None and backup_dir.exists() and not target_dir.exists():
-                os.replace(backup_dir, target_dir)
-            raise
-        if backup_dir is not None and backup_dir.exists():
-            shutil.rmtree(backup_dir, ignore_errors=True)
+            shutil.rmtree(target_dir)
+        os.replace(staged_dir, target_dir)
 
     def _uv_install_to_staged_target(
         self,
@@ -1633,7 +1619,7 @@ class PaddleRuntimeManager:
     ) -> NoReturn:
         preserved_gpu_failure = (
             previous.gpu_failure
-            if previous is not None and previous.status == "cpu"
+            if previous is not None and previous.status in {"cpu", "error"}
             else None
         )
         result = PaddleRuntimeSelection(
@@ -1697,29 +1683,38 @@ class PaddleRuntimeManager:
 
         staged_dir: Path | None = None
         try:
-            staged_dir = self._install_flavor(
-                distribution,
-                flavor,
-                target_dir,
-                progress_label=install_progress_label,
-            )
-            if self._uninstall_venv_paddle():
-                package_changed = True
-            self._verify(status, ocr_device, runtime_dir=staged_dir)
-        except _PaddleModelAcquisitionError as exc:
-            if staged_dir is not None and staged_dir.exists():
+            try:
+                staged_dir = self._install_flavor(
+                    distribution,
+                    flavor,
+                    target_dir,
+                    progress_label=install_progress_label,
+                )
+            except PaddleSetupError as exc:
+                if fallback_on_error:
+                    raise _GpuFallback(exc, "setup") from exc
+                self._fail_setup(exc, previous, package_changed=package_changed)
+
+            try:
+                if self._uninstall_venv_paddle():
+                    package_changed = True
+            except PaddleSetupError as exc:
+                self._fail_setup(exc, previous, package_changed=package_changed)
+
+            try:
+                self._verify(status, ocr_device, runtime_dir=staged_dir)
+            except _PaddleModelAcquisitionError as exc:
+                if staged_dir is not None and staged_dir.exists():
+                    self._promote_staged_dir(staged_dir, target_dir)
+                    package_changed = True
+                self._fail_setup(exc, previous, package_changed=package_changed)
+            except PaddleSetupError as exc:
+                if fallback_on_error:
+                    raise _GpuFallback(exc, "setup") from exc
+                self._fail_setup(exc, previous, package_changed=package_changed)
+            else:
                 self._promote_staged_dir(staged_dir, target_dir)
                 package_changed = True
-            self._fail_setup(exc, previous, package_changed=package_changed)
-        except PaddleSetupError as exc:
-            if staged_dir is not None and staged_dir.exists():
-                shutil.rmtree(staged_dir, ignore_errors=True)
-            if fallback_on_error:
-                raise _GpuFallback(exc, "setup") from exc
-            self._fail_setup(exc, previous, package_changed=package_changed)
-        else:
-            self._promote_staged_dir(staged_dir, target_dir)
-            package_changed = True
         finally:
             if staged_dir is not None and staged_dir.exists():
                 shutil.rmtree(staged_dir, ignore_errors=True)
@@ -1907,12 +1902,7 @@ class PaddleRuntimeManager:
             )
             if cached_cpu is not None:
                 selection = cached_cpu
-            elif (
-                previous is not None
-                and previous.status == "cpu"
-                and previous.gpu_failure
-                and not force
-            ):
+            elif previous is not None and previous.gpu_failure and not force:
                 selection = self._ensure_cpu(
                     "a recorded GPU failure suppresses automatic retry; use keyframe setup-paddle --force",
                     previous,
