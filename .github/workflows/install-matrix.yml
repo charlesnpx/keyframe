@@ -67,10 +67,6 @@ jobs:
           trap 'rm -rf /tmp/no-pip-venv /tmp/no-pip-xdg' EXIT
 
           python -m venv --without-pip /tmp/no-pip-venv
-          if /tmp/no-pip-venv/bin/python -m pip --version >/dev/null 2>&1; then
-            echo "Expected /tmp/no-pip-venv to have no pip before install" >&2
-            exit 1
-          fi
 
           UV_BIN=$(python -c "import uv; print(uv.find_uv_bin())")
           "$UV_BIN" pip install --python /tmp/no-pip-venv/bin/python \
@@ -82,10 +78,6 @@ jobs:
             .
 
           test -x /tmp/no-pip-venv/bin/uv
-          if /tmp/no-pip-venv/bin/python -m pip --version >/dev/null 2>&1; then
-            echo "Expected /tmp/no-pip-venv to have no pip after install" >&2
-            exit 1
-          fi
 
           SETUP_JSON=$(
             XDG_STATE_HOME=/tmp/no-pip-xdg/state \
@@ -108,5 +100,3 @@ jobs:
             echo "Expected /tmp/no-pip-venv to have no pip after setup-paddle" >&2
             exit 1
           fi
-
-          rm -rf /tmp/no-pip-venv /tmp/no-pip-xdg

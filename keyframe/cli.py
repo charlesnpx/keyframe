@@ -15,7 +15,6 @@ Usage:
 
 import argparse
 import hashlib
-import importlib.util
 import json
 import math
 import os
@@ -123,16 +122,6 @@ def install_skills(target: str = "all", *, json_mode: bool = False, install_root
 
 def _offer_paddle_setup() -> None:
     if platform.system() != "Linux" or platform.machine().lower() != "x86_64":
-        return
-    try:
-        has_runtime = importlib.util.find_spec("keyframe.paddle_runtime") is not None
-    except (ImportError, ValueError):
-        has_runtime = False
-    if not has_runtime:
-        print(
-            "Tip: run `keyframe setup-paddle` now to prepare Linux Paddle OCR "
-            "before your first video job."
-        )
         return
     is_tty = bool(getattr(sys.stdin, "isatty", lambda: False)())
     if is_tty:
@@ -429,25 +418,22 @@ def _run_full_pipeline(
     )
     gpu_scheduler = GpuScheduler(stage_concurrency)
 
-    from keyframe.artifacts import sampling_checkpoint_path
-
-    checkpoint_file = sampling_checkpoint_path(out_dir)
     checkpoint_ready = False
-    if predecoded is None and checkpoint_file.is_file():
+    if predecoded is None:
         from keyframe.pipeline.sampling_checkpoint import (
-            has_matching_sampling_checkpoint,
+            sampling_checkpoint_matches,
         )
 
-        checkpoint_ready = has_matching_sampling_checkpoint(
-            checkpoint_file,
+        checkpoint_ready = sampling_checkpoint_matches(
+            out_dir,
             video_path=video,
-            config=_frame_config(args, device=frame_device),
+            config=lambda: _frame_config(args, device=frame_device),
         )
 
     will_decode = predecoded is None and not checkpoint_ready
     active_preloader = preloader
     owns_preloader = False
-    if active_preloader is None and will_decode:
+    if active_preloader is None:
         paddle_runtime = getattr(args, "_paddle_runtime", None)
         if paddle_runtime is not None:
             from keyframe.frames import ModelPreloader
@@ -497,6 +483,12 @@ def _run_full_pipeline(
     try:
         if owns_preloader and active_preloader is not None:
             active_preloader.verify_ocr_ready()
+            live_ocr_device = getattr(active_preloader, "ocr_device", None)
+            if isinstance(live_ocr_device, str) and live_ocr_device:
+                setattr(args, "_ocr_device", live_ocr_device)
+            live_paddle_runtime = getattr(active_preloader, "paddle_runtime", None)
+            if live_paddle_runtime is not None:
+                setattr(args, "_paddle_runtime", live_paddle_runtime)
 
         pipeline_kwargs = {
             "supervisor": supervisor,

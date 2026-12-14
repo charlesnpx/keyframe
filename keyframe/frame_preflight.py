@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import importlib
-import os
 import platform
 from collections.abc import Callable
 from dataclasses import dataclass, field, replace
@@ -59,7 +58,6 @@ def preflight_frame_runtime(
     ):
         from keyframe.paddle_runtime import (
             PaddleSetupError,
-            activate_paddle_runtime,
             ensure_paddle_runtime,
         )
 
@@ -75,16 +73,14 @@ def preflight_frame_runtime(
                 f"Linux Paddle runtime setup failed: {exc}. Repair with "
                 "`keyframe setup-paddle --force`; transcript-only operation remains available"
             ) from exc
-        runtime_dir = getattr(selection, "runtime_dir", None)
-        if runtime_dir:
-            activate_paddle_runtime(runtime_dir)
         runtime = replace(runtime, paddle_runtime=selection)
 
     try:
         importer("keyframe.frames")
         if runtime.requires_paddle:
-            os.environ["FLAGS_use_mkldnn"] = "0"
-            os.environ.setdefault("PADDLE_PDX_DISABLE_MODEL_SOURCE_CHECK", "True")
+            from keyframe.paddle_runtime import configure_paddle_process_env
+
+            configure_paddle_process_env()
             paddleocr = importer("paddleocr")
             constructor = getattr(paddleocr, "PaddleOCR")
             if not callable(constructor):
