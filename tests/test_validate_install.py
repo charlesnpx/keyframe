@@ -110,3 +110,64 @@ def test_validate_install_enforces_uv_platform_gate(monkeypatch):
     monkeypatch.setattr(validate_install, "_distribution_version", lambda name: darwin_versions.get(name))
     with pytest.raises(validate_install.InstallValidationError, match="unexpected uv"):
         validate_install.validate_install("darwin-arm64", setup_paddle=True)
+
+
+def test_validate_install_linux_setup_paddle_verifies_isolated_worker_python(
+    tmp_path, monkeypatch
+):
+    import sys
+    from types import SimpleNamespace
+    import keyframe.paddle_runtime as paddle_runtime_mod
+    from keyframe.paddle_runtime import PADDLE_VERSION, PADDLEOCR_VERSION, PaddleWorkerSelection
+
+    fake_uv = tmp_path / "uv"
+    fake_uv.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    fake_uv.chmod(0o755)
+    worker_py = tmp_path / "paddle-venv" / "bin" / "python"
+    worker_py.parent.mkdir(parents=True)
+    worker_py.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    worker_py.chmod(0o755)
+
+    _stub_clean_install_metadata(monkeypatch)
+    monkeypatch.setattr(validate_install.platform, "system", lambda: "Linux")
+    monkeypatch.setattr(validate_install.platform, "machine", lambda: "x86_64")
+    monkeypatch.setitem(sys.modules, "uv", SimpleNamespace(find_uv_bin=lambda: str(fake_uv)))
+
+    linux_versions = {
+        "keyframe": "0.8.1",
+        "paddleocr": PADDLEOCR_VERSION,
+        "uv": "0.8.14",
+    }
+    monkeypatch.setattr(
+        validate_install,
+        "_distribution_version",
+        lambda name: linux_versions.get(name),
+    )
+    selection = PaddleWorkerSelection(
+        status="cpu",
+        distribution="paddlepaddle",
+        version=PADDLE_VERSION,
+        paddleocr_version=PADDLEOCR_VERSION,
+        ocr_device="cpu",
+        worker_python=str(worker_py),
+        venv_dir=str(tmp_path / "paddle-venv"),
+        reason="ok",
+    )
+    monkeypatch.setattr(
+        paddle_runtime_mod,
+        "ensure_paddle_worker",
+        lambda: selection,
+    )
+
+    report = validate_install.validate_install("linux-x86_64", setup_paddle=True)
+    assert report["passed"] is True
+    assert report["paddle_setup"]["worker_python"] == str(worker_py)
+
+    # Rejects a Paddle engine leaking into the main venv after setup.
+    def leak_paddle():
+        linux_versions["paddlepaddle"] = PADDLE_VERSION
+        return selection
+
+    monkeypatch.setattr(paddle_runtime_mod, "ensure_paddle_worker", leak_paddle)
+    with pytest.raises(validate_install.InstallValidationError, match="leaked a Paddle engine"):
+        validate_install.validate_install("linux-x86_64", setup_paddle=True)

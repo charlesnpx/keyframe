@@ -74,31 +74,75 @@ def test_probe_media_wraps_ffprobe_json():
     assert not probe.has_usable_audio
 
 
-def test_linux_x86_64_frame_preflight_requires_paddleocr():
-    def importer(name):
-        if name == "keyframe.frames":
-            return object()
+def test_linux_x86_64_frame_preflight_requires_frames_and_usable_worker(tmp_path):
+    import sys
+    from keyframe.paddle_runtime import PADDLE_VERSION, PADDLEOCR_VERSION, PaddleWorkerSelection
+
+    def failing_importer(name):
         raise ImportError(name)
 
     with pytest.raises(FramePreflightError, match="Linux frame dependencies"):
         preflight_frame_runtime(
             FrameRuntimePlatform("Linux", "x86_64"),
-            importer=importer,
+            importer=failing_importer,
+            paddle_setup=lambda **_kw: PaddleWorkerSelection(
+                status="cpu",
+                distribution="paddlepaddle",
+                version=PADDLE_VERSION,
+                paddleocr_version=PADDLEOCR_VERSION,
+                ocr_device="cpu",
+                worker_python=sys.executable,
+                venv_dir=str(tmp_path / "venv"),
+                reason="ok",
+            ),
+        )
+
+    # Missing/non-executable worker_python is rejected without importing paddleocr.
+    with pytest.raises(FramePreflightError, match="Linux Paddle worker is unusable"):
+        preflight_frame_runtime(
+            FrameRuntimePlatform("Linux", "x86_64"),
+            importer=lambda _name: object(),
+            paddle_setup=lambda **_kw: PaddleWorkerSelection(
+                status="cpu",
+                distribution="paddlepaddle",
+                version=PADDLE_VERSION,
+                paddleocr_version=PADDLEOCR_VERSION,
+                ocr_device="cpu",
+                worker_python=str(tmp_path / "missing-python"),
+                venv_dir=str(tmp_path / "venv"),
+                reason="broken symlink",
+            ),
         )
 
 
-def test_linux_frame_preflight_sets_up_paddle_before_importing_dependencies():
-    events = []
-    selection = SimpleNamespace(ocr_device="gpu:0")
+def test_linux_frame_preflight_sets_up_worker_without_importing_paddleocr(
+    tmp_path,
+):
+    import os
+    import sys
+    from keyframe.paddle_runtime import PADDLE_VERSION, PADDLEOCR_VERSION, PaddleWorkerSelection
 
-    def setup(**_kwargs):
-        events.append("setup")
+    before_env = dict(os.environ)
+    events = []
+    selection = PaddleWorkerSelection(
+        status="gpu",
+        distribution="paddlepaddle-gpu",
+        version=PADDLE_VERSION,
+        paddleocr_version=PADDLEOCR_VERSION,
+        ocr_device="gpu:0",
+        cuda_flavor="cu126",
+        worker_python=sys.executable,
+        venv_dir=str(tmp_path / "venv"),
+        reason="ok",
+    )
+
+    def setup(**kwargs):
+        events.append(("setup", kwargs.get("force")))
         return selection
 
     def importer(name):
-        events.append(name)
-        if name == "paddleocr":
-            return SimpleNamespace(PaddleOCR=lambda **_kwargs: object())
+        assert name != "paddleocr", "parent preflight must never load paddleocr"
+        events.append(("import", name))
         return object()
 
     runtime = preflight_frame_runtime(
@@ -107,5 +151,6 @@ def test_linux_frame_preflight_sets_up_paddle_before_importing_dependencies():
         paddle_setup=setup,
     )
 
-    assert events == ["setup", "keyframe.frames", "paddleocr"]
+    assert events == [("setup", False), ("import", "keyframe.frames")]
     assert runtime.paddle_runtime is selection
+    assert dict(os.environ) == before_env

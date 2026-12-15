@@ -794,126 +794,6 @@ def test_exact_static_ocr_reuse_never_skips_small_text_badge_change(monkeypatch)
     assert by_idx[3].evidence.ocr_cache_source == "exact_static_reuse"
 
 
-def test_paddle_ocr_constructor_caps_omp_threads_and_falls_back_cleanly(monkeypatch):
-    import sys
-    from types import ModuleType
-    import keyframe.frames as frames_mod
-
-    monkeypatch.delenv("FLAGS_use_mkldnn", raising=False)
-    monkeypatch.delenv("PADDLE_PDX_DISABLE_MODEL_SOURCE_CHECK", raising=False)
-    monkeypatch.setenv("OMP_NUM_THREADS", "16")
-    monkeypatch.setenv("OPENBLAS_NUM_THREADS", "16")
-    monkeypatch.setenv("MKL_NUM_THREADS", "16")
-
-    seen_modern = []
-
-    class _ModernPaddleOCR:
-        def __init__(
-            self,
-            *,
-            lang="en",
-            device="cpu",
-            use_doc_orientation_classify=False,
-            use_doc_unwarping=False,
-            use_textline_orientation=False,
-            cpu_threads=1,
-            text_recognition_batch_size=1,
-            **extra,
-        ):
-            seen_modern.append(
-                {
-                    "device": device,
-                    "cpu_threads": cpu_threads,
-                    "text_recognition_batch_size": text_recognition_batch_size,
-                    "omp": os.environ.get("OMP_NUM_THREADS"),
-                    "flags_use_mkldnn": os.environ.get("FLAGS_use_mkldnn"),
-                    "disable_source_check": os.environ.get(
-                        "PADDLE_PDX_DISABLE_MODEL_SOURCE_CHECK"
-                    ),
-                    "has_enable_mkldnn": "enable_mkldnn" in extra,
-                    "enable_mkldnn": extra.get("enable_mkldnn"),
-                }
-            )
-
-    fake_mod = ModuleType("paddleocr")
-    fake_mod.PaddleOCR = _ModernPaddleOCR
-    monkeypatch.setitem(sys.modules, "paddleocr", fake_mod)
-
-    frames_mod._paddle_ocr_constructor("gpu:0")
-    frames_mod._paddle_ocr_constructor("cpu")
-    assert seen_modern == [
-        {
-            "device": "gpu:0",
-            "cpu_threads": 2,
-            "text_recognition_batch_size": 16,
-            "omp": "2",
-            "flags_use_mkldnn": "0",
-            "disable_source_check": "True",
-            "has_enable_mkldnn": False,
-            "enable_mkldnn": None,
-        },
-        {
-            "device": "cpu",
-            "cpu_threads": 2,
-            "text_recognition_batch_size": 16,
-            "omp": "2",
-            "flags_use_mkldnn": "0",
-            "disable_source_check": "True",
-            "has_enable_mkldnn": True,
-            "enable_mkldnn": False,
-        },
-    ]
-    assert os.environ["OPENBLAS_NUM_THREADS"] == "2"
-    assert os.environ["MKL_NUM_THREADS"] == "2"
-
-    seen_legacy = []
-
-    class _LegacyPaddleOCR:
-        def __init__(
-            self,
-            *,
-            lang="en",
-            device="cpu",
-            use_doc_orientation_classify=False,
-            use_doc_unwarping=False,
-            use_textline_orientation=False,
-        ):
-            seen_legacy.append({"device": device, "lang": lang})
-
-    fake_mod.PaddleOCR = _LegacyPaddleOCR
-    frames_mod._paddle_ocr_constructor("cpu")
-    assert seen_legacy == [{"device": "cpu", "lang": "en"}]
-
-    seen_paddlex = []
-
-    class _PaddleXValueErrorOCR:
-        def __init__(self, **kwargs):
-            seen_paddlex.append(dict(kwargs))
-            if "text_recognition_batch_size" in kwargs:
-                raise ValueError("Unknown argument: text_recognition_batch_size")
-
-    fake_mod.PaddleOCR = _PaddleXValueErrorOCR
-    frames_mod._paddle_ocr_constructor("cpu")
-    assert len(seen_paddlex) == 2
-    assert "text_recognition_batch_size" in seen_paddlex[0]
-    assert "text_recognition_batch_size" not in seen_paddlex[1]
-    assert seen_paddlex[1]["cpu_threads"] == 2
-    assert seen_paddlex[1]["enable_mkldnn"] is False
-
-    unrelated_attempts = 0
-
-    class _InternalTypeErrorOCR:
-        def __init__(self, **_kwargs):
-            nonlocal unrelated_attempts
-            unrelated_attempts += 1
-            raise TypeError("internal paddle init failure")
-
-    fake_mod.PaddleOCR = _InternalTypeErrorOCR
-    with pytest.raises(TypeError, match="internal paddle init failure"):
-        frames_mod._paddle_ocr_constructor("cpu")
-    assert unrelated_attempts == 1
-
-
 def test_decode_and_clip_embed_phases_parity_and_spill_to_disk(tmp_path, monkeypatch):
     import keyframe.frames as frames_mod
     import keyframe.pipeline.streaming as streaming_mod
@@ -1090,81 +970,302 @@ def test_model_preloader_verify_ocr_ready_memoizes_releases_gpu_and_skips_macos(
     monkeypatch,
 ):
     import keyframe.frames as frames_mod
+    from keyframe.paddle_runtime import PADDLE_VERSION, PADDLEOCR_VERSION, PaddleWorkerSelection
 
     loads = []
-    predictions = []
+    verifies = []
+    closes = []
 
-    class _FakeEngine:
-        def __init__(self, device, *, fail=False):
+    class _FakeClient:
+        def __init__(self, device, worker_python, *, fail=False):
             self.device = device
-            self.runtime_selection = None
+            self.worker_python = worker_python
             self.propagate_cuda_oom = False
             self.fail = fail
+            self.is_alive = True
 
-        def predict(self, image):
-            assert image.ndim == 3 and image.shape[0] > 0 and image.shape[1] > 0 and image.shape[2] == 3
-            assert image.dtype == np.uint8
-            predictions.append(self.device)
+        def verify(self):
+            verifies.append(self.device)
             if self.fail:
                 raise frames_mod.PaddleOCRRuntimeError("simulated oneDNN failure")
-            return [{"rec_texts": [], "rec_scores": []}]
+            return []
+
+        def close(self):
+            self.is_alive = False
+            closes.append(self.device)
 
     fail_flag = [False]
 
-    def fake_load(ocr_device="cpu", _runtime=None, *, propagate_cuda_oom=False):
-        loads.append((ocr_device, propagate_cuda_oom))
-        eng = _FakeEngine(ocr_device, fail=fail_flag[0])
-        eng.propagate_cuda_oom = propagate_cuda_oom
-        return eng
+    def fake_create_client(_self, selection, *, device, propagate_cuda_oom=False):
+        loads.append((device, propagate_cuda_oom))
+        client = _FakeClient(device, selection.worker_python, fail=fail_flag[0])
+        client.propagate_cuda_oom = propagate_cuda_oom
+        return client
 
-    monkeypatch.setattr(frames_mod, "_load_ocr_engine", fake_load)
+    monkeypatch.setattr(frames_mod.ModelPreloader, "_create_ocr_client", fake_create_client)
+
+    cpu_sel = PaddleWorkerSelection(
+        status="cpu",
+        distribution="paddlepaddle",
+        version=PADDLE_VERSION,
+        paddleocr_version=PADDLEOCR_VERSION,
+        ocr_device="cpu",
+        worker_python="/fake/cpu/python",
+        venv_dir="/fake/cpu",
+    )
+    gpu_sel = PaddleWorkerSelection(
+        status="gpu",
+        distribution="paddlepaddle-gpu",
+        version=PADDLE_VERSION,
+        paddleocr_version=PADDLEOCR_VERSION,
+        ocr_device="gpu:0",
+        cuda_flavor="cu126",
+        worker_python="/fake/gpu/python",
+        venv_dir="/fake/gpu",
+    )
 
     # 1. macOS and need_ocr=False are no-ops.
     monkeypatch.setattr(frames_mod, "_is_macos", lambda: True)
-    assert frames_mod.ModelPreloader(device="mps", need_ocr=True, ocr_device="cpu").verify_ocr_ready() is False
+    assert frames_mod.ModelPreloader(device="mps", need_ocr=True, ocr_device="cpu", paddle_runtime=cpu_sel).verify_ocr_ready() is False
     monkeypatch.setattr(frames_mod, "_is_macos", lambda: False)
-    assert frames_mod.ModelPreloader(device="cpu", need_ocr=False, ocr_device="cpu").verify_ocr_ready() is False
+    assert frames_mod.ModelPreloader(device="cpu", need_ocr=False, ocr_device="cpu", paddle_runtime=cpu_sel).verify_ocr_ready() is False
     assert loads == []
 
-    # 2. CPU preloader runs smoke prediction once, keeps engine warm, and memoizes repeats.
-    cpu_preloader = frames_mod.ModelPreloader(device="cpu", need_ocr=True, ocr_device="cpu")
+    # 2. CPU preloader verifies once, keeps client warm, and memoizes repeats.
+    cpu_preloader = frames_mod.ModelPreloader(device="cpu", need_ocr=True, ocr_device="cpu", paddle_runtime=cpu_sel)
     assert cpu_preloader.verify_ocr_ready() is True
     assert cpu_preloader.verify_ocr_ready() is False
     cpu_preloader.get_ocr_engine()
     assert loads == [("cpu", False)]
-    assert predictions == ["cpu"]
+    assert verifies == ["cpu"]
+    assert closes == []
 
-    # 3. GPU preloader with keep_warm=False releases GPU OCR after verification (next get reloads).
+    # 3. GPU preloader with keep_warm=False closes GPU worker after verification,
+    #    and skips repeating smoke check on respawn on the same device.
     loads.clear()
-    predictions.clear()
+    verifies.clear()
+    closes.clear()
     gpu_preloader = frames_mod.ModelPreloader(
         device="cuda:0",
         need_ocr=True,
         ocr_device="gpu:0",
+        paddle_runtime=gpu_sel,
         keep_warm=False,
     )
     assert gpu_preloader.verify_ocr_ready(propagate_cuda_oom=True) is True
+    assert closes == ["gpu:0"]
     assert gpu_preloader.verify_ocr_ready() is False
     gpu_preloader.get_ocr_engine()
     assert loads == [("gpu:0", True), ("gpu:0", False)]
-    assert predictions == ["gpu:0"]
+    assert verifies == ["gpu:0"]
 
-    # 4. OCR prediction failure force-releases broken engines so a subsequent attempt reloads.
+    # 4. OCR verification failure force-closes broken client so a subsequent attempt reloads.
     fail_flag[0] = True
-    for ocr_device, keep_warm in (("cpu", False), ("gpu:0", True)):
+    for ocr_device, sel, keep_warm in (("cpu", cpu_sel, False), ("gpu:0", gpu_sel, True)):
         loads.clear()
+        closes.clear()
         failing = frames_mod.ModelPreloader(
             device="cuda:0" if ocr_device.startswith("gpu:") else "cpu",
             need_ocr=True,
             ocr_device=ocr_device,
+            paddle_runtime=sel,
             keep_warm=keep_warm,
             vram_probe=lambda: (),
         )
         with pytest.raises(frames_mod.PaddleOCRRuntimeError, match="simulated oneDNN failure"):
             failing.verify_ocr_ready()
+        assert closes == [ocr_device]
         assert failing.needs_ocr_verification is True
         failing.get_ocr_engine()
         assert len(loads) == 2
+
+
+def test_model_preloader_lazy_resolution_dangling_symlink_reprovision_and_adhoc_close(
+    monkeypatch,
+):
+    from PIL import Image
+    import keyframe.frames as frames_mod
+    from keyframe.paddle_runtime import (
+        PADDLE_VERSION,
+        PADDLEOCR_VERSION,
+        PaddleVenvManager,
+        PaddleWorkerSelection,
+    )
+    from keyframe.pipeline.contracts import CandidateRecord
+
+    monkeypatch.setattr(frames_mod, "_is_macos", lambda: False)
+
+    ensure_calls = []
+    repaired_sel = PaddleWorkerSelection(
+        status="cpu",
+        distribution="paddlepaddle",
+        version=PADDLE_VERSION,
+        paddleocr_version=PADDLEOCR_VERSION,
+        ocr_device="cpu",
+        worker_python="/repaired/bin/python",
+        venv_dir="/repaired",
+    )
+    initial_sel = PaddleWorkerSelection(
+        status="gpu",
+        distribution="paddlepaddle-gpu",
+        version=PADDLE_VERSION,
+        paddleocr_version=PADDLEOCR_VERSION,
+        ocr_device="gpu:0",
+        cuda_flavor="cu126",
+        worker_python="/broken/dangling/python",
+        venv_dir="/broken",
+    )
+
+    def fake_ensure(_self, *, force=False, report_legacy=False):
+        del report_legacy
+        ensure_calls.append(("ensure", force))
+        return repaired_sel if force else initial_sel
+
+    monkeypatch.setattr(PaddleVenvManager, "ensure", fake_ensure)
+
+    created = []
+    closed = []
+
+    class _DanglingThenWorkingClient:
+        def __init__(self, worker_python, device):
+            self.worker_python = worker_python
+            self.device = device
+            self.propagate_cuda_oom = False
+            self.is_alive = True
+
+        def verify(self):
+            if self.worker_python == "/broken/dangling/python":
+                raise FileNotFoundError(2, "No such file or directory", self.worker_python)
+            return []
+
+        def predict(self, _image):
+            if self.worker_python == "/broken/dangling/python":
+                raise FileNotFoundError(2, "No such file or directory", self.worker_python)
+            return [{"text": "Hello", "score": 0.95}, {"text": "noise", "score": 0.4}]
+
+        def close(self):
+            self.is_alive = False
+            closed.append(self.worker_python)
+
+    def fake_create(_self, selection, *, device, propagate_cuda_oom=False):
+        del propagate_cuda_oom
+        client = _DanglingThenWorkingClient(selection.worker_python, device)
+        created.append((selection.worker_python, device))
+        return client
+
+    monkeypatch.setattr(frames_mod.ModelPreloader, "_create_ocr_client", fake_create)
+
+    # 1. Lazy PaddleVenvManager resolution when paddle_runtime=None + single dangling-symlink reprovision.
+    preloader = frames_mod.ModelPreloader(device="cuda:0", need_ocr=True)
+    assert preloader.verify_ocr_ready() is True
+    assert ensure_calls == [("ensure", False), ("ensure", True)]
+    assert created == [("/broken/dangling/python", "gpu:0"), ("/repaired/bin/python", "cpu")]
+    assert closed == ["/broken/dangling/python"]
+    assert preloader.ocr_device == "cpu"
+    assert preloader.paddle_runtime == repaired_sel
+    preloader.shutdown()
+    assert closed == ["/broken/dangling/python", "/repaired/bin/python"]
+
+    # 2. Direct ocr_candidates(preloaded_engine=None) closes ad-hoc client in finally:
+    #    on both normal return and exception.
+    closed.clear()
+    cand = CandidateRecord(sample_idx=0, frame_idx=0, timestamp=0.0)
+    img = Image.new("RGB", (16, 16), (255, 255, 255))
+    texts, _updated = frames_mod.ocr_candidates(
+        (cand,),
+        [img],
+        preloaded_engine=None,
+        paddle_runtime=repaired_sel,
+    )
+    assert texts == ["Hello"]
+    assert closed == ["/repaired/bin/python"]
+
+    closed.clear()
+
+    class _ExplodingClient(_DanglingThenWorkingClient):
+        def predict(self, _image):
+            raise frames_mod.PaddleOCRRuntimeError("worker died mid-frame")
+
+    monkeypatch.setattr(
+        frames_mod.ModelPreloader,
+        "_create_ocr_client",
+        lambda _self, sel, *, device, propagate_cuda_oom=False: _ExplodingClient(
+            sel.worker_python, device
+        ),
+    )
+    with pytest.raises(frames_mod.PaddleOCRRuntimeError, match="worker died mid-frame"):
+        frames_mod.ocr_candidates(
+            (cand,),
+            [img],
+            preloaded_engine=None,
+            paddle_runtime=repaired_sel,
+        )
+    assert closed == ["/repaired/bin/python"]
+
+
+def test_rescue_evidence_stage_releases_ocr_engine_in_finally(monkeypatch):
+    from keyframe.pipeline import orchestrator
+    from keyframe.pipeline.context import make_context
+    from keyframe.pipeline.contracts import FrameStore, ProposalOutput, SampleTable, SamplingOutput
+    from keyframe.pipeline.trace import NoOpTraceSink
+
+    class _TrackingPreloader:
+        ocr_device = "gpu:0"
+
+        def __init__(self):
+            self.releases = 0
+
+        def release_ocr_engine(self):
+            self.releases += 1
+
+        def shutdown(self):
+            pass
+
+    ctx = make_context(KeyframeExtractionConfig(device="cpu"), NoOpTraceSink())
+    proposal = ProposalOutput(
+        candidates=(),
+        rescue_shortlist=(),
+        proxy_rows=[],
+        rescue_budget=0,
+        rescue_ocr_cap=0,
+        temporal_window_count=0,
+        scene_count=0,
+        legacy_proxy_dropped_count=0,
+        frame_metrics=None,
+    )
+    sampling = SamplingOutput(
+        frame_store=FrameStore(frames=[]),
+        samples=SampleTable(timestamps=[], frame_indices=[]),
+    )
+
+    # 1. Normal return releases OCR engine.
+    preloader = _TrackingPreloader()
+    stage = orchestrator.RescueEvidenceStage(preloader)
+    stage.run(proposal, sampling, ctx)
+    assert preloader.releases == 1
+
+    # 2. Exception still releases OCR engine via finally: (both unscheduled and scheduled).
+    monkeypatch.setattr(
+        orchestrator.RescueEvidenceStage,
+        "_run_once",
+        lambda *_a, **_kw: (_ for _ in ()).throw(RuntimeError("rescue boom")),
+    )
+    preloader_err = _TrackingPreloader()
+    with pytest.raises(RuntimeError, match="rescue boom"):
+        orchestrator.RescueEvidenceStage(preloader_err).run(proposal, sampling, ctx)
+    assert preloader_err.releases == 1
+
+    class _FakeScheduler:
+        def run_phase(self, _demand, fn, *, cleanup_on_oom=None):
+            del cleanup_on_oom
+            return fn(type("Lease", (), {"coscheduled_at_launch": False})())
+
+    preloader_sched = _TrackingPreloader()
+    with pytest.raises(RuntimeError, match="rescue boom"):
+        orchestrator.RescueEvidenceStage(
+            preloader_sched, gpu_scheduler=_FakeScheduler()
+        ).run(proposal, sampling, ctx)
+    assert preloader_sched.releases == 1
 
 
 def test_extract_keyframes_verifies_ocr_before_sampling_and_aborts_on_failure(

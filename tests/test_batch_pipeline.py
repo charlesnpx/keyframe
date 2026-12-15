@@ -754,23 +754,36 @@ def test_warm_preloader_gpu_ocr_eviction_mid_pipeline_release_and_oom_shutdown(
             self.device = str(target_device)
             return self
 
-    class _FakeOcrEngine:
-        def __init__(self, device: str) -> None:
+    from keyframe.paddle_runtime import PADDLE_VERSION, PADDLEOCR_VERSION, PaddleWorkerSelection
+
+    class _FakeOcrClient:
+        def __init__(self, device: str, worker_python: str) -> None:
             self.device = device
-            self.runtime_selection = None
+            self.worker_python = worker_python
             self.propagate_cuda_oom = False
+            self.is_alive = True
+            self.closed = False
+
+        def verify(self):
+            return []
 
         def predict(self, _image):
             return []
 
-    ocr_loads = 0
+        def close(self) -> None:
+            self.is_alive = False
+            self.closed = True
 
-    def fake_load_ocr(ocr_device="cpu", _runtime=None, *, propagate_cuda_oom=False):
+    ocr_loads = 0
+    created_clients: list[_FakeOcrClient] = []
+
+    def fake_create_ocr_client(_self, selection, *, device, propagate_cuda_oom=False):
         nonlocal ocr_loads
         ocr_loads += 1
-        engine = _FakeOcrEngine(ocr_device)
-        engine.propagate_cuda_oom = propagate_cuda_oom
-        return engine
+        client = _FakeOcrClient(device, selection.worker_python)
+        client.propagate_cuda_oom = propagate_cuda_oom
+        created_clients.append(client)
+        return client
 
     monkeypatch.setattr(frames_mod, "_is_macos", lambda: False)
     monkeypatch.setattr(
@@ -779,8 +792,21 @@ def test_warm_preloader_gpu_ocr_eviction_mid_pipeline_release_and_oom_shutdown(
     monkeypatch.setattr(
         frames_mod, "_load_florence", lambda dev: (_FakeTorchModule(dev), object())
     )
-    monkeypatch.setattr(frames_mod, "_load_ocr_engine", fake_load_ocr)
+    monkeypatch.setattr(
+        frames_mod.ModelPreloader, "_create_ocr_client", fake_create_ocr_client
+    )
     monkeypatch.setattr(frames_mod, "_empty_device_cache", lambda _d: None)
+
+    gpu_selection = PaddleWorkerSelection(
+        status="gpu",
+        distribution="paddlepaddle-gpu",
+        version=PADDLE_VERSION,
+        paddleocr_version=PADDLEOCR_VERSION,
+        ocr_device="gpu:0",
+        cuda_flavor="cu126",
+        worker_python="/fake/gpu/python",
+        venv_dir="/fake/gpu",
+    )
 
     ample_24gb = (
         GpuDeviceResources(
@@ -814,6 +840,7 @@ def test_warm_preloader_gpu_ocr_eviction_mid_pipeline_release_and_oom_shutdown(
         need_florence=True,
         need_ocr=True,
         ocr_device="gpu:0",
+        paddle_runtime=gpu_selection,
         keep_warm=True,
         vram_probe=lambda: ample_24gb,
     )
@@ -825,6 +852,7 @@ def test_warm_preloader_gpu_ocr_eviction_mid_pipeline_release_and_oom_shutdown(
     preloader._vram_probe = lambda: clip_cross_tight
     preloader.get_clip()
     assert preloader._ocr is None
+    assert created_clients[-1].closed is True
     assert preloader.clip_device == "cuda:0"
 
     # 2. Cross-framework VRAM pressure evicts warm GPU PaddleOCR on get_florence().
@@ -1056,9 +1084,12 @@ def test_full_mode_batch_with_real_pipe_stdin_streams_json_lines(
         _transcript_preflight,
         session,
         *,
+        paddle_runtime=None,
+        ocr_device=None,
         predecoded=None,
         preloader=None,
     ):
+        del paddle_runtime, ocr_device
         assert isinstance(session, StageSupervisor)
         assert isinstance(predecoded, _TrackingDecoded)
         seen_full_calls.append((Path(video).name, predecoded.video == Path(video), preloader))
@@ -1147,14 +1178,23 @@ def test_warm_preloader_offloads_before_cuda_batch_video_and_syncs_ocr_device(
             self.device = str(target_device)
             return self
 
-    class _FakeOcrEngine:
-        def __init__(self, device: str) -> None:
+    from keyframe.paddle_runtime import PADDLE_VERSION, PADDLEOCR_VERSION, PaddleWorkerSelection
+
+    class _FakeOcrClient:
+        def __init__(self, device: str, worker_python: str) -> None:
             self.device = device
-            self.runtime_selection = None
+            self.worker_python = worker_python
             self.propagate_cuda_oom = False
+            self.is_alive = True
+
+        def verify(self):
+            return []
 
         def predict(self, _image):
             return []
+
+        def close(self) -> None:
+            self.is_alive = False
 
     empty_cache_calls = 0
     cuda_initialized = [False]
@@ -1167,11 +1207,21 @@ def test_warm_preloader_offloads_before_cuda_batch_video_and_syncs_ocr_device(
         frames_mod, "_load_florence", lambda dev: (_FakeTorchModule(dev), object())
     )
     monkeypatch.setattr(
-        frames_mod,
-        "_load_ocr_engine",
-        lambda ocr_device="cpu", _runtime=None, *, propagate_cuda_oom=False: _FakeOcrEngine(
-            ocr_device
+        frames_mod.ModelPreloader,
+        "_create_ocr_client",
+        lambda _self, selection, *, device, propagate_cuda_oom=False: _FakeOcrClient(
+            device, selection.worker_python
         ),
+    )
+    gpu_selection = PaddleWorkerSelection(
+        status="gpu",
+        distribution="paddlepaddle-gpu",
+        version=PADDLE_VERSION,
+        paddleocr_version=PADDLEOCR_VERSION,
+        ocr_device="gpu:0",
+        cuda_flavor="cu126",
+        worker_python="/fake/gpu/python",
+        venv_dir="/fake/gpu",
     )
     monkeypatch.setattr(
         frames_mod.torch.cuda,
@@ -1198,6 +1248,7 @@ def test_warm_preloader_offloads_before_cuda_batch_video_and_syncs_ocr_device(
         need_florence=True,
         need_ocr=True,
         ocr_device="gpu:0",
+        paddle_runtime=gpu_selection,
         keep_warm=True,
         vram_probe=lambda: ample_24gb,
     )
@@ -1248,14 +1299,16 @@ def test_warm_preloader_offloads_before_cuda_batch_video_and_syncs_ocr_device(
         _transcript_preflight,
         _session,
         *,
+        paddle_runtime=None,
+        ocr_device=None,
         predecoded=None,
         preloader=None,
     ):
-        del predecoded
+        del video_args, paddle_runtime, predecoded
         observed.append(
             (
                 Path(video).name,
-                getattr(video_args, "_ocr_device", None),
+                ocr_device,
                 preloader.clip_device,
                 preloader.florence_device,
             )
@@ -1285,12 +1338,6 @@ def test_warm_preloader_offloads_before_cuda_batch_video_and_syncs_ocr_device(
     monkeypatch.setattr(full_pipeline, "resolve_frame_device", lambda _p: "cuda")
     monkeypatch.setattr(
         cli,
-        "_ensure_linux_paddle_runtime",
-        lambda *_a, **_kw: SimpleNamespace(ocr_device="gpu:0"),
-        raising=False,
-    )
-    monkeypatch.setattr(
-        cli,
         "_preflight_runtime",
         lambda _args, **_kw: cli._RuntimePreflight(
             transcript_preflight=SimpleNamespace(
@@ -1298,7 +1345,7 @@ def test_warm_preloader_offloads_before_cuda_batch_video_and_syncs_ocr_device(
                 transcription_device="cuda",
                 effective_diarization_device="cuda",
             ),
-            paddle_runtime=None,
+            paddle_runtime=gpu_selection,
             ocr_device="gpu:0",
             frame_device="cuda",
         ),
@@ -1311,6 +1358,7 @@ def test_warm_preloader_offloads_before_cuda_batch_video_and_syncs_ocr_device(
         need_florence=True,
         need_ocr=True,
         ocr_device="gpu:0",
+        paddle_runtime=gpu_selection,
         keep_warm=True,
         vram_probe=lambda: ample_24gb,
     )
@@ -1573,3 +1621,21 @@ def test_batch_failed_prefetch_keeps_same_stem_checkpoint_dir_aligned(
     assert [r.status for r in run_result.results] == ["error", "ok"]
     assert run_result.results[1].output_dir == str(v2_out.resolve())
     assert decoded_paths == [v1.resolve()]
+
+
+def test_is_tainted_gpu_error_excludes_isolated_paddle_worker_errors():
+    from keyframe.paddle_ocr_client import PaddleOCRCudaOOMError, PaddleOCRRuntimeError
+
+    # Isolated PaddleOCR worker errors (including worker CUDA OOM and cuDNN messages)
+    # cannot taint the parent process's PyTorch CUDA context.
+    assert batch._is_tainted_gpu_error(PaddleOCRRuntimeError("worker crashed")) is False
+    assert batch._is_tainted_gpu_error(PaddleOCRRuntimeError("cudnn error in worker")) is False
+    assert batch._is_tainted_gpu_error(PaddleOCRCudaOOMError("Out of memory error on GPU")) is False
+
+    wrapped = RuntimeError("stage failed")
+    wrapped.__cause__ = PaddleOCRCudaOOMError("CUDA out of memory")
+    assert batch._is_tainted_gpu_error(wrapped) is False
+
+    # Parent PyTorch CUDA errors still trigger warm-preloader GPU taint teardown.
+    assert batch._is_tainted_gpu_error(RuntimeError("CUDA out of memory while running CLIP")) is True
+    assert batch._is_tainted_gpu_error(RuntimeError("CUDA error: device-side assert triggered")) is True

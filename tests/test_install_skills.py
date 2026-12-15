@@ -193,7 +193,7 @@ def test_install_skills_offers_setup_paddle_on_linux_x86_64(monkeypatch, capsys)
     )
     out = capsys.readouterr().out
     assert (
-        "Tip: run `keyframe setup-paddle` to prepare the Linux Paddle OCR runtime before your first video job."
+        "Tip: run `keyframe setup-paddle` to prepare the isolated Linux Paddle OCR worker before your first video job."
         in out
     )
     assert setup_calls == []

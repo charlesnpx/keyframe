@@ -260,24 +260,32 @@ def validate_install(
             raise InstallValidationError(
                 f"clean Linux install already contains a Paddle engine: {unexpected}"
             )
-        from keyframe.paddle_runtime import PaddleSetupError, ensure_paddle_runtime
+        from keyframe.paddle_runtime import PaddleSetupError, ensure_paddle_worker
 
         try:
-            selection = ensure_paddle_runtime()
+            selection = ensure_paddle_worker()
         except PaddleSetupError as exc:
             raise InstallValidationError(f"automatic Paddle setup failed: {exc}") from exc
         paddle_setup = selection.to_dict()
+        worker_python = Path(selection.worker_python) if selection.worker_python else None
+        if (
+            not selection.usable
+            or selection.distribution not in PADDLE_ENGINES
+            or selection.version != "3.3.1"
+            or worker_python is None
+            or not worker_python.is_file()
+            or not os.access(worker_python, os.X_OK)
+        ):
+            raise InstallValidationError(
+                "Paddle setup did not produce a usable isolated 3.3.1 worker: "
+                f"{paddle_setup}"
+            )
         installed_after_setup = {
             name: _distribution_version(name) for name in PADDLE_ENGINES
         }
-        expected_distribution = selection.distribution
-        if (
-            expected_distribution is None
-            or installed_after_setup.get(expected_distribution) != "3.3.1"
-            or sum(version is not None for version in installed_after_setup.values()) != 1
-        ):
+        if any(version is not None for version in installed_after_setup.values()):
             raise InstallValidationError(
-                "Paddle setup did not leave exactly one selected 3.3.1 engine: "
+                "Paddle setup leaked a Paddle engine into the main venv: "
                 f"{installed_after_setup}"
             )
 
