@@ -17,8 +17,6 @@ from keyframe.paddle_runtime import (
     STATE_SCHEMA_VERSION,
     PaddleSetupError,
     PaddleVenvManager,
-    PaddleWorkerSelection,
-    clear_gpu_failure_marker,
     gpu_failure_marker_path,
     load_gpu_failure_marker,
     paddle_data_dir,
@@ -83,15 +81,13 @@ class FakeUvRunner:
         *,
         extra_dists_on_step2b: dict[str, str] | None = None,
         fail_pip_check: bool = False,
-        fail_offline: set[str] | None = None,
         timeout_step: str | None = None,
-        fail_step_online: set[str] | None = None,
+        python_exec: str | None = None,
     ) -> None:
         self.extra_dists_on_step2b = dict(extra_dists_on_step2b or {})
         self.fail_pip_check = fail_pip_check
-        self.fail_offline = set(fail_offline or ())
         self.timeout_step = timeout_step
-        self.fail_step_online = set(fail_step_online or ())
+        self.python_exec = python_exec
         self.commands: list[tuple[str, ...]] = []
         self.calls: list[tuple[tuple[str, ...], dict]] = []
         self.constraints_seen: list[str] = []
@@ -104,7 +100,16 @@ class FakeUvRunner:
             return subprocess.CompletedProcess(cmd, 0, "uv 0.8.14", "")
         if len(cmd) >= 2 and cmd[1] == "venv":
             staged_dir = Path(cmd[-1])
-            _make_executable(staged_dir / "bin" / "python")
+            worker_py = staged_dir / "bin" / "python"
+            if self.python_exec is not None:
+                worker_py.parent.mkdir(parents=True, exist_ok=True)
+                worker_py.write_text(
+                    f'#!/bin/sh\nexec "{self.python_exec}" "$@"\n',
+                    encoding="utf-8",
+                )
+                worker_py.chmod(0o755)
+            else:
+                _make_executable(worker_py)
             (staged_dir / "lib" / "python3.12" / "site-packages").mkdir(
                 parents=True, exist_ok=True
             )
@@ -123,16 +128,13 @@ class FakeUvRunner:
                 raise subprocess.TimeoutExpired(cmd, kwargs.get("timeout") or 300.0)
             if offline:
                 if (
-                    step in self.fail_offline
-                    or (cache_dir / "corrupt.marker").exists()
+                    (cache_dir / "corrupt.marker").exists()
                     or not (cache_dir / f"{step}.cached").exists()
                 ):
                     return subprocess.CompletedProcess(cmd, 1, "", "offline cache miss")
             else:
                 if (cache_dir / "corrupt.marker").exists():
                     return subprocess.CompletedProcess(cmd, 1, "", "corrupt cache")
-                if step in self.fail_step_online:
-                    return subprocess.CompletedProcess(cmd, 1, "", f"{step} install failed")
                 cache_dir.mkdir(parents=True, exist_ok=True)
                 (cache_dir / f"{step}.cached").write_text("ok", encoding="utf-8")
 
@@ -428,13 +430,14 @@ def test_cached_hit_skips_uv_and_dangling_symlink_triggers_reprovision(tmp_path)
     assert any(cmd[1] == "venv" for cmd in runner.commands)
     assert verify_calls["count"] == 2
 
-    # Non-executable worker_python also triggers reprovision via reprovision_if_broken.
+    # Non-executable worker_python also triggers reprovision via ensure().
     runner.commands.clear()
     Path(reprovisioned.worker_python).chmod(0o644)
-    repaired = mgr.reprovision_if_broken(reprovisioned)
+    repaired = mgr.ensure()
     assert repaired.changed is True
     assert os.access(repaired.worker_python, os.X_OK)
     assert any(cmd[1] == "venv" for cmd in runner.commands)
+    assert verify_calls["count"] == 3
 
 
 def test_model_acquisition_failure_promotes_without_ready_json_cpu_fallback_or_marker(tmp_path):
@@ -613,3 +616,282 @@ def test_legacy_paddle_dir_untouched_by_default_reported_and_removed_on_force(tm
     assert mgr.ensure(report_legacy=True, force=True).status == "cpu"
     assert not paddle_data_dir(env).exists()
     assert any(str(paddle_data_dir(env)) in msg for msg in messages)
+
+
+_FAKE_VERIFY_WORKER_SCRIPT = r"""
+import argparse
+import json
+import os
+import socket
+import struct
+
+
+def send_frame(sock, header, payload=b""):
+    out = dict(header)
+    out["payload_len"] = len(payload)
+    raw = json.dumps(out, separators=(",", ":")).encode("utf-8")
+    sock.sendall(struct.pack("!I", len(raw)) + raw + payload)
+
+
+def recv_exact(sock, size):
+    buf = bytearray(size)
+    view = memoryview(buf)
+    got = 0
+    while got < size:
+        n = sock.recv_into(view[got:])
+        if n == 0:
+            raise EOFError("eof")
+        got += n
+    return bytes(buf)
+
+
+def recv_frame(sock):
+    hdr_len = struct.unpack("!I", recv_exact(sock, 4))[0]
+    hdr = json.loads(recv_exact(sock, hdr_len).decode("utf-8"))
+    payload = recv_exact(sock, hdr.get("payload_len", 0))
+    return hdr, payload
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--device", required=True)
+    parser.add_argument("--fd", required=True, type=int)
+    args = parser.parse_args()
+
+    record = {
+        "device": args.device,
+        "cuda_visible_devices": os.environ.get("CUDA_VISIBLE_DEVICES"),
+        "custom_env": os.environ.get("KEYFRAME_CUSTOM_TEST_ENV"),
+        "ops": ["hello"],
+    }
+    record_path = os.environ.get("FAKE_VERIFY_RECORD_PATH")
+    mode = os.environ.get("FAKE_VERIFY_MODE", "ok")
+
+    def flush_record():
+        if record_path:
+            tmp = f"{record_path}.tmp"
+            with open(tmp, "w", encoding="utf-8") as handle:
+                json.dump(record, handle)
+            os.replace(tmp, record_path)
+
+    sock = socket.socket(fileno=args.fd)
+    try:
+        flush_record()
+        send_frame(
+            sock,
+            {
+                "op": "hello",
+                "protocol_version": 1,
+                "device": args.device,
+                "compiled_with_cuda": True,
+                "paddle_version": "3.3.1",
+                "paddleocr_version": "3.8.0",
+                "pid": os.getpid(),
+            },
+        )
+        while True:
+            try:
+                hdr, payload = recv_frame(sock)
+            except EOFError:
+                break
+            op = hdr.get("op")
+            req_id = hdr.get("id")
+            record["ops"].append(op)
+            if op == "predict":
+                record["predict_size"] = [hdr.get("width"), hdr.get("height"), len(payload)]
+                flush_record()
+                if mode == "model_acq_init":
+                    send_frame(
+                        sock,
+                        {
+                            "op": "error",
+                            "id": req_id,
+                            "phase": "init",
+                            "code": "model_acquisition_failed",
+                            "message": "URLError: offline model hoster",
+                            "effective_device": args.device,
+                        },
+                    )
+                    break
+                body = json.dumps([{"text": "KEYFRAME OCR 123", "score": 0.99}]).encode("utf-8")
+                send_frame(sock, {"op": "result", "id": req_id}, body)
+            elif op == "shutdown":
+                flush_record()
+                send_frame(sock, {"op": "shutdown", "id": req_id})
+                break
+    finally:
+        sock.close()
+
+
+if __name__ == "__main__":
+    main()
+"""
+
+
+def test_default_verifier_forwards_env_and_handles_init_model_acquisition_after_hello(
+    tmp_path, monkeypatch
+):
+    worker_script = tmp_path / "fake_verify_worker.py"
+    worker_script.write_text(_FAKE_VERIFY_WORKER_SCRIPT, encoding="utf-8")
+    monkeypatch.setattr("keyframe.paddle_ocr_client._DEFAULT_WORKER_SCRIPT", worker_script)
+
+    ok_record = tmp_path / "ok-record.json"
+    ok_env = _xdg_env(
+        tmp_path / "ok",
+        CUDA_VISIBLE_DEVICES="0",
+        KEYFRAME_CUSTOM_TEST_ENV="forwarded-value",
+        FAKE_VERIFY_RECORD_PATH=str(ok_record),
+        FAKE_VERIFY_MODE="ok",
+    )
+    ok_mgr = PaddleVenvManager(
+        system="Linux",
+        machine="x86_64",
+        runner=FakeUvRunner(python_exec=sys.executable),
+        gpu_probe=_gpu_probe,
+        environ=ok_env,
+    )
+    selection = ok_mgr.ensure()
+
+    assert selection.status == "gpu"
+    assert selection.changed is True
+    observed = json.loads(ok_record.read_text(encoding="utf-8"))
+    assert observed["device"] == "gpu:0"
+    assert observed["cuda_visible_devices"] == "0"
+    assert observed["custom_env"] == "forwarded-value"
+    assert observed["ops"][:2] == ["hello", "predict"]
+    assert observed["predict_size"] == [320, 96, 320 * 96 * 3]
+
+    # phase="init" model_acquisition_failed after hello must promote without ready.json,
+    # raise PaddleSetupError, skip CPU fallback, and avoid paddle-gpu-failure.json.
+    acq_record = tmp_path / "acq-record.json"
+    acq_env = _xdg_env(
+        tmp_path / "acq",
+        CUDA_VISIBLE_DEVICES="0",
+        KEYFRAME_CUSTOM_TEST_ENV="forwarded-acq",
+        FAKE_VERIFY_RECORD_PATH=str(acq_record),
+        FAKE_VERIFY_MODE="model_acq_init",
+    )
+    acq_mgr = PaddleVenvManager(
+        system="Linux",
+        machine="x86_64",
+        runner=FakeUvRunner(python_exec=sys.executable),
+        gpu_probe=_gpu_probe,
+        environ=acq_env,
+    )
+    with pytest.raises(PaddleSetupError, match="model acquisition failed") as exc_info:
+        acq_mgr.ensure()
+
+    assert exc_info.value.result is not None
+    assert exc_info.value.result.status == "error"
+    assert exc_info.value.result.gpu_failure is None
+    gpu_dir = paddle_venv_dir("cu126", environ=acq_env)
+    assert (gpu_dir / "bin" / "python").is_file()
+    assert not (gpu_dir / "ready.json").exists()
+    assert not paddle_venv_dir("cpu", environ=acq_env).exists()
+    assert not gpu_failure_marker_path(acq_env).exists()
+    acq_observed = json.loads(acq_record.read_text(encoding="utf-8"))
+    assert acq_observed["ops"] == ["hello", "predict"]
+    assert acq_observed["custom_env"] == "forwarded-acq"
+
+
+def test_timeout_zero_disables_verifier_timeout_and_uv_timeout_preserves_cache(tmp_path):
+    # download_timeout=0 forwards timeout=None to verifier.
+    timeouts_arg: list[float | None] = []
+    env_arg = _xdg_env(tmp_path / "arg-zero")
+    mgr_arg = PaddleVenvManager(
+        system="Linux",
+        machine="x86_64",
+        runner=FakeUvRunner(),
+        gpu_probe=lambda: NvidiaProbe(reason="no GPU"),
+        verifier=lambda _py, _dev, timeout: timeouts_arg.append(timeout),
+        environ=env_arg,
+        download_timeout=0,
+    )
+    assert mgr_arg.ensure().status == "cpu"
+    assert timeouts_arg == [None]
+
+    # KEYFRAME_PADDLE_TIMEOUT=0 forwards timeout=None to verifier.
+    timeouts_env: list[float | None] = []
+    env_zero = _xdg_env(tmp_path / "env-zero", KEYFRAME_PADDLE_TIMEOUT="0")
+    mgr_env = PaddleVenvManager(
+        system="Linux",
+        machine="x86_64",
+        runner=FakeUvRunner(),
+        gpu_probe=lambda: NvidiaProbe(reason="no GPU"),
+        verifier=lambda _py, _dev, timeout: timeouts_env.append(timeout),
+        environ=env_zero,
+    )
+    assert mgr_env.ensure().status == "cpu"
+    assert timeouts_env == [None]
+
+    # uv install timeout raises PaddleSetupError without clearing the uv cache dir.
+    env_timeout = _xdg_env(tmp_path / "uv-timeout")
+    cache_dir = paddle_uv_cache_dir("cpu", env_timeout)
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    sentinel = cache_dir / "keep-partial-wheels.bin"
+    sentinel.write_text("cached-bytes", encoding="utf-8")
+
+    timeout_mgr = PaddleVenvManager(
+        system="Linux",
+        machine="x86_64",
+        runner=FakeUvRunner(timeout_step="paddle"),
+        gpu_probe=lambda: NvidiaProbe(reason="no GPU"),
+        verifier=lambda *_a: pytest.fail("must not verify after install timeout"),
+        environ=env_timeout,
+        download_timeout=15.0,
+    )
+    with pytest.raises(PaddleSetupError, match="timed out"):
+        timeout_mgr.ensure()
+
+    assert sentinel.exists(), "uv install timeout must not clear the uv cache dir"
+    assert not paddle_venv_dir("cpu", environ=env_timeout).exists()
+
+
+def test_pip_check_failure_rejects_staged_venv_and_missing_uv_on_gpu_fails_cleanly(tmp_path):
+    # uv pip check failure rejects the staged venv without promoting or writing ready.json.
+    env_check = _xdg_env(tmp_path / "pip-check")
+    mgr_check = PaddleVenvManager(
+        system="Linux",
+        machine="x86_64",
+        runner=FakeUvRunner(fail_pip_check=True),
+        gpu_probe=lambda: NvidiaProbe(reason="no GPU"),
+        verifier=lambda *_a: pytest.fail("must not verify when uv pip check fails"),
+        environ=env_check,
+    )
+    with pytest.raises(PaddleSetupError, match="dependency conflict"):
+        mgr_check.ensure()
+
+    cpu_dir = paddle_venv_dir("cpu", environ=env_check)
+    assert not cpu_dir.exists()
+    assert not (cpu_dir / "ready.json").exists()
+    assert list(cpu_dir.parent.glob("*-staging-*")) == []
+
+    # Missing uv on a GPU host fails cleanly without CPU fallback or paddle-gpu-failure.json.
+    empty_bin = tmp_path / "empty-bin"
+    empty_bin.mkdir(parents=True, exist_ok=True)
+    env_no_uv = {
+        "PATH": str(empty_bin),
+        "XDG_DATA_HOME": str(tmp_path / "no-uv" / "data"),
+        "XDG_STATE_HOME": str(tmp_path / "no-uv" / "state"),
+        "XDG_CACHE_HOME": str(tmp_path / "no-uv" / "cache"),
+    }
+    no_uv_runner = FakeUvRunner()
+    mgr_no_uv = PaddleVenvManager(
+        system="Linux",
+        machine="x86_64",
+        runner=no_uv_runner,
+        gpu_probe=_gpu_probe,
+        verifier=lambda *_a: pytest.fail("must not verify when uv is missing"),
+        python_executable=str(tmp_path / "no-uv-py" / "bin" / "python"),
+        environ=env_no_uv,
+    )
+    with pytest.raises(PaddleSetupError, match="uv is unavailable") as exc_info:
+        mgr_no_uv.ensure()
+
+    assert exc_info.value.result is not None
+    assert exc_info.value.result.status == "error"
+    assert exc_info.value.result.gpu_failure is None
+    assert no_uv_runner.commands == []
+    assert not paddle_venv_dir("cu126", environ=env_no_uv).exists()
+    assert not paddle_venv_dir("cpu", environ=env_no_uv).exists()
+    assert not gpu_failure_marker_path(env_no_uv).exists()

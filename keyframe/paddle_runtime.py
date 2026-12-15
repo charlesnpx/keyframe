@@ -27,17 +27,10 @@ from pathlib import Path
 from typing import Any, NoReturn
 
 from keyframe.gpu_probe import (
-    CUDA_FLAVORS,
-    MINIMUM_COMPUTE_CAPABILITY,
-    PADDLE_CUDA_FLAVORS,
     NvidiaDevice,
     NvidiaProbe,
     _default_runner,
-    _parse_capability,
-    _parse_version,
-    _run_probe,
     cuda_flavor_for_version,
-    match_visible_device,
     parse_nvidia_smi_devices,
     probe_nvidia,
     query_nvidia_smi_devices,
@@ -227,15 +220,15 @@ def _resolve_download_timeout(
 @dataclass(frozen=True)
 class PaddleWorkerSelection:
     status: str
-    distribution: str | None
-    version: str | None
-    paddleocr_version: str | None
-    ocr_device: str | None
-    cuda_flavor: str | None
-    worker_python: str | None
-    venv_dir: str | None
-    changed: bool
-    reason: str
+    distribution: str | None = None
+    version: str | None = None
+    paddleocr_version: str | None = None
+    ocr_device: str | None = None
+    cuda_flavor: str | None = None
+    worker_python: str | None = None
+    venv_dir: str | None = None
+    changed: bool = False
+    reason: str = ""
     gpu_failure: str | None = None
     schema_version: int = STATE_SCHEMA_VERSION
 
@@ -904,32 +897,28 @@ def _verify_worker_with_client(
     worker_python: Path,
     device: str,
     timeout: float | None,
-) -> dict[str, Any] | None:
+    env: Mapping[str, str] | None = None,
+) -> None:
     from keyframe.paddle_ocr_client import (
         PaddleOCRClient,
-        PaddleOCRCudaOOMError,
         PaddleOCRRuntimeError,
     )
 
-    client = PaddleOCRClient(
+    with PaddleOCRClient(
         worker_python=worker_python,
         device=device,
         timeout=timeout,
         allow_fallback=False,
-    )
-    try:
-        client.verify()
-        return client.hello_info
-    except PaddleOCRCudaOOMError as exc:
-        raise _PaddleWorkerCudaOOMError(str(exc)) from exc
-    except PaddleOCRRuntimeError as exc:
-        if exc.code == "model_acquisition_failed":
-            if client.hello_info is not None:
-                raise _PaddleModelAcquisitionError(str(exc)) from exc
-            raise PaddleSetupError(f"worker verification failed on {device}: {exc}") from exc
-        raise
-    finally:
-        client.close()
+        env=env,
+    ) as client:
+        try:
+            client.verify()
+        except PaddleOCRRuntimeError as exc:
+            if exc.code == "model_acquisition_failed":
+                if client.hello_info is not None:
+                    raise _PaddleModelAcquisitionError(str(exc)) from exc
+                raise PaddleSetupError(f"worker verification failed on {device}: {exc}") from exc
+            raise
 
 
 def _load_state(path: Path) -> PaddleRuntimeSelection | None:
@@ -1240,7 +1229,6 @@ class PaddleRuntimeManager:
             lambda: probe_nvidia(
                 runner=runner,
                 environ=self._current_environ(),
-                python_executable=python_executable,
             )
         )
         self.progress = progress or (lambda _message: None)
@@ -2042,7 +2030,14 @@ class PaddleVenvManager:
                 environ=self._current_environ(),
             )
         )
-        self._verifier = verifier or _verify_worker_with_client
+        self._verifier = verifier or (
+            lambda worker_python, device, timeout: _verify_worker_with_client(
+                worker_python,
+                device,
+                timeout,
+                env=None if self._environ is None else self._environ,
+            )
+        )
         self.progress = progress or (lambda _message: None)
         self.python_executable = python_executable
         self._uv_executable: str | None = None
@@ -2082,14 +2077,6 @@ class PaddleVenvManager:
     def _unsupported_selection(self) -> PaddleWorkerSelection:
         return PaddleWorkerSelection(
             status="unsupported",
-            distribution=None,
-            version=None,
-            paddleocr_version=None,
-            ocr_device=None,
-            cuda_flavor=None,
-            worker_python=None,
-            venv_dir=None,
-            changed=False,
             reason=(
                 "isolated PaddleOCR worker supports Linux x86-64 only "
                 f"(detected {self.system} {self.machine})"
@@ -2105,17 +2092,25 @@ class PaddleVenvManager:
     ) -> PaddleWorkerSelection:
         return PaddleWorkerSelection(
             status="error",
-            distribution=None,
-            version=None,
-            paddleocr_version=None,
-            ocr_device=None,
-            cuda_flavor=None,
-            worker_python=None,
-            venv_dir=None,
             changed=changed,
             reason=reason,
             gpu_failure=gpu_failure,
         )
+
+    def _fail(
+        self,
+        reason: str,
+        exc: BaseException | None = None,
+        *,
+        changed: bool = False,
+        gpu_failure: str | None = None,
+    ) -> NoReturn:
+        err = self._error_result(
+            reason,
+            changed=changed,
+            gpu_failure=gpu_failure,
+        )
+        raise PaddleSetupError(err.reason, err) from exc
 
     def _run(
         self,
@@ -2206,18 +2201,14 @@ class PaddleVenvManager:
             )
 
     def _verify_worker(self, worker_python: Path, device: str) -> None:
-        from keyframe.paddle_ocr_client import PaddleOCRCudaOOMError, PaddleOCRRuntimeError
+        from keyframe.paddle_ocr_client import PaddleOCRRuntimeError
 
         self.progress(f"Verifying PaddleOCR worker on {device}...")
         timeout = self._verify_timeout()
         try:
             self._verifier(worker_python, device, timeout)
-        except (_PaddleModelAcquisitionError, _PaddleWorkerCudaOOMError, _PaddleCommandTimeoutError):
-            raise
-        except PaddleOCRCudaOOMError as exc:
-            raise _PaddleWorkerCudaOOMError(str(exc)) from exc
         except PaddleOCRRuntimeError as exc:
-            if exc.code == "model_acquisition_failed" and exc.phase != "init":
+            if exc.code == "model_acquisition_failed":
                 raise _PaddleModelAcquisitionError(str(exc)) from exc
             if exc.code == "cuda_oom":
                 raise _PaddleWorkerCudaOOMError(str(exc)) from exc
@@ -2415,6 +2406,7 @@ class PaddleVenvManager:
     ) -> PaddleWorkerSelection:
         target_dir = self._venv_dir("cpu")
         worker_python = _worker_python_path(target_dir)
+        changed = False
         if not force and _is_venv_ready(
             target_dir,
             flavor="cpu",
@@ -2422,75 +2414,52 @@ class PaddleVenvManager:
             python_abi=self.python_abi,
         ):
             self.progress("Using verified PaddleOCR CPU worker venv.")
-            return PaddleWorkerSelection(
-                status="cpu",
-                distribution="paddlepaddle",
-                version=PADDLE_VERSION,
-                paddleocr_version=PADDLEOCR_VERSION,
-                ocr_device="cpu",
-                cuda_flavor=None,
-                worker_python=str(worker_python),
-                venv_dir=str(target_dir),
-                changed=False,
-                reason=reason,
-                gpu_failure=gpu_failure,
-            )
-
-        if not force:
-            try:
-                if self._try_unverified_target(
-                    flavor="cpu",
-                    distribution="paddlepaddle",
-                    ocr_device="cpu",
-                    target_dir=target_dir,
-                ):
-                    self.progress("PaddleOCR CPU worker venv is ready.")
-                    return PaddleWorkerSelection(
-                        status="cpu",
+        else:
+            reused_unverified = False
+            if not force:
+                try:
+                    reused_unverified = self._try_unverified_target(
+                        flavor="cpu",
                         distribution="paddlepaddle",
-                        version=PADDLE_VERSION,
-                        paddleocr_version=PADDLEOCR_VERSION,
                         ocr_device="cpu",
-                        cuda_flavor=None,
-                        worker_python=str(worker_python),
-                        venv_dir=str(target_dir),
-                        changed=True,
-                        reason=reason,
+                        target_dir=target_dir,
+                    )
+                except _PaddleModelAcquisitionError as exc:
+                    self._fail(
+                        f"OCR model acquisition failed: {exc}",
+                        exc,
+                        changed=False,
                         gpu_failure=gpu_failure,
                     )
-            except _PaddleModelAcquisitionError as exc:
-                err = self._error_result(
-                    f"OCR model acquisition failed: {exc}",
-                    changed=False,
-                    gpu_failure=gpu_failure,
-                )
-                raise PaddleSetupError(err.reason, err) from exc
-            except PaddleSetupError:
-                pass
+                except PaddleSetupError:
+                    pass
 
-        try:
-            self._provision_target(
-                flavor="cpu",
-                distribution="paddlepaddle",
-                ocr_device="cpu",
-                target_dir=target_dir,
-            )
-        except _PaddleModelAcquisitionError as exc:
-            err = self._error_result(
-                f"OCR model acquisition failed: {exc}",
-                changed=True,
-                gpu_failure=gpu_failure,
-            )
-            raise PaddleSetupError(err.reason, err) from exc
-        except PaddleSetupError as exc:
-            err = self._error_result(
-                f"no usable Paddle worker venv: {exc}",
-                changed=False,
-                gpu_failure=gpu_failure,
-            )
-            raise PaddleSetupError(err.reason, err) from exc
+            if not reused_unverified:
+                try:
+                    self._provision_target(
+                        flavor="cpu",
+                        distribution="paddlepaddle",
+                        ocr_device="cpu",
+                        target_dir=target_dir,
+                    )
+                except _PaddleModelAcquisitionError as exc:
+                    self._fail(
+                        f"OCR model acquisition failed: {exc}",
+                        exc,
+                        changed=True,
+                        gpu_failure=gpu_failure,
+                    )
+                except PaddleSetupError as exc:
+                    self._fail(
+                        f"no usable Paddle worker venv: {exc}",
+                        exc,
+                        changed=False,
+                        gpu_failure=gpu_failure,
+                    )
 
-        self.progress("PaddleOCR CPU worker venv is ready.")
+            changed = True
+            self.progress("PaddleOCR CPU worker venv is ready.")
+
         return PaddleWorkerSelection(
             status="cpu",
             distribution="paddlepaddle",
@@ -2500,7 +2469,7 @@ class PaddleVenvManager:
             cuda_flavor=None,
             worker_python=str(worker_python),
             venv_dir=str(target_dir),
-            changed=True,
+            changed=changed,
             reason=reason,
             gpu_failure=gpu_failure,
         )
@@ -2520,6 +2489,10 @@ class PaddleVenvManager:
             f"{device.capability[0]}.{device.capability[1]}) with {flavor}"
         )
 
+        changed = False
+        fallback_exc: PaddleSetupError | None = None
+        fallback_is_oom = False
+
         if not force and _is_venv_ready(
             target_dir,
             flavor=flavor,
@@ -2529,104 +2502,73 @@ class PaddleVenvManager:
             self.progress(
                 f"Using verified PaddleOCR GPU worker venv on {ocr_device} ({flavor})."
             )
-            return PaddleWorkerSelection(
-                status="gpu",
-                distribution="paddlepaddle-gpu",
-                version=PADDLE_VERSION,
-                paddleocr_version=PADDLEOCR_VERSION,
-                ocr_device=ocr_device,
-                cuda_flavor=flavor,
-                worker_python=str(worker_python),
-                venv_dir=str(target_dir),
-                changed=False,
-                reason=gpu_reason,
-            )
+        else:
+            reused_unverified = False
+            if not force:
+                try:
+                    reused_unverified = self._try_unverified_target(
+                        flavor=flavor,
+                        distribution="paddlepaddle-gpu",
+                        ocr_device=ocr_device,
+                        target_dir=target_dir,
+                    )
+                except _PaddleModelAcquisitionError as exc:
+                    self._fail(
+                        f"OCR model acquisition failed: {exc}",
+                        exc,
+                        changed=False,
+                    )
+                except _PaddleWorkerCudaOOMError as exc:
+                    fallback_exc = exc
+                    fallback_is_oom = True
+                except PaddleSetupError as exc:
+                    fallback_exc = exc
 
-        fallback_exc: PaddleSetupError | None = None
-        fallback_is_oom = False
-        reused_unverified = False
+            if not reused_unverified and fallback_exc is None:
+                try:
+                    self._provision_target(
+                        flavor=flavor,
+                        distribution="paddlepaddle-gpu",
+                        ocr_device=ocr_device,
+                        target_dir=target_dir,
+                    )
+                except _PaddleUvUnavailableError as exc:
+                    self._fail(
+                        f"no usable Paddle worker venv: {exc}",
+                        exc,
+                        changed=False,
+                    )
+                except _PaddleModelAcquisitionError as exc:
+                    self._fail(
+                        f"OCR model acquisition failed: {exc}",
+                        exc,
+                        changed=True,
+                    )
+                except _PaddleWorkerCudaOOMError as exc:
+                    fallback_exc = exc
+                    fallback_is_oom = True
+                except PaddleSetupError as exc:
+                    fallback_exc = exc
 
-        if not force:
-            try:
-                reused_unverified = self._try_unverified_target(
-                    flavor=flavor,
-                    distribution="paddlepaddle-gpu",
-                    ocr_device=ocr_device,
-                    target_dir=target_dir,
-                )
-            except _PaddleModelAcquisitionError as exc:
-                err = self._error_result(
-                    f"OCR model acquisition failed: {exc}",
-                    changed=False,
-                    gpu_failure=None,
-                )
-                raise PaddleSetupError(err.reason, err) from exc
-            except _PaddleWorkerCudaOOMError as exc:
-                fallback_exc = exc
-                fallback_is_oom = True
-            except PaddleSetupError as exc:
-                fallback_exc = exc
-
-        if reused_unverified:
-            self.progress(
-                f"PaddleOCR GPU worker venv is ready on {ocr_device} ({flavor})."
-            )
-            return PaddleWorkerSelection(
-                status="gpu",
-                distribution="paddlepaddle-gpu",
-                version=PADDLE_VERSION,
-                paddleocr_version=PADDLEOCR_VERSION,
-                ocr_device=ocr_device,
-                cuda_flavor=flavor,
-                worker_python=str(worker_python),
-                venv_dir=str(target_dir),
-                changed=True,
-                reason=gpu_reason,
-            )
-
-        if fallback_exc is None:
-            try:
-                self._provision_target(
-                    flavor=flavor,
-                    distribution="paddlepaddle-gpu",
-                    ocr_device=ocr_device,
-                    target_dir=target_dir,
-                )
-            except _PaddleUvUnavailableError as exc:
-                err = self._error_result(
-                    f"no usable Paddle worker venv: {exc}",
-                    changed=False,
-                    gpu_failure=None,
-                )
-                raise PaddleSetupError(err.reason, err) from exc
-            except _PaddleModelAcquisitionError as exc:
-                err = self._error_result(
-                    f"OCR model acquisition failed: {exc}",
-                    changed=True,
-                    gpu_failure=None,
-                )
-                raise PaddleSetupError(err.reason, err) from exc
-            except _PaddleWorkerCudaOOMError as exc:
-                fallback_exc = exc
-                fallback_is_oom = True
-            except PaddleSetupError as exc:
-                fallback_exc = exc
-            else:
+            if fallback_exc is None:
+                changed = True
                 self.progress(
                     f"PaddleOCR GPU worker venv is ready on {ocr_device} ({flavor})."
                 )
-                return PaddleWorkerSelection(
-                    status="gpu",
-                    distribution="paddlepaddle-gpu",
-                    version=PADDLE_VERSION,
-                    paddleocr_version=PADDLEOCR_VERSION,
-                    ocr_device=ocr_device,
-                    cuda_flavor=flavor,
-                    worker_python=str(worker_python),
-                    venv_dir=str(target_dir),
-                    changed=True,
-                    reason=gpu_reason,
-                )
+
+        if fallback_exc is None:
+            return PaddleWorkerSelection(
+                status="gpu",
+                distribution="paddlepaddle-gpu",
+                version=PADDLE_VERSION,
+                paddleocr_version=PADDLEOCR_VERSION,
+                ocr_device=ocr_device,
+                cuda_flavor=flavor,
+                worker_python=str(worker_python),
+                venv_dir=str(target_dir),
+                changed=changed,
+                reason=gpu_reason,
+            )
 
         if fallback_is_oom:
             failure = f"GPU verification hit CUDA out of memory: {fallback_exc}"
@@ -2690,41 +2632,10 @@ class PaddleVenvManager:
                     gpu_failure=None,
                 )
         except OSError as exc:
-            err = self._error_result(
+            self._fail(
                 f"Paddle worker venv filesystem operation failed: {exc}",
-                changed=False,
+                exc,
             )
-            raise PaddleSetupError(err.reason, err) from exc
-
-    def reprovision_if_broken(
-        self,
-        selection: PaddleWorkerSelection,
-        *,
-        force: bool = False,
-    ) -> PaddleWorkerSelection:
-        if selection.status not in {"gpu", "cpu"}:
-            return selection
-        flavor = selection.cuda_flavor if selection.status == "gpu" else "cpu"
-        venv_dir = Path(selection.venv_dir) if selection.venv_dir else None
-        if (
-            not force
-            and venv_dir is not None
-            and flavor is not None
-            and selection.distribution is not None
-            and _is_venv_ready(
-                venv_dir,
-                flavor=flavor,
-                distribution=selection.distribution,
-                python_abi=self.python_abi,
-            )
-        ):
-            return replace(selection, changed=False)
-        if selection.status == "cpu":
-            reprovisioned = self.ensure_cpu(force=True)
-            if selection.gpu_failure and reprovisioned.gpu_failure is None:
-                return replace(reprovisioned, gpu_failure=selection.gpu_failure)
-            return reprovisioned
-        return self.ensure(force=True)
 
     def ensure(
         self,
@@ -2784,11 +2695,10 @@ class PaddleVenvManager:
                 )
                 return selection
         except OSError as exc:
-            err = self._error_result(
+            self._fail(
                 f"Paddle worker venv filesystem operation failed: {exc}",
-                changed=False,
+                exc,
             )
-            raise PaddleSetupError(err.reason, err) from exc
 
 
 def ensure_paddle_worker(

@@ -18,7 +18,6 @@ PADDLE_CUDA_FLAVORS = (
     ((12, 6), "cu126"),
     ((11, 8), "cu118"),
 )
-CUDA_FLAVORS = PADDLE_CUDA_FLAVORS
 
 
 @dataclass(frozen=True)
@@ -205,11 +204,9 @@ def probe_nvidia(
     *,
     runner: Callable[..., subprocess.CompletedProcess] = _default_runner,
     environ: Mapping[str, str] | None = None,
-    python_executable: str | None = None,
     timeout: float = 5.0,
 ) -> NvidiaProbe:
     """Probe NVIDIA GPU visibility via ``nvidia-smi`` without spawning Torch."""
-    del python_executable
 
     env = os.environ if environ is None else environ
     if visible_cuda_tokens(env) == ():

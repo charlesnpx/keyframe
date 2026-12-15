@@ -943,7 +943,7 @@ def test_probe_nvidia_caps_torch_cuda_by_driver_smi_cuda():
         torch_cuda="12.8",
     )
 
-    probe = probe_nvidia(runner=env, environ={}, python_executable="python-test")
+    probe = probe_nvidia(runner=env, environ={})
 
     assert probe.cuda_version == (12, 4)
     assert cuda_flavor_for_version(probe.cuda_version) == "cu118"
