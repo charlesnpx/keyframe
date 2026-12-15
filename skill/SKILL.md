@@ -118,5 +118,5 @@ Extract key frames and/or a timestamped transcript from a video or audio file.
 - If ffmpeg is missing (Whisper needs it), suggest: `brew install ffmpeg`
 - If Linux Paddle worker setup fails, run `keyframe setup-paddle --force`; use
   `keyframe setup-paddle --json` when machine-readable diagnostics are useful,
-  or set `KEYFRAME_PADDLE_TIMEOUT` / `--timeout <seconds>` (default 300s; `0`
-  disables the timeout).
+  or set `KEYFRAME_PADDLE_TIMEOUT` / `--timeout <seconds>` (no overall download
+  timeout by default; `0` disables timeouts).

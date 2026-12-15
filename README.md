@@ -107,13 +107,16 @@ keyframe setup-paddle --json
 keyframe setup-paddle --timeout 1800
 ```
 
-`keyframe setup-paddle [--force] [--json] [--timeout <seconds>]` uses a default
-timeout of 300 seconds and streams download progress to `stderr` (so `--json`
-stdout stays valid). Set `KEYFRAME_PADDLE_TIMEOUT` (seconds; `0` disables the
-timeout) or pass `--timeout <seconds>` to override it. If neither a GPU nor a
-CPU worker can be provisioned (for example, a fresh offline install), frame
-extraction stops with the repair command while `--transcript-only` remains
-available. macOS continues to use Apple Vision with no Paddle or `uv` setup.
+`keyframe setup-paddle [--force] [--json] [--timeout <seconds>]` streams
+download progress to `stderr` (so `--json` stdout stays valid). Paddle runtime
+download and install commands have no overall wall-clock timeout by default
+(with a 300s per-request `UV_HTTP_TIMEOUT` unless overridden), while worker
+verification defaults to 300 seconds. Set `KEYFRAME_PADDLE_TIMEOUT` or pass
+`--timeout <seconds>` to set an explicit timeout (`0` disables the timeout). If
+neither a GPU nor a CPU worker can be provisioned (for example, a fresh offline
+install), frame extraction stops with the repair command while
+`--transcript-only` remains available. macOS continues to use Apple Vision with
+no Paddle or `uv` setup.
 
 ## Usage
 

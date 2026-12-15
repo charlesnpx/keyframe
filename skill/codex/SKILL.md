@@ -94,5 +94,5 @@ If `keyframe` is not found: install via `mise-en-place` (`mise-en-place install 
 
 If Linux Paddle worker setup fails, run `keyframe setup-paddle --force`; use
 `keyframe setup-paddle --json` for machine-readable diagnostics, or set
-`KEYFRAME_PADDLE_TIMEOUT` / `--timeout <seconds>` (default 300s; `0` disables
-the timeout).
+`KEYFRAME_PADDLE_TIMEOUT` / `--timeout <seconds>` (no overall download timeout
+by default; `0` disables timeouts).
