@@ -1351,13 +1351,19 @@ def test_faster_whisper_batched_materialization_sanitizes_zero_duration_and_over
 def test_build_faster_whisper_clip_timestamps_preserves_long_silences(monkeypatch):
     import numpy as np
 
-    audio = np.zeros(50 * 16000, dtype=np.float32)
+    audio = np.zeros(100 * 16000, dtype=np.float32)
     fake_vad = SimpleNamespace(
-        VadOptions=lambda **kw: SimpleNamespace(**kw),
+        VadOptions=lambda **kw: SimpleNamespace(speech_pad_ms=400, **kw),
         get_speech_timestamps=lambda _a, _opts, sampling_rate=16000: [
             {"start": 0, "end": 5 * sampling_rate},
-            {"start": int(5.6 * sampling_rate), "end": 10 * sampling_rate},
-            {"start": 40 * sampling_rate, "end": 45 * sampling_rate},
+            # 0.2s padded gap (= 1.0s unpadded) merges within 15s cap
+            {"start": int(5.2 * sampling_rate), "end": 10 * sampling_rate},
+            # 0.1s padded gap, but combined 0..16s exceeds 15s cap -> stays separate
+            {"start": int(10.1 * sampling_rate), "end": 16 * sampling_rate},
+            # 0.5s padded gap (= 1.3s unpadded > 1.0s) -> stays separate
+            {"start": int(16.5 * sampling_rate), "end": 20 * sampling_rate},
+            # > 30s continuous chunk splits into 15s slices
+            {"start": 50 * sampling_rate, "end": 85 * sampling_rate},
         ],
     )
     monkeypatch.setitem(sys.modules, "faster_whisper.vad", fake_vad)
@@ -1365,6 +1371,10 @@ def test_build_faster_whisper_clip_timestamps_preserves_long_silences(monkeypatc
     clips = transcript._build_faster_whisper_clip_timestamps(audio)
     assert clips == [
         {"start": 0.0, "end": 10.0},
-        {"start": 40.0, "end": 45.0},
+        {"start": 10.1, "end": 16.0},
+        {"start": 16.5, "end": 20.0},
+        {"start": 50.0, "end": 65.0},
+        {"start": 65.0, "end": 80.0},
+        {"start": 80.0, "end": 85.0},
     ]
     assert transcript._build_faster_whisper_clip_timestamps(np.zeros(0, dtype=np.float32)) == []

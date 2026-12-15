@@ -1429,13 +1429,18 @@ def _build_faster_whisper_clip_timestamps(
         return []
     from faster_whisper.vad import VadOptions, get_speech_timestamps
 
+    vad_options = VadOptions(
+        max_speech_duration_s=max_chunk_duration_s,
+        min_silence_duration_ms=FASTER_WHISPER_BATCH_MIN_SILENCE_MS,
+    )
     speech_chunks = get_speech_timestamps(
         audio,
-        VadOptions(
-            max_speech_duration_s=max_chunk_duration_s,
-            min_silence_duration_ms=FASTER_WHISPER_BATCH_MIN_SILENCE_MS,
-        ),
+        vad_options,
         sampling_rate=sample_rate,
+    )
+    padded_gap_limit_s = max(
+        0.0,
+        max_silence_gap_s - 2.0 * getattr(vad_options, "speech_pad_ms", 0) / 1000.0,
     )
     total_samples = len(audio)
     max_samples = max(1, int(max_chunk_duration_s * sample_rate))
@@ -1445,20 +1450,17 @@ def _build_faster_whisper_clip_timestamps(
         end_sample = min(total_samples, int(chunk["end"]))
         if end_sample <= start_sample:
             continue
+        split_long = (end_sample - start_sample) > 30 * sample_rate
         cursor = start_sample
         while cursor < end_sample:
-            slice_end = (
-                min(end_sample, cursor + max_samples)
-                if (end_sample - cursor) > 30 * sample_rate
-                else end_sample
-            )
+            slice_end = min(end_sample, cursor + max_samples) if split_long else end_sample
             start_s = cursor / sample_rate
             end_s = slice_end / sample_rate
             if int(end_s * sample_rate) > int(start_s * sample_rate):
                 if (
                     clips
-                    and start_s - clips[-1]["end"] <= max_silence_gap_s
-                    and end_s - clips[-1]["start"] <= max_chunk_duration_s
+                    and start_s - clips[-1]["end"] <= padded_gap_limit_s + 1e-9
+                    and end_s - clips[-1]["start"] <= max_chunk_duration_s + 1e-9
                 ):
                     clips[-1]["end"] = end_s
                 else:
