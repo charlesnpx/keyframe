@@ -305,7 +305,7 @@ class PaddleOCRClient:
         timeout: float | None = DEFAULT_PREDICT_TIMEOUT,
         ensure_cpu_worker: Callable[[], str | Path] | None = None,
         on_gpu_fallback: Callable[[str, str], None] | None = None,
-        reprovision_worker: Callable[[str], str | Path] | None = None,
+        reprovision_worker: Callable[[str], str | Path | tuple[str | Path, str]] | None = None,
         allow_fallback: bool = True,
         env: Mapping[str, str] | None = None,
     ) -> None:
@@ -328,7 +328,6 @@ class PaddleOCRClient:
         self._proc: subprocess.Popen[bytes] | None = None
         self._sock: socket.socket | None = None
         self._hello_info: dict[str, Any] | None = None
-        self._verified = False
         self._gpu_fallback_reason: str | None = None
         self._fallback_attempted = False
         self._prediction_count = 0
@@ -355,10 +354,6 @@ class PaddleOCRClient:
         if self.is_alive and self._proc is not None:
             return self._proc.pid
         return None
-
-    @property
-    def verified(self) -> bool:
-        return self._verified
 
     @property
     def gpu_fallback_reason(self) -> str | None:
@@ -465,6 +460,7 @@ class PaddleOCRClient:
         self._hello_info = None
 
         current_python = worker_python
+        current_device = device
         reprovisioned = False
         while True:
             parent_sock, child_sock = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
@@ -474,7 +470,7 @@ class PaddleOCRClient:
                 "-B",
                 str(self._worker_script),
                 "--device",
-                device,
+                current_device,
                 "--fd",
                 str(child_sock.fileno()),
             ]
@@ -499,8 +495,15 @@ class PaddleOCRClient:
                 if self._reprovision_worker is None or reprovisioned:
                     raise
                 reprovisioned = True
-                current_python = Path(self._reprovision_worker(device))
+                repaired = self._reprovision_worker(current_device)
+                if isinstance(repaired, tuple) and len(repaired) == 2:
+                    repaired_python, repaired_device = repaired
+                    current_python = Path(repaired_python)
+                    current_device = str(repaired_device or current_device)
+                else:
+                    current_python = Path(repaired)
                 self._worker_python = current_python
+                self._device = current_device
                 continue
             except BaseException:
                 try:
@@ -519,36 +522,40 @@ class PaddleOCRClient:
             header, payload = _recv_frame(parent_sock, deadline=deadline)
             op = header.get("op")
             if op == "error":
-                raise _error_from_header(header, default_phase="init", default_device=device)
+                raise _error_from_header(
+                    header, default_phase="init", default_device=current_device
+                )
             if op != "hello" or payload:
                 raise _worker_error(
                     f"expected 'hello' from OCR worker, got op={op!r} with {len(payload)} payload bytes",
                     phase="init",
-                    device=device,
+                    device=current_device,
                 )
             proto = header.get("protocol_version")
             if not _is_strict_int(proto) or proto != PROTOCOL_VERSION:
                 raise _worker_error(
                     f"incompatible OCR worker protocol_version: expected {PROTOCOL_VERSION}, got {proto!r}",
                     phase="init",
-                    device=device,
+                    device=current_device,
                 )
             compiled_with_cuda = header.get("compiled_with_cuda")
             if not isinstance(compiled_with_cuda, bool):
                 raise _worker_error(
                     f"OCR worker hello missing boolean compiled_with_cuda: {compiled_with_cuda!r}",
                     phase="init",
-                    device=device,
+                    device=current_device,
                 )
-            if device.startswith("gpu:") and not compiled_with_cuda:
+            if current_device.startswith("gpu") and not compiled_with_cuda:
                 raise _worker_error(
-                    f"OCR worker on {device} is not compiled with CUDA",
+                    f"OCR worker on {current_device} is not compiled with CUDA",
                     phase="init",
-                    device=device,
+                    device=current_device,
                 )
             self._hello_info = dict(header)
         except BaseException as exc:
-            self._handle_worker_failure(exc, phase="init", op_name="hello", device=device)
+            self._handle_worker_failure(
+                exc, phase="init", op_name="hello", device=current_device
+            )
         return current_python
 
     def _ensure_started(self) -> None:
@@ -661,7 +668,6 @@ class PaddleOCRClient:
                     break
 
             if selected_python is None:
-                self._verified = False
                 details = [f"GPU ({failed_device}) {type(gpu_error).__name__}: {gpu_error}"]
                 details.extend(
                     f"{label} {type(err).__name__}: {err}" for label, err in candidate_errors
@@ -673,7 +679,6 @@ class PaddleOCRClient:
 
             self._worker_python = selected_python
             self._device = "cpu"
-            self._verified = True
             self._gpu_fallback_reason = reason
             if not is_oom and self._on_gpu_fallback is not None:
                 self._on_gpu_fallback(phase, reason)
@@ -711,9 +716,7 @@ class PaddleOCRClient:
 
     def verify(self) -> list[dict[str, Any]]:
         """Start the worker if needed and run a live smoke prediction."""
-        result = self._execute_predict(make_ocr_smoke_image(), is_verify=True)
-        self._verified = True
-        return result
+        return self._execute_predict(make_ocr_smoke_image(), is_verify=True)
 
     def predict(self, image: Any) -> list[dict[str, Any]]:
         """Run OCR on one RGB image and return ``[{'text': str, 'score': float}, ...]``."""

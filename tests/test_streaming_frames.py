@@ -1080,146 +1080,6 @@ def test_model_preloader_verify_ocr_ready_memoizes_releases_gpu_and_skips_macos(
         assert len(loads) == 2
 
 
-_FAKE_PADDLE_WORKER_SOURCE = r'''
-import argparse
-import json
-import os
-import socket
-import struct
-
-
-def send_frame(sock, header, payload=b""):
-    out = dict(header)
-    out["payload_len"] = len(payload)
-    raw = json.dumps(out, separators=(",", ":")).encode("utf-8")
-    sock.sendall(struct.pack("!I", len(raw)) + raw + payload)
-
-
-def recv_exact(sock, size):
-    buf = bytearray(size)
-    view = memoryview(buf)
-    got = 0
-    while got < size:
-        n = sock.recv_into(view[got:])
-        if n == 0:
-            raise EOFError("eof")
-        got += n
-    return bytes(buf)
-
-
-def recv_frame(sock):
-    hdr_len = struct.unpack("!I", recv_exact(sock, 4))[0]
-    hdr = json.loads(recv_exact(sock, hdr_len).decode("utf-8"))
-    payload = recv_exact(sock, hdr.get("payload_len", 0))
-    return hdr, payload
-
-
-def main():
-    parser = argparse.ArgumentParser()
-    parser.add_argument("--device", required=True)
-    parser.add_argument("--fd", required=True, type=int)
-    args = parser.parse_args()
-
-    cfg = json.loads(os.environ.get("FAKE_OCR_CONFIG", "{}"))
-    venv_tag = os.environ.get("FAKE_WORKER_VENV", "default")
-    device = args.device
-    profiles = cfg.get("profiles", {})
-    profile = (
-        profiles.get(f"{venv_tag}:{device}")
-        or profiles.get(device)
-        or profiles.get(venv_tag)
-        or cfg
-    )
-
-    sock = socket.socket(fileno=args.fd)
-    sock.settimeout(None)
-    try:
-        send_frame(
-            sock,
-            {
-                "op": "hello",
-                "protocol_version": 1,
-                "device": device,
-                "compiled_with_cuda": profile.get("compiled_with_cuda", True),
-                "paddle_version": "3.3.1",
-                "paddleocr_version": "3.8.0",
-                "pid": os.getpid(),
-            },
-        )
-        while True:
-            try:
-                hdr, _payload = recv_frame(sock)
-            except EOFError:
-                return 0
-            op = hdr.get("op")
-            req_id = hdr.get("id")
-            if op == "shutdown":
-                send_frame(sock, {"op": "shutdown", "id": req_id})
-                return 0
-
-            width = hdr["width"]
-            height = hdr["height"]
-            is_smoke = (width, height) == (320, 96)
-            mode = profile.get("predict_mode", "ok")
-            if mode == "oom_on_non_smoke" and not is_smoke:
-                send_frame(
-                    sock,
-                    {
-                        "op": "error",
-                        "id": req_id,
-                        "phase": "predict",
-                        "code": "cuda_oom",
-                        "message": "CUDA out of memory during predict",
-                        "effective_device": device,
-                    },
-                )
-            elif mode == "error":
-                send_frame(
-                    sock,
-                    {
-                        "op": "error",
-                        "id": req_id,
-                        "phase": "predict",
-                        "code": profile.get("error_code", "worker_error"),
-                        "message": profile.get("error_message", "simulated worker failure"),
-                        "effective_device": device,
-                    },
-                )
-            else:
-                items = [{"text": f"{venv_tag}:{device}:{width}x{height}", "score": 0.95}]
-                send_frame(
-                    sock,
-                    {"op": "result", "id": req_id},
-                    json.dumps(items).encode("utf-8"),
-                )
-    finally:
-        sock.close()
-
-
-if __name__ == "__main__":
-    raise SystemExit(main())
-'''
-
-
-def _write_fake_paddle_worker(tmp_path: Path) -> Path:
-    script = tmp_path / "fake_paddle_worker.py"
-    script.write_text(_FAKE_PADDLE_WORKER_SOURCE, encoding="utf-8")
-    return script
-
-
-def _make_fake_venv_python(tmp_path: Path, name: str, venv_tag: str) -> Path:
-    import stat
-    import sys
-
-    wrapper = tmp_path / name
-    wrapper.write_text(
-        f'#!/bin/sh\nFAKE_WORKER_VENV="{venv_tag}" exec "{sys.executable}" "$@"\n',
-        encoding="utf-8",
-    )
-    wrapper.chmod(wrapper.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
-    return wrapper
-
-
 def test_model_preloader_lazy_resolution_dangling_symlink_reprovision_and_adhoc_close(
     tmp_path,
     monkeypatch,
@@ -1234,15 +1094,16 @@ def test_model_preloader_lazy_resolution_dangling_symlink_reprovision_and_adhoc_
         PaddleWorkerSelection,
     )
     from keyframe.pipeline.contracts import CandidateRecord
+    from tests.test_paddle_ocr_client import make_fake_venv_python, write_fake_paddle_worker
 
     monkeypatch.setattr(frames_mod, "_is_macos", lambda: False)
-    fake_worker = _write_fake_paddle_worker(tmp_path)
+    fake_worker = write_fake_paddle_worker(tmp_path)
     monkeypatch.setattr(client_mod, "_DEFAULT_WORKER_SCRIPT", fake_worker)
     monkeypatch.setenv("FAKE_OCR_CONFIG", json.dumps({"compiled_with_cuda": True}))
 
     dangling_py = tmp_path / "dangling-python"
     dangling_py.symlink_to(tmp_path / "missing-python")
-    repaired_py = _make_fake_venv_python(tmp_path, "repaired-python", "repaired")
+    repaired_py = make_fake_venv_python(tmp_path, "repaired-python", "repaired")
 
     ensure_calls = []
     repaired_sel = PaddleWorkerSelection(
@@ -1359,9 +1220,10 @@ def test_model_preloader_real_client_fallback_oom_reprovision_and_explicit_cpu(
         load_gpu_failure_marker,
     )
     from keyframe.pipeline.contracts import CandidateRecord
+    from tests.test_paddle_ocr_client import make_fake_venv_python, write_fake_paddle_worker
 
     monkeypatch.setattr(frames_mod, "_is_macos", lambda: False)
-    fake_worker = _write_fake_paddle_worker(tmp_path)
+    fake_worker = write_fake_paddle_worker(tmp_path)
     monkeypatch.setattr(client_mod, "_DEFAULT_WORKER_SCRIPT", fake_worker)
     monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "state"))
     monkeypatch.setattr(
@@ -1383,9 +1245,9 @@ def test_model_preloader_real_client_fallback_oom_reprovision_and_explicit_cpu(
         ),
     )
 
-    gpu_py = _make_fake_venv_python(tmp_path, "gpu-python", "gpu")
-    cpu_py = _make_fake_venv_python(tmp_path, "cpu-python", "cpu")
-    repaired_gpu_py = _make_fake_venv_python(tmp_path, "repaired-gpu-python", "repaired_gpu")
+    gpu_py = make_fake_venv_python(tmp_path, "gpu-python", "gpu")
+    cpu_py = make_fake_venv_python(tmp_path, "cpu-python", "cpu")
+    repaired_gpu_py = make_fake_venv_python(tmp_path, "repaired-gpu-python", "repaired_gpu")
 
     gpu_sel = PaddleWorkerSelection(
         status="gpu",
@@ -1444,17 +1306,25 @@ def test_model_preloader_real_client_fallback_oom_reprovision_and_explicit_cpu(
                 "profiles": {
                     "gpu:gpu:0": {
                         "compiled_with_cuda": True,
-                        "predict_mode": "error",
-                        "error_code": "worker_error",
-                        "error_message": "CUDA kernel launch error",
+                        "predict_actions": [
+                            {
+                                "mode": "error",
+                                "code": "worker_error",
+                                "message": "CUDA kernel launch error",
+                            }
+                        ],
                     },
                     "gpu:cpu": {
                         "compiled_with_cuda": True,
-                        "predict_mode": "error",
-                        "error_code": "worker_error",
-                        "error_message": "same-venv CPU failed",
+                        "predict_actions": [
+                            {
+                                "mode": "error",
+                                "code": "worker_error",
+                                "message": "same-venv CPU failed",
+                            }
+                        ],
                     },
-                    "cpu:cpu": {"compiled_with_cuda": False, "predict_mode": "ok"},
+                    "cpu:cpu": {"compiled_with_cuda": False},
                 }
             }
         ),
@@ -1497,15 +1367,26 @@ def test_model_preloader_real_client_fallback_oom_reprovision_and_explicit_cpu(
                 "profiles": {
                     "gpu:gpu:0": {
                         "compiled_with_cuda": True,
-                        "predict_mode": "oom_on_non_smoke",
+                        "predict_actions": [
+                            {
+                                "mode": "error",
+                                "code": "cuda_oom",
+                                "message": "CUDA out of memory during predict",
+                                "skip_smoke": True,
+                            }
+                        ],
                     },
                     "gpu:cpu": {
                         "compiled_with_cuda": True,
-                        "predict_mode": "error",
-                        "error_code": "worker_error",
-                        "error_message": "same-venv CPU failed",
+                        "predict_actions": [
+                            {
+                                "mode": "error",
+                                "code": "worker_error",
+                                "message": "same-venv CPU failed",
+                            }
+                        ],
                     },
-                    "cpu:cpu": {"compiled_with_cuda": False, "predict_mode": "ok"},
+                    "cpu:cpu": {"compiled_with_cuda": False},
                 }
             }
         ),
@@ -1548,8 +1429,8 @@ def test_model_preloader_real_client_fallback_oom_reprovision_and_explicit_cpu(
         json.dumps(
             {
                 "profiles": {
-                    "gpu:gpu:0": {"compiled_with_cuda": True, "predict_mode": "ok"},
-                    "repaired_gpu:gpu:0": {"compiled_with_cuda": True, "predict_mode": "ok"},
+                    "gpu:gpu:0": {"compiled_with_cuda": True},
+                    "repaired_gpu:gpu:0": {"compiled_with_cuda": True},
                 }
             }
         ),
@@ -1606,6 +1487,155 @@ def test_model_preloader_real_client_fallback_oom_reprovision_and_explicit_cpu(
         assert engine_d.worker_python == str(cpu_py)
     finally:
         preloader_d.shutdown()
+
+
+def test_dangling_gpu_symlink_reprovision_to_cpu_preserves_marker_and_supports_warm_respawn(
+    tmp_path,
+    monkeypatch,
+):
+    import json
+    import keyframe.frames as frames_mod
+    import keyframe.paddle_ocr_client as client_mod
+    from keyframe.paddle_runtime import (
+        PADDLE_VERSION,
+        PADDLEOCR_VERSION,
+        PaddleVenvManager,
+        PaddleWorkerSelection,
+        clear_gpu_failure_marker,
+        load_gpu_failure_marker,
+        record_gpu_worker_failure,
+    )
+    from keyframe.pipeline.contracts import CandidateRecord
+    from tests.test_paddle_ocr_client import make_fake_venv_python, write_fake_paddle_worker
+
+    monkeypatch.setattr(frames_mod, "_is_macos", lambda: False)
+    fake_worker = write_fake_paddle_worker(tmp_path)
+    monkeypatch.setattr(client_mod, "_DEFAULT_WORKER_SCRIPT", fake_worker)
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "state"))
+    monkeypatch.setenv(
+        "FAKE_OCR_CONFIG",
+        json.dumps(
+            {
+                "profiles": {
+                    "gpu:gpu:0": {"compiled_with_cuda": True},
+                    "cpu:cpu": {"compiled_with_cuda": False},
+                }
+            }
+        ),
+    )
+
+    gpu_py = make_fake_venv_python(tmp_path, "gpu-python", "gpu")
+    cpu_py = make_fake_venv_python(tmp_path, "cpu-python", "cpu")
+    gpu_failure_msg = "GPU setup failed: driver rejected CUDA"
+    cpu_repaired_sel = PaddleWorkerSelection(
+        status="cpu",
+        distribution="paddlepaddle",
+        version=PADDLE_VERSION,
+        paddleocr_version=PADDLEOCR_VERSION,
+        ocr_device="cpu",
+        cuda_flavor=None,
+        worker_python=str(cpu_py),
+        venv_dir=str(tmp_path / "venv-cpu"),
+        reason="GPU setup failed; using verified CPU PaddleOCR worker",
+        gpu_failure=gpu_failure_msg,
+    )
+
+    def fake_ensure(_self, *, force=False, report_legacy=False):
+        del report_legacy
+        assert force is True
+        record_gpu_worker_failure(
+            gpu_failure_msg,
+            driver_version="550.54.15",
+            gpu_uuid="GPU-test-0000",
+        )
+        return cpu_repaired_sel
+
+    monkeypatch.setattr(PaddleVenvManager, "ensure", fake_ensure)
+
+    # 1. Initial verify_ocr_ready() on a dangling GPU symlink reprovisions to CPU,
+    #    spawns with --device cpu (compiled_with_cuda=False), and preserves the
+    #    ensure(force=True) failure marker and paddle_runtime.gpu_failure untouched.
+    dangling_py = tmp_path / "dangling-gpu-python"
+    dangling_py.symlink_to(tmp_path / "missing-gpu-python")
+    dangling_sel = PaddleWorkerSelection(
+        status="gpu",
+        distribution="paddlepaddle-gpu",
+        version=PADDLE_VERSION,
+        paddleocr_version=PADDLEOCR_VERSION,
+        ocr_device="gpu:0",
+        cuda_flavor="cu126",
+        worker_python=str(dangling_py),
+        venv_dir=str(tmp_path / "venv-gpu"),
+    )
+    preloader_init = frames_mod.ModelPreloader(
+        device="cuda:0",
+        need_ocr=True,
+        ocr_device="gpu:0",
+        paddle_runtime=dangling_sel,
+    )
+    try:
+        assert preloader_init.verify_ocr_ready() is True
+        assert preloader_init.ocr_device == "cpu"
+        assert preloader_init.needs_ocr_verification is False
+        assert preloader_init.paddle_runtime == cpu_repaired_sel
+        assert preloader_init.paddle_runtime.gpu_failure == gpu_failure_msg
+        marker = load_gpu_failure_marker()
+        assert marker is not None
+        assert marker["reason"] == gpu_failure_msg
+        engine = preloader_init.get_ocr_engine()
+        assert engine.device == "cpu"
+        assert engine.worker_python == str(cpu_py)
+        assert engine.gpu_fallback_reason is None
+    finally:
+        preloader_init.shutdown()
+
+    clear_gpu_failure_marker()
+
+    # 2. Warm respawn after prior GPU predictions (_prediction_count > 0) when the
+    #    GPU symlink becomes dangling succeeds on CPU without crashing or overwriting state.
+    gpu_link = tmp_path / "warm-gpu-link"
+    gpu_link.symlink_to(gpu_py)
+    warm_gpu_sel = PaddleWorkerSelection(
+        status="gpu",
+        distribution="paddlepaddle-gpu",
+        version=PADDLE_VERSION,
+        paddleocr_version=PADDLEOCR_VERSION,
+        ocr_device="gpu:0",
+        cuda_flavor="cu126",
+        worker_python=str(gpu_link),
+        venv_dir=str(tmp_path / "venv-gpu"),
+    )
+    preloader_warm = frames_mod.ModelPreloader(
+        device="cuda:0",
+        need_ocr=True,
+        ocr_device="gpu:0",
+        paddle_runtime=warm_gpu_sel,
+        keep_warm=True,
+    )
+    cand = CandidateRecord(sample_idx=0, frame_idx=0, timestamp=0.0)
+    img = Image.new("RGB", (16, 16), (255, 255, 255))
+    try:
+        engine_warm = preloader_warm.get_ocr_engine()
+        first_texts, _ = frames_mod.ocr_candidates((cand,), [img], preloaded_engine=engine_warm)
+        assert first_texts == ["gpu:gpu:0:16x16"]
+        assert engine_warm._prediction_count == 1
+
+        engine_warm.close()
+        gpu_link.unlink()
+        gpu_link.symlink_to(tmp_path / "deleted-gpu-python")
+
+        second_texts, _ = frames_mod.ocr_candidates((cand,), [img], preloaded_engine=engine_warm)
+        assert second_texts == ["cpu:cpu:16x16"]
+        assert engine_warm.device == "cpu"
+        assert engine_warm.worker_python == str(cpu_py)
+        assert engine_warm.gpu_fallback_reason is None
+        assert preloader_warm.ocr_device == "cpu"
+        assert preloader_warm.paddle_runtime == cpu_repaired_sel
+        marker = load_gpu_failure_marker()
+        assert marker is not None
+        assert marker["reason"] == gpu_failure_msg
+    finally:
+        preloader_warm.shutdown()
 
 
 def test_rescue_evidence_stage_releases_ocr_engine_in_finally(monkeypatch):

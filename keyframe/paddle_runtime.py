@@ -24,7 +24,6 @@ from typing import Any, NoReturn
 from keyframe.gpu_probe import (
     NvidiaDevice,
     NvidiaProbe,
-    _default_runner,
     cuda_flavor_for_version,
     probe_nvidia,
 )
@@ -40,7 +39,6 @@ _TIMEOUT_RETRY_HINT = (
     "(or 0 for no timeout) or `keyframe setup-paddle --timeout <seconds> --force`"
 )
 DEFAULT_LOCK_TIMEOUT = 600.0
-DEFAULT_VERIFY_TIMEOUT = 300.0
 DEFAULT_UV_HTTP_TIMEOUT_SECONDS = 300
 DEFAULT_UV_HTTP_RETRIES = 5
 _STREAM_TAIL_LIMIT_BYTES = 16 * 1024
@@ -95,26 +93,27 @@ class _PaddleUvUnavailableError(PaddleSetupError):
     """uv binary could not be located or executed."""
 
 
-def _resolve_download_timeout(
-    download_timeout: float | int | str | None = None,
+def resolve_paddle_timeout(
+    timeout: float | int | str | None = None,
+    *,
+    default: float | None = None,
     environ: Mapping[str, str] | None = None,
-) -> tuple[float | None, bool]:
-    """Resolve download/install timeout from explicit override or KEYFRAME_PADDLE_TIMEOUT.
+) -> float | None:
+    """Resolve a Paddle timeout from an explicit override, KEYFRAME_PADDLE_TIMEOUT, or default.
 
-    Returns ``(timeout_seconds, timeout_disabled)`` where ``timeout_disabled`` is
-    ``True`` only when the caller explicitly configured ``0``.
+    An explicit ``0`` (via argument or environment) disables the timeout and returns ``None``.
     """
 
-    if download_timeout is not None:
-        raw_value: Any = download_timeout
-        source = "download_timeout"
+    if timeout is not None:
+        raw_value: Any = timeout
+        source = "timeout"
     else:
         env = os.environ if environ is None else environ
         raw_value = env.get(TIMEOUT_ENV_VAR)
         source = TIMEOUT_ENV_VAR
 
     if raw_value is None or (isinstance(raw_value, str) and not raw_value.strip()):
-        return None, False
+        return default
 
     parsed: float | None = None
     if not isinstance(raw_value, bool):
@@ -129,8 +128,8 @@ def _resolve_download_timeout(
             "(0 disables the timeout)"
         )
     if parsed == 0:
-        return None, True
-    return parsed, False
+        return None
+    return parsed
 
 
 @dataclass(frozen=True)
@@ -502,34 +501,6 @@ def _atomic_promote_dir(staged_dir: Path, target_dir: Path) -> None:
     shutil.rmtree(backup_dir, ignore_errors=True)
 
 
-def _uv_env(
-    environ: Mapping[str, str],
-    *,
-    download_timeout: float | None = None,
-) -> dict[str, str]:
-    env = {
-        key: value
-        for key, value in environ.items()
-        if key != "VIRTUAL_ENV"
-        and (not key.startswith("UV_") or key in _UV_PASSTHROUGH_ENV_VARS)
-    }
-    if not str(env.get("UV_HTTP_TIMEOUT", "")).strip():
-        if download_timeout is None:
-            timeout_seconds = DEFAULT_UV_HTTP_TIMEOUT_SECONDS
-        else:
-            timeout_seconds = max(
-                1,
-                min(
-                    DEFAULT_UV_HTTP_TIMEOUT_SECONDS,
-                    int(math.ceil(download_timeout)),
-                ),
-            )
-        env["UV_HTTP_TIMEOUT"] = str(timeout_seconds)
-    if not str(env.get("UV_HTTP_RETRIES", "")).strip():
-        env["UV_HTTP_RETRIES"] = str(DEFAULT_UV_HTTP_RETRIES)
-    return env
-
-
 def _find_uv(python_executable: str, environ: Mapping[str, str]) -> str:
     if os.path.dirname(python_executable):
         sibling = Path(python_executable).parent / "uv"
@@ -555,63 +526,6 @@ def _find_uv(python_executable: str, environ: Mapping[str, str]) -> str:
         "(not found next to Python interpreter, via uv package, or on PATH); "
         "reinstall keyframe or install uv onto PATH and retry"
     )
-
-
-def _run_subprocess(
-    runner: Callable[..., subprocess.CompletedProcess],
-    command: Sequence[str],
-    *,
-    timeout: float | None = None,
-    stream_output: bool = False,
-    timeout_action: str | None = None,
-    env: Mapping[str, str] | None = None,
-) -> subprocess.CompletedProcess:
-    try:
-        if stream_output and runner is _default_runner:
-            result = _run_streaming_to_stderr(
-                command,
-                timeout=timeout,
-                env=env,
-            )
-        else:
-            run_kwargs: dict[str, Any] = {
-                "check": False,
-                "text": True,
-                "timeout": timeout,
-                "capture_output": True,
-            }
-            if env is not None:
-                run_kwargs["env"] = dict(env)
-            result = runner(tuple(command), **run_kwargs)
-    except (subprocess.TimeoutExpired, TimeoutError) as exc:
-        seconds = getattr(exc, "timeout", None)
-        if seconds is None:
-            seconds = timeout
-        limit = f" after {seconds:g}s" if isinstance(seconds, (int, float)) else ""
-        if timeout_action is not None:
-            raise _PaddleCommandTimeoutError(
-                f"timed out {timeout_action}{limit}; retry with {_TIMEOUT_RETRY_HINT}"
-            ) from exc
-        raise PaddleSetupError(
-            f"command timed out{limit}: {type(exc).__name__}: {exc}"
-        ) from exc
-    except (OSError, subprocess.SubprocessError) as exc:
-        raise PaddleSetupError(f"command failed: {type(exc).__name__}: {exc}") from exc
-    if result.returncode != 0:
-        cleaned_stderr = _ANSI_ESCAPE_RE.sub("", result.stderr or "").strip()
-        cleaned_stdout = _ANSI_ESCAPE_RE.sub("", result.stdout or "").strip()
-        detail = cleaned_stderr or cleaned_stdout or "no command output"
-        if (
-            stream_output
-            and timeout_action is not None
-            and "timed out" in cleaned_stderr.lower()
-        ):
-            raise _PaddleCommandTimeoutError(
-                f"timed out {timeout_action}: {detail}; "
-                f"retry with UV_HTTP_TIMEOUT=<seconds> or {_TIMEOUT_RETRY_HINT}"
-            )
-        raise PaddleSetupError(f"command exited {result.returncode}: {detail}")
-    return result
 
 
 def _verify_worker_with_client(
@@ -688,7 +602,7 @@ class PaddleVenvManager:
         python_abi: str | None = None,
         system: str | None = None,
         machine: str | None = None,
-        runner: Callable[..., subprocess.CompletedProcess] = _default_runner,
+        runner: Callable[..., subprocess.CompletedProcess] = subprocess.run,
         gpu_probe: Callable[[], NvidiaProbe] | None = None,
         verifier: Callable[[Path, str, float | None], Any] | None = None,
         progress: Callable[[str], None] | None = None,
@@ -696,6 +610,8 @@ class PaddleVenvManager:
         environ: Mapping[str, str] | None = None,
         download_timeout: float | None = None,
     ) -> None:
+        from keyframe.paddle_ocr_client import DEFAULT_PREDICT_TIMEOUT
+
         self.python_abi = python_abi or python_abi_tag()
         self.system = system or platform.system()
         self.machine = (machine or platform.machine()).lower()
@@ -718,9 +634,16 @@ class PaddleVenvManager:
         self.progress = progress or (lambda _message: None)
         self.python_executable = python_executable
         self._uv_executable: str | None = None
-        self.download_timeout, self._timeout_disabled = _resolve_download_timeout(
+        env = self._current_environ()
+        self.download_timeout = resolve_paddle_timeout(
             download_timeout,
-            self._current_environ(),
+            default=None,
+            environ=env,
+        )
+        self.verify_timeout = resolve_paddle_timeout(
+            download_timeout,
+            default=DEFAULT_PREDICT_TIMEOUT,
+            environ=env,
         )
 
     def _current_environ(self) -> Mapping[str, str]:
@@ -734,17 +657,27 @@ class PaddleVenvManager:
         )
 
     def _uv_env(self) -> dict[str, str]:
-        return _uv_env(
-            self._current_environ(),
-            download_timeout=self.download_timeout,
-        )
-
-    def _verify_timeout(self) -> float | None:
-        if self._timeout_disabled:
-            return None
-        if self.download_timeout is not None:
-            return self.download_timeout
-        return DEFAULT_VERIFY_TIMEOUT
+        env = {
+            key: value
+            for key, value in self._current_environ().items()
+            if key != "VIRTUAL_ENV"
+            and (not key.startswith("UV_") or key in _UV_PASSTHROUGH_ENV_VARS)
+        }
+        if not str(env.get("UV_HTTP_TIMEOUT", "")).strip():
+            if self.download_timeout is None:
+                timeout_seconds = DEFAULT_UV_HTTP_TIMEOUT_SECONDS
+            else:
+                timeout_seconds = max(
+                    1,
+                    min(
+                        DEFAULT_UV_HTTP_TIMEOUT_SECONDS,
+                        int(math.ceil(self.download_timeout)),
+                    ),
+                )
+            env["UV_HTTP_TIMEOUT"] = str(timeout_seconds)
+        if not str(env.get("UV_HTTP_RETRIES", "")).strip():
+            env["UV_HTTP_RETRIES"] = str(DEFAULT_UV_HTTP_RETRIES)
+        return env
 
     def _lock_timeout(self) -> float | None:
         if self.download_timeout is None:
@@ -760,20 +693,6 @@ class PaddleVenvManager:
             ),
         )
 
-    def _error_result(
-        self,
-        reason: str,
-        *,
-        changed: bool = False,
-        gpu_failure: str | None = None,
-    ) -> PaddleWorkerSelection:
-        return PaddleWorkerSelection(
-            status="error",
-            changed=changed,
-            reason=reason,
-            gpu_failure=gpu_failure,
-        )
-
     def _fail(
         self,
         reason: str,
@@ -782,9 +701,10 @@ class PaddleVenvManager:
         changed: bool = False,
         gpu_failure: str | None = None,
     ) -> NoReturn:
-        err = self._error_result(
-            reason,
+        err = PaddleWorkerSelection(
+            status="error",
             changed=changed,
+            reason=reason,
             gpu_failure=gpu_failure,
         )
         raise PaddleSetupError(err.reason, err) from exc
@@ -798,14 +718,52 @@ class PaddleVenvManager:
         timeout_action: str | None = None,
         env: Mapping[str, str] | None = None,
     ) -> subprocess.CompletedProcess:
-        return _run_subprocess(
-            self.runner,
-            command,
-            timeout=timeout,
-            stream_output=stream_output,
-            timeout_action=timeout_action,
-            env=env,
-        )
+        try:
+            if stream_output and self.runner is subprocess.run:
+                result = _run_streaming_to_stderr(
+                    command,
+                    timeout=timeout,
+                    env=env,
+                )
+            else:
+                run_kwargs: dict[str, Any] = {
+                    "check": False,
+                    "text": True,
+                    "timeout": timeout,
+                    "capture_output": True,
+                }
+                if env is not None:
+                    run_kwargs["env"] = dict(env)
+                result = self.runner(tuple(command), **run_kwargs)
+        except (subprocess.TimeoutExpired, TimeoutError) as exc:
+            seconds = getattr(exc, "timeout", None)
+            if seconds is None:
+                seconds = timeout
+            limit = f" after {seconds:g}s" if isinstance(seconds, (int, float)) else ""
+            if timeout_action is not None:
+                raise _PaddleCommandTimeoutError(
+                    f"timed out {timeout_action}{limit}; retry with {_TIMEOUT_RETRY_HINT}"
+                ) from exc
+            raise PaddleSetupError(
+                f"command timed out{limit}: {type(exc).__name__}: {exc}"
+            ) from exc
+        except (OSError, subprocess.SubprocessError) as exc:
+            raise PaddleSetupError(f"command failed: {type(exc).__name__}: {exc}") from exc
+        if result.returncode != 0:
+            cleaned_stderr = _ANSI_ESCAPE_RE.sub("", result.stderr or "").strip()
+            cleaned_stdout = _ANSI_ESCAPE_RE.sub("", result.stdout or "").strip()
+            detail = cleaned_stderr or cleaned_stdout or "no command output"
+            if (
+                stream_output
+                and timeout_action is not None
+                and "timed out" in cleaned_stderr.lower()
+            ):
+                raise _PaddleCommandTimeoutError(
+                    f"timed out {timeout_action}: {detail}; "
+                    f"retry with UV_HTTP_TIMEOUT=<seconds> or {_TIMEOUT_RETRY_HINT}"
+                )
+            raise PaddleSetupError(f"command exited {result.returncode}: {detail}")
+        return result
 
     def _ensure_uv(self) -> str:
         if self._uv_executable is not None:
@@ -824,18 +782,44 @@ class PaddleVenvManager:
     def _run_cached_uv_pip_step(
         self,
         *,
-        label: str,
+        uv_bin: str,
+        staged_python: Path,
+        constraints_file: Path,
         cache_dir: Path,
-        build_command: Callable[[bool], tuple[str, ...]],
+        packages: Sequence[str],
+        label: str,
         progress_label: str,
+        default_index: str | None = None,
     ) -> None:
+        index_args = ("--default-index", default_index) if default_index is not None else ()
+
+        def _build_command(offline: bool) -> tuple[str, ...]:
+            return (
+                uv_bin,
+                "pip",
+                "install",
+                "--no-config",
+                "--no-python-downloads",
+                *(("--offline",) if offline else ()),
+                "--python",
+                str(staged_python),
+                "--cache-dir",
+                str(cache_dir),
+                *index_args,
+                "--constraint",
+                str(constraints_file),
+                "--only-binary",
+                ":all:",
+                *packages,
+            )
+
         had_cache = cache_dir.is_dir() and any(cache_dir.iterdir())
         cache_dir.mkdir(parents=True, exist_ok=True)
         if had_cache:
             self.progress(f"Trying cached {label} install from {cache_dir}...")
             try:
                 self._run(
-                    build_command(True),
+                    _build_command(True),
                     timeout=self.download_timeout,
                     stream_output=False,
                     timeout_action=f"installing {label} from cache",
@@ -851,7 +835,7 @@ class PaddleVenvManager:
         self.progress(progress_label)
         try:
             self._run(
-                build_command(False),
+                _build_command(False),
                 timeout=self.download_timeout,
                 stream_output=True,
                 timeout_action=f"downloading/installing {label}",
@@ -870,7 +854,7 @@ class PaddleVenvManager:
             shutil.rmtree(cache_dir, ignore_errors=True)
             cache_dir.mkdir(parents=True, exist_ok=True)
             self._run(
-                build_command(False),
+                _build_command(False),
                 timeout=self.download_timeout,
                 stream_output=True,
                 timeout_action=f"downloading/installing {label}",
@@ -881,9 +865,8 @@ class PaddleVenvManager:
         from keyframe.paddle_ocr_client import PaddleOCRRuntimeError
 
         self.progress(f"Verifying PaddleOCR worker on {device}...")
-        timeout = self._verify_timeout()
         try:
-            self._verifier(worker_python, device, timeout)
+            self._verifier(worker_python, device, self.verify_timeout)
         except PaddleOCRRuntimeError as exc:
             if exc.code == "model_acquisition_failed":
                 raise _PaddleModelAcquisitionError(str(exc)) from exc
@@ -951,54 +934,27 @@ class PaddleVenvManager:
                 env=self._uv_env(),
             )
 
-            paddle_cache_dir = paddle_uv_cache_dir(flavor, env)
             self._run_cached_uv_pip_step(
+                uv_bin=uv_bin,
+                staged_python=staged_python,
+                constraints_file=constraints_file,
+                cache_dir=paddle_uv_cache_dir(flavor, env),
+                packages=(f"{distribution}=={PADDLE_VERSION}",),
+                default_index=PADDLE_INDEXES[flavor],
                 label=f"{distribution}=={PADDLE_VERSION} ({flavor})",
-                cache_dir=paddle_cache_dir,
-                build_command=lambda offline: (
-                    uv_bin,
-                    "pip",
-                    "install",
-                    "--no-config",
-                    "--no-python-downloads",
-                    *(("--offline",) if offline else ()),
-                    "--python",
-                    str(staged_python),
-                    "--cache-dir",
-                    str(paddle_cache_dir),
-                    "--default-index",
-                    PADDLE_INDEXES[flavor],
-                    "--constraint",
-                    str(constraints_file),
-                    "--only-binary",
-                    ":all:",
-                    f"{distribution}=={PADDLE_VERSION}",
-                ),
                 progress_label=f"Installing {distribution}=={PADDLE_VERSION} ({flavor})...",
             )
 
-            paddleocr_cache_dir = paddleocr_uv_cache_dir(env)
             self._run_cached_uv_pip_step(
-                label=f"paddleocr=={PADDLEOCR_VERSION}",
-                cache_dir=paddleocr_cache_dir,
-                build_command=lambda offline: (
-                    uv_bin,
-                    "pip",
-                    "install",
-                    "--no-config",
-                    "--no-python-downloads",
-                    *(("--offline",) if offline else ()),
-                    "--python",
-                    str(staged_python),
-                    "--cache-dir",
-                    str(paddleocr_cache_dir),
-                    "--constraint",
-                    str(constraints_file),
-                    "--only-binary",
-                    ":all:",
+                uv_bin=uv_bin,
+                staged_python=staged_python,
+                constraints_file=constraints_file,
+                cache_dir=paddleocr_uv_cache_dir(env),
+                packages=(
                     f"paddleocr=={PADDLEOCR_VERSION}",
                     f"{distribution}=={PADDLE_VERSION}",
                 ),
+                label=f"paddleocr=={PADDLEOCR_VERSION}",
                 progress_label=f"Installing paddleocr=={PADDLEOCR_VERSION}...",
             )
 

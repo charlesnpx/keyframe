@@ -155,10 +155,6 @@ def parse_nvidia_smi_devices(
     )
 
 
-def _default_runner(command: Sequence[str], **kwargs: Any) -> subprocess.CompletedProcess:
-    return subprocess.run(command, **kwargs)
-
-
 def _run_probe(
     runner: Callable[..., subprocess.CompletedProcess],
     command: Sequence[str],
@@ -179,7 +175,7 @@ def _run_probe(
 
 def query_nvidia_smi_devices(
     *,
-    runner: Callable[..., subprocess.CompletedProcess] = _default_runner,
+    runner: Callable[..., subprocess.CompletedProcess] = subprocess.run,
     environ: Mapping[str, str] | None = None,
     timeout: float = 5.0,
 ) -> tuple[NvidiaDevice, ...]:
@@ -202,7 +198,7 @@ def query_nvidia_smi_devices(
 
 def probe_nvidia(
     *,
-    runner: Callable[..., subprocess.CompletedProcess] = _default_runner,
+    runner: Callable[..., subprocess.CompletedProcess] = subprocess.run,
     environ: Mapping[str, str] | None = None,
     timeout: float = 5.0,
 ) -> NvidiaProbe:

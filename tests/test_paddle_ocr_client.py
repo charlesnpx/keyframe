@@ -101,6 +101,21 @@ def main():
     if profile.get("ignore_sigterm"):
         signal.signal(signal.SIGTERM, signal.SIG_IGN)
 
+    record_path = os.environ.get("FAKE_OCR_RECORD_PATH")
+    record = {
+        "device": device,
+        "cuda_visible_devices": os.environ.get("CUDA_VISIBLE_DEVICES"),
+        "custom_env": os.environ.get("KEYFRAME_CUSTOM_TEST_ENV"),
+        "ops": ["hello"],
+    }
+
+    def flush_record():
+        if record_path:
+            tmp = f"{record_path}.tmp"
+            with open(tmp, "w", encoding="utf-8") as handle:
+                json.dump(record, handle)
+            os.replace(tmp, record_path)
+
     sock = socket.socket(fileno=args.fd)
     sock.settimeout(None)
     try:
@@ -125,6 +140,7 @@ def main():
             )
             return 1
 
+        flush_record()
         send_frame(
             sock,
             {
@@ -142,18 +158,22 @@ def main():
         call_idx = 0
         while True:
             try:
-                hdr, _payload = recv_frame(sock)
+                hdr, payload = recv_frame(sock)
             except EOFError:
                 return 0
             op = hdr.get("op")
             req_id = hdr.get("id")
+            record["ops"].append(op)
             if op == "shutdown":
+                flush_record()
                 if profile.get("hang_shutdown"):
                     time.sleep(60.0)
                     return 0
                 send_frame(sock, {"op": "shutdown", "id": req_id})
                 return 0
 
+            record["predict_size"] = [hdr.get("width"), hdr.get("height"), len(payload)]
+            flush_record()
             if profile.get("noisy_stdout"):
                 sys.stdout.write(f"NOISY PREDICT {call_idx}\n")
                 sys.stdout.flush()
@@ -161,6 +181,14 @@ def main():
             action = next_action(actions, call_idx)
             call_idx += 1
             mode = action.get("mode", "ok")
+            if mode == "error" and (
+                (action.get("skip_smoke") and (hdr["width"], hdr["height"]) == (320, 96))
+                or (
+                    action.get("if_flag_exists")
+                    and not os.path.exists(action["if_flag_exists"])
+                )
+            ):
+                mode = "ok"
 
             if mode == "ok":
                 items = action.get(
@@ -200,14 +228,18 @@ if __name__ == "__main__":
 '''
 
 
-@pytest.fixture
-def fake_worker(tmp_path: Path) -> Path:
+def write_fake_paddle_worker(tmp_path: Path) -> Path:
     script = tmp_path / "fake_paddle_worker.py"
     script.write_text(_FAKE_WORKER_SOURCE, encoding="utf-8")
     return script
 
 
-def _make_venv_python_wrapper(tmp_path: Path, name: str, venv_tag: str) -> Path:
+@pytest.fixture
+def fake_worker(tmp_path: Path) -> Path:
+    return write_fake_paddle_worker(tmp_path)
+
+
+def make_fake_venv_python(tmp_path: Path, name: str, venv_tag: str) -> Path:
     wrapper = tmp_path / name
     wrapper.write_text(
         f'#!/bin/sh\nFAKE_WORKER_VENV="{venv_tag}" exec "{sys.executable}" "$@"\n',
@@ -217,10 +249,14 @@ def _make_venv_python_wrapper(tmp_path: Path, name: str, venv_tag: str) -> Path:
     return wrapper
 
 
-def _worker_env(config: dict[str, Any]) -> dict[str, str]:
+def fake_worker_env(config: dict[str, Any]) -> dict[str, str]:
     env = dict(os.environ)
     env["FAKE_OCR_CONFIG"] = json.dumps(config)
     return env
+
+
+_make_venv_python_wrapper = make_fake_venv_python
+_worker_env = fake_worker_env
 
 
 def _is_pid_alive(pid: int) -> bool:
@@ -260,9 +296,7 @@ def test_happy_path_verify_predict_stdout_isolation_and_empty_result(
         worker_script=fake_worker,
         env=_worker_env(cfg),
     ) as client:
-        assert not client.verified
         assert client.verify() == [{"text": "SMOKE", "score": 0.99}]
-        assert client.verified
         assert client.is_alive
         assert client.pid is not None
         assert client.hello_info is not None
@@ -487,7 +521,6 @@ def test_cuda_oom_propagate_and_midrun_cpu_fallback(fake_worker: Path) -> None:
         assert client.predict(_sample_rgb()) == [{"text": "frame-1", "score": 0.95}]
         assert client.predict(_sample_rgb()) == [{"text": "frame-2-cpu", "score": 0.92}]
         assert client.device == "cpu"
-        assert client.verified
         assert client.gpu_fallback_reason is not None
         assert fallback_events == []
 
@@ -540,7 +573,6 @@ def test_gpu_fallback_reuses_gpu_venv_cpu_and_notifies_callback(
         result = client.predict(_sample_rgb())
         assert result == [{"text": "cpu-retried", "score": 0.94}]
         assert client.device == "cpu"
-        assert client.verified
         assert client.gpu_fallback_reason is not None
         assert len(fallback_events) == 1
         assert ensure_cpu_calls == 0

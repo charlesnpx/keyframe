@@ -618,121 +618,12 @@ def test_legacy_paddle_dir_untouched_by_default_reported_and_removed_on_force(tm
     assert any(str(paddle_data_dir(env)) in msg for msg in messages)
 
 
-_FAKE_VERIFY_WORKER_SCRIPT = r"""
-import argparse
-import json
-import os
-import socket
-import struct
-
-
-def send_frame(sock, header, payload=b""):
-    out = dict(header)
-    out["payload_len"] = len(payload)
-    raw = json.dumps(out, separators=(",", ":")).encode("utf-8")
-    sock.sendall(struct.pack("!I", len(raw)) + raw + payload)
-
-
-def recv_exact(sock, size):
-    buf = bytearray(size)
-    view = memoryview(buf)
-    got = 0
-    while got < size:
-        n = sock.recv_into(view[got:])
-        if n == 0:
-            raise EOFError("eof")
-        got += n
-    return bytes(buf)
-
-
-def recv_frame(sock):
-    hdr_len = struct.unpack("!I", recv_exact(sock, 4))[0]
-    hdr = json.loads(recv_exact(sock, hdr_len).decode("utf-8"))
-    payload = recv_exact(sock, hdr.get("payload_len", 0))
-    return hdr, payload
-
-
-def main():
-    parser = argparse.ArgumentParser()
-    parser.add_argument("--device", required=True)
-    parser.add_argument("--fd", required=True, type=int)
-    args = parser.parse_args()
-
-    record = {
-        "device": args.device,
-        "cuda_visible_devices": os.environ.get("CUDA_VISIBLE_DEVICES"),
-        "custom_env": os.environ.get("KEYFRAME_CUSTOM_TEST_ENV"),
-        "ops": ["hello"],
-    }
-    record_path = os.environ.get("FAKE_VERIFY_RECORD_PATH")
-    mode = os.environ.get("FAKE_VERIFY_MODE", "ok")
-
-    def flush_record():
-        if record_path:
-            tmp = f"{record_path}.tmp"
-            with open(tmp, "w", encoding="utf-8") as handle:
-                json.dump(record, handle)
-            os.replace(tmp, record_path)
-
-    sock = socket.socket(fileno=args.fd)
-    try:
-        flush_record()
-        send_frame(
-            sock,
-            {
-                "op": "hello",
-                "protocol_version": 1,
-                "device": args.device,
-                "compiled_with_cuda": True,
-                "paddle_version": "3.3.1",
-                "paddleocr_version": "3.8.0",
-                "pid": os.getpid(),
-            },
-        )
-        while True:
-            try:
-                hdr, payload = recv_frame(sock)
-            except EOFError:
-                break
-            op = hdr.get("op")
-            req_id = hdr.get("id")
-            record["ops"].append(op)
-            if op == "predict":
-                record["predict_size"] = [hdr.get("width"), hdr.get("height"), len(payload)]
-                flush_record()
-                if mode == "model_acq_init":
-                    send_frame(
-                        sock,
-                        {
-                            "op": "error",
-                            "id": req_id,
-                            "phase": "init",
-                            "code": "model_acquisition_failed",
-                            "message": "URLError: offline model hoster",
-                            "effective_device": args.device,
-                        },
-                    )
-                    break
-                body = json.dumps([{"text": "KEYFRAME OCR 123", "score": 0.99}]).encode("utf-8")
-                send_frame(sock, {"op": "result", "id": req_id}, body)
-            elif op == "shutdown":
-                flush_record()
-                send_frame(sock, {"op": "shutdown", "id": req_id})
-                break
-    finally:
-        sock.close()
-
-
-if __name__ == "__main__":
-    main()
-"""
-
-
 def test_default_verifier_forwards_env_and_handles_init_model_acquisition_after_hello(
     tmp_path, monkeypatch
 ):
-    worker_script = tmp_path / "fake_verify_worker.py"
-    worker_script.write_text(_FAKE_VERIFY_WORKER_SCRIPT, encoding="utf-8")
+    from tests.test_paddle_ocr_client import write_fake_paddle_worker
+
+    worker_script = write_fake_paddle_worker(tmp_path)
     monkeypatch.setattr("keyframe.paddle_ocr_client._DEFAULT_WORKER_SCRIPT", worker_script)
 
     ok_record = tmp_path / "ok-record.json"
@@ -740,8 +631,7 @@ def test_default_verifier_forwards_env_and_handles_init_model_acquisition_after_
         tmp_path / "ok",
         CUDA_VISIBLE_DEVICES="0",
         KEYFRAME_CUSTOM_TEST_ENV="forwarded-value",
-        FAKE_VERIFY_RECORD_PATH=str(ok_record),
-        FAKE_VERIFY_MODE="ok",
+        FAKE_OCR_RECORD_PATH=str(ok_record),
     )
     ok_mgr = PaddleVenvManager(
         system="Linux",
@@ -768,8 +658,19 @@ def test_default_verifier_forwards_env_and_handles_init_model_acquisition_after_
         tmp_path / "acq",
         CUDA_VISIBLE_DEVICES="0",
         KEYFRAME_CUSTOM_TEST_ENV="forwarded-acq",
-        FAKE_VERIFY_RECORD_PATH=str(acq_record),
-        FAKE_VERIFY_MODE="model_acq_init",
+        FAKE_OCR_RECORD_PATH=str(acq_record),
+        FAKE_OCR_CONFIG=json.dumps(
+            {
+                "predict_actions": [
+                    {
+                        "mode": "error",
+                        "phase": "init",
+                        "code": "model_acquisition_failed",
+                        "message": "URLError: offline model hoster",
+                    }
+                ]
+            }
+        ),
     )
     acq_mgr = PaddleVenvManager(
         system="Linux",

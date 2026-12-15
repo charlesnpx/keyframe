@@ -343,12 +343,8 @@ class ModelPreloader:
             loader=_load_florence,
         )
 
-    def _resolve_paddle_runtime(self, *, force=False, cpu_only=False):
+    def _resolve_paddle_runtime(self, *, force=False, cpu_only=False, update_state=True):
         from keyframe.paddle_runtime import PaddleSetupError, PaddleVenvManager
-
-        if not force and self._paddle_runtime is not None:
-            if getattr(self._paddle_runtime, "worker_python", None):
-                return self._paddle_runtime
 
         manager = PaddleVenvManager()
         try:
@@ -371,9 +367,8 @@ class ModelPreloader:
             raise PaddleOCRRuntimeError(
                 f"PaddleOCR worker is unavailable: {detail}"
             )
-        self._paddle_runtime = selection
-        if not self._ocr_device_explicit or getattr(selection, "status", None) == "cpu":
-            self._ocr_device = str(getattr(selection, "ocr_device", None) or "cpu")
+        if update_state:
+            self._paddle_runtime = selection
         return selection
 
     def _effective_ocr_device(self, selection):
@@ -385,18 +380,7 @@ class ModelPreloader:
             return "cpu"
         return str(self._ocr_device or sel_device or "cpu")
 
-    @staticmethod
-    def _resolve_ocr_timeout():
-        from keyframe.paddle_runtime import _resolve_download_timeout
-
-        timeout, disabled = _resolve_download_timeout()
-        if disabled:
-            return None
-        if timeout is not None:
-            return timeout
-        return DEFAULT_PREDICT_TIMEOUT
-
-    def _sync_ocr_state_from_client(self, client, *, cpu_selection=None, reason=None):
+    def _sync_ocr_state_from_client(self, client, *, reason=None):
         if client is None:
             return
         live_device = str(getattr(client, "device", self._ocr_device) or self._ocr_device)
@@ -425,26 +409,22 @@ class ModelPreloader:
                 "gpu_failure": fallback_reason,
                 "reason": fallback_reason or getattr(self._paddle_runtime, "reason", ""),
             }
-            effective_cpu_selection = (
-                cpu_selection
-                if cpu_selection is not None
-                else self._cpu_fallback_selection
-            )
+            cpu_selection = self._cpu_fallback_selection
             if (
-                effective_cpu_selection is not None
+                cpu_selection is not None
                 and live_python is not None
                 and str(live_python)
-                == str(getattr(effective_cpu_selection, "worker_python", ""))
+                == str(getattr(cpu_selection, "worker_python", ""))
             ):
-                updates["distribution"] = effective_cpu_selection.distribution
+                updates["distribution"] = cpu_selection.distribution
                 updates["cuda_flavor"] = None
-                updates["venv_dir"] = effective_cpu_selection.venv_dir
-                updates["version"] = effective_cpu_selection.version
-                updates["paddleocr_version"] = effective_cpu_selection.paddleocr_version
-                updates["worker_python"] = str(effective_cpu_selection.worker_python)
+                updates["venv_dir"] = cpu_selection.venv_dir
+                updates["version"] = cpu_selection.version
+                updates["paddleocr_version"] = cpu_selection.paddleocr_version
+                updates["worker_python"] = str(cpu_selection.worker_python)
             self._paddle_runtime = replace(self._paddle_runtime, **updates)
 
-    def _handle_gpu_fallback(self, reason, *, client=None, cpu_selection=None):
+    def _handle_gpu_fallback(self, reason, *, client=None):
         from keyframe.gpu_probe import probe_nvidia
         from keyframe.paddle_runtime import record_gpu_worker_failure
 
@@ -475,11 +455,7 @@ class ModelPreloader:
 
         self._ocr_device = "cpu"
         self._ocr_verified_device = "cpu"
-        self._sync_ocr_state_from_client(
-            client,
-            cpu_selection=cpu_selection,
-            reason=reason,
-        )
+        self._sync_ocr_state_from_client(client, reason=reason)
         retry_note = (
             " and suppressing automatic GPU retry until "
             "`keyframe setup-paddle --force`"
@@ -491,54 +467,39 @@ class ModelPreloader:
             file=sys.stderr,
         )
 
+    def _ensure_cpu_worker(self):
+        cpu_sel = self._resolve_paddle_runtime(
+            force=False,
+            cpu_only=True,
+            update_state=False,
+        )
+        self._cpu_fallback_selection = cpu_sel
+        return cpu_sel.worker_python
+
+    def _reprovision_worker(self, failed_device):
+        repaired = self._resolve_paddle_runtime(
+            force=True,
+            cpu_only=(failed_device == "cpu"),
+        )
+        device = self._effective_ocr_device(repaired)
+        self._ocr_device = device
+        return repaired.worker_python, device
+
     def _create_ocr_client(self, selection, *, device, propagate_cuda_oom=False):
-        def _ensure_cpu_worker():
-            from keyframe.paddle_runtime import PaddleSetupError, PaddleVenvManager
+        from keyframe.paddle_runtime import resolve_paddle_timeout
 
-            try:
-                cpu_sel = PaddleVenvManager().ensure_cpu()
-            except PaddleSetupError as exc:
-                raise PaddleOCRRuntimeError(
-                    f"CPU PaddleOCR worker setup failed: {exc}"
-                ) from exc
-            if not getattr(cpu_sel, "usable", False) or not getattr(
-                cpu_sel, "worker_python", None
-            ):
-                detail = getattr(cpu_sel, "reason", None) or "unusable CPU worker"
-                raise PaddleOCRRuntimeError(
-                    f"CPU PaddleOCR worker is unavailable: {detail}"
-                )
-            self._cpu_fallback_selection = cpu_sel
-            return cpu_sel.worker_python
-
-        def _reprovision_worker(spawn_device):
-            repaired = self._resolve_paddle_runtime(
-                force=True,
-                cpu_only=(spawn_device == "cpu"),
-            )
-            return repaired.worker_python
-
-        client_ref = []
-
-        def _on_gpu_fallback(_phase, reason):
-            client = client_ref[0] if client_ref else None
-            self._handle_gpu_fallback(
-                reason,
-                client=client,
-                cpu_selection=self._cpu_fallback_selection,
-            )
-
-        client = PaddleOCRClient(
+        return PaddleOCRClient(
             worker_python=selection.worker_python,
             device=device,
             propagate_cuda_oom=propagate_cuda_oom,
-            timeout=self._resolve_ocr_timeout(),
-            ensure_cpu_worker=_ensure_cpu_worker,
-            on_gpu_fallback=_on_gpu_fallback,
-            reprovision_worker=_reprovision_worker,
+            timeout=resolve_paddle_timeout(default=DEFAULT_PREDICT_TIMEOUT),
+            ensure_cpu_worker=self._ensure_cpu_worker,
+            on_gpu_fallback=lambda _phase, reason: self._handle_gpu_fallback(
+                reason,
+                client=self._ocr,
+            ),
+            reprovision_worker=self._reprovision_worker,
         )
-        client_ref.append(client)
-        return client
 
     def get_ocr_engine(self, *, propagate_cuda_oom=False):
         if not self._need_ocr:
@@ -554,11 +515,15 @@ class ModelPreloader:
                 self._offload_torch_model("clip")
                 self._offload_torch_model("florence")
         if self._ocr is None:
-            selection = self._resolve_paddle_runtime(
-                cpu_only=(self._ocr_device_explicit and self._ocr_device == "cpu")
-            )
-            effective_device = self._effective_ocr_device(selection)
-            self._ocr_device = effective_device
+            if self._paddle_runtime is not None and getattr(
+                self._paddle_runtime, "worker_python", None
+            ):
+                selection = self._paddle_runtime
+            else:
+                selection = self._resolve_paddle_runtime(
+                    cpu_only=(self._ocr_device_explicit and self._ocr_device == "cpu")
+                )
+            self._ocr_device = self._effective_ocr_device(selection)
             print(f"  Loading PaddleOCR on {self._ocr_device}...")
             self._ocr = self._create_ocr_client(
                 selection,

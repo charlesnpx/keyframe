@@ -8,6 +8,7 @@ from types import SimpleNamespace
 import pytest
 
 from keyframe import cli
+from keyframe.paddle_ocr_client import DEFAULT_PREDICT_TIMEOUT
 from keyframe.paddle_runtime import (
     PADDLE_VERSION,
     PADDLEOCR_VERSION,
@@ -16,7 +17,7 @@ from keyframe.paddle_runtime import (
     PaddleVenvManager,
     PaddleWorkerSelection,
     _PaddleCommandTimeoutError,
-    _default_runner,
+    resolve_paddle_timeout,
 )
 from keyframe.stage_scheduler import (
     GIB,
@@ -160,7 +161,7 @@ def test_setup_paddle_cli_timeout_and_force_flags(monkeypatch):
 
     def fake_ensure(self, force=False, report_legacy=False):
         captured["download_timeout"] = self.download_timeout
-        captured["timeout_disabled"] = self._timeout_disabled
+        captured["verify_timeout"] = self.verify_timeout
         captured["force"] = force
         captured["report_legacy"] = report_legacy
         return PaddleWorkerSelection(
@@ -180,7 +181,7 @@ def test_setup_paddle_cli_timeout_and_force_flags(monkeypatch):
     assert cli.cmd_setup_paddle(parsed_cli) == 0
     assert captured == {
         "download_timeout": 900.0,
-        "timeout_disabled": False,
+        "verify_timeout": 900.0,
         "force": True,
         "report_legacy": True,
     }
@@ -188,10 +189,24 @@ def test_setup_paddle_cli_timeout_and_force_flags(monkeypatch):
     assert cli.cmd_setup_paddle(parsed_zero) == 0
     assert captured == {
         "download_timeout": None,
-        "timeout_disabled": True,
+        "verify_timeout": None,
         "force": False,
         "report_legacy": True,
     }
+
+    # Unset -> default; env -> parsed; explicit overrides env; 0 disables; invalid rejected.
+    assert resolve_paddle_timeout(default=None, environ={}) is None
+    assert resolve_paddle_timeout(default=DEFAULT_PREDICT_TIMEOUT, environ={}) == DEFAULT_PREDICT_TIMEOUT
+    assert resolve_paddle_timeout(default=DEFAULT_PREDICT_TIMEOUT, environ={"KEYFRAME_PADDLE_TIMEOUT": "  "}) == DEFAULT_PREDICT_TIMEOUT
+    assert resolve_paddle_timeout(default=DEFAULT_PREDICT_TIMEOUT, environ={"KEYFRAME_PADDLE_TIMEOUT": "0"}) is None
+    assert resolve_paddle_timeout(default=DEFAULT_PREDICT_TIMEOUT, environ={"KEYFRAME_PADDLE_TIMEOUT": "45"}) == 45.0
+    assert resolve_paddle_timeout(0, default=DEFAULT_PREDICT_TIMEOUT, environ={"KEYFRAME_PADDLE_TIMEOUT": "45"}) is None
+    assert resolve_paddle_timeout(12, default=DEFAULT_PREDICT_TIMEOUT, environ={"KEYFRAME_PADDLE_TIMEOUT": "45"}) == 12.0
+    for bad in (-1, float("nan"), float("inf"), True, "nope"):
+        with pytest.raises(PaddleSetupError, match="invalid"):
+            resolve_paddle_timeout(bad, default=DEFAULT_PREDICT_TIMEOUT, environ={})
+    with pytest.raises(PaddleSetupError, match="KEYFRAME_PADDLE_TIMEOUT"):
+        resolve_paddle_timeout(default=DEFAULT_PREDICT_TIMEOUT, environ={"KEYFRAME_PADDLE_TIMEOUT": "-5"})
 
 
 def test_real_subprocess_pipe_tee_streams_stderr_strips_ansi_and_handles_wall_timeout(
@@ -201,7 +216,6 @@ def test_real_subprocess_pipe_tee_streams_stderr_strips_ansi_and_handles_wall_ti
     manager = PaddleVenvManager(
         system="Linux",
         machine="x86_64",
-        runner=_default_runner,
         environ={},
     )
 
