@@ -15,7 +15,6 @@ Usage:
 
 import argparse
 import hashlib
-import inspect
 import json
 import math
 import os
@@ -237,16 +236,6 @@ def _run_transcript(video: Path, out_dir: Path, preflight, *, supervisor=None):
     )
 
 
-def _supported_kwargs(fn, kwargs: dict[str, Any]) -> dict[str, Any]:
-    try:
-        params = inspect.signature(fn).parameters
-    except (TypeError, ValueError):
-        return kwargs
-    if any(param.kind is inspect.Parameter.VAR_KEYWORD for param in params.values()):
-        return kwargs
-    return {key: value for key, value in kwargs.items() if key in params}
-
-
 def _frame_config(
     args,
     *,
@@ -395,14 +384,6 @@ def _run_frame_generation(
 
     if session.staging is None:
         raise RuntimeError("frame generation session did not initialize staging paths")
-    effective_ocr_device = ocr_device
-    effective_paddle_runtime = paddle_runtime
-    if preloader is not None:
-        live_ocr = getattr(preloader, "ocr_device", None)
-        if effective_ocr_device is None and isinstance(live_ocr, str) and live_ocr:
-            effective_ocr_device = live_ocr
-        if effective_paddle_runtime is None:
-            effective_paddle_runtime = getattr(preloader, "paddle_runtime", None)
     extract_kwargs = {
         "report_output_dir": out_dir / "frames",
     }
@@ -418,8 +399,8 @@ def _run_frame_generation(
         _frame_config(
             args,
             device=frame_device,
-            ocr_device=effective_ocr_device,
-            paddle_runtime=effective_paddle_runtime,
+            ocr_device=ocr_device,
+            paddle_runtime=paddle_runtime,
         ),
         **extract_kwargs,
     )
@@ -555,9 +536,6 @@ def _run_full_pipeline(
             live_ocr_device = getattr(active_preloader, "ocr_device", None)
             if isinstance(live_ocr_device, str) and live_ocr_device:
                 effective_ocr_device = live_ocr_device
-            live_paddle_runtime = getattr(active_preloader, "paddle_runtime", None)
-            if live_paddle_runtime is not None:
-                effective_paddle_runtime = live_paddle_runtime
 
         pipeline_kwargs: dict[str, Any] = {
             "supervisor": supervisor,
@@ -568,13 +546,7 @@ def _run_full_pipeline(
             ),
             "gpu_scheduler": gpu_scheduler,
         }
-        if active_preloader is not None:
-            live_ocr_device = getattr(active_preloader, "ocr_device", None)
-            if isinstance(live_ocr_device, str) and live_ocr_device:
-                pipeline_kwargs["ocr_device"] = live_ocr_device
-            elif effective_ocr_device is not None:
-                pipeline_kwargs["ocr_device"] = effective_ocr_device
-        elif effective_ocr_device is not None:
+        if effective_ocr_device is not None:
             pipeline_kwargs["ocr_device"] = effective_ocr_device
         return run_supervised_full_pipeline(
             video,
@@ -669,13 +641,8 @@ def cmd_extract(args):
                     args,
                     transcript_preflight,
                     session,
-                    **_supported_kwargs(
-                        _run_full_pipeline,
-                        {
-                            "paddle_runtime": preflight.paddle_runtime,
-                            "ocr_device": preflight.ocr_device,
-                        },
-                    ),
+                    paddle_runtime=preflight.paddle_runtime,
+                    ocr_device=preflight.ocr_device,
                 )
                 _print_frame_result(full_result.frames)
             elif do_frames:
@@ -689,14 +656,9 @@ def cmd_extract(args):
                     out_dir,
                     args,
                     session,
-                    **_supported_kwargs(
-                        _run_frame_generation,
-                        {
-                            "frame_device": preflight.frame_device,
-                            "ocr_device": preflight.ocr_device,
-                            "paddle_runtime": preflight.paddle_runtime,
-                        },
-                    ),
+                    frame_device=preflight.frame_device,
+                    ocr_device=preflight.ocr_device,
+                    paddle_runtime=preflight.paddle_runtime,
                 )
                 _print_frame_result(frame_generation.promote())
             elif do_transcript:

@@ -305,6 +305,7 @@ class PaddleOCRClient:
         timeout: float | None = DEFAULT_PREDICT_TIMEOUT,
         ensure_cpu_worker: Callable[[], str | Path] | None = None,
         on_gpu_fallback: Callable[[str, str], None] | None = None,
+        reprovision_worker: Callable[[str], str | Path] | None = None,
         allow_fallback: bool = True,
         env: Mapping[str, str] | None = None,
     ) -> None:
@@ -320,6 +321,7 @@ class PaddleOCRClient:
         )
         self._ensure_cpu_worker = ensure_cpu_worker
         self._on_gpu_fallback = on_gpu_fallback
+        self._reprovision_worker = reprovision_worker
         self._allow_fallback = bool(allow_fallback)
         self._env = None if env is None else dict(env)
 
@@ -458,40 +460,55 @@ class PaddleOCRClient:
         self._terminate_and_reap(wait_briefly=False)
         raise exc
 
-    def _spawn_worker(self, worker_python: Path, device: str) -> None:
+    def _spawn_worker(self, worker_python: Path, device: str) -> Path:
         self._terminate_and_reap(wait_briefly=False)
         self._hello_info = None
 
-        parent_sock, child_sock = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
-        cmd = [
-            str(worker_python),
-            "-I",
-            "-B",
-            str(self._worker_script),
-            "--device",
-            device,
-            "--fd",
-            str(child_sock.fileno()),
-        ]
-        try:
+        current_python = worker_python
+        reprovisioned = False
+        while True:
+            parent_sock, child_sock = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
+            cmd = [
+                str(current_python),
+                "-I",
+                "-B",
+                str(self._worker_script),
+                "--device",
+                device,
+                "--fd",
+                str(child_sock.fileno()),
+            ]
             try:
-                proc = subprocess.Popen(
-                    cmd,
-                    stdin=subprocess.DEVNULL,
-                    stdout=subprocess.DEVNULL,
-                    stderr=None,
-                    start_new_session=True,
-                    pass_fds=(child_sock.fileno(),),
-                    env=self._env,
-                )
-            finally:
-                child_sock.close()
-        except BaseException:
-            try:
-                parent_sock.close()
+                try:
+                    proc = subprocess.Popen(
+                        cmd,
+                        stdin=subprocess.DEVNULL,
+                        stdout=subprocess.DEVNULL,
+                        stderr=None,
+                        start_new_session=True,
+                        pass_fds=(child_sock.fileno(),),
+                        env=self._env,
+                    )
+                finally:
+                    child_sock.close()
             except OSError:
-                pass
-            raise
+                try:
+                    parent_sock.close()
+                except OSError:
+                    pass
+                if self._reprovision_worker is None or reprovisioned:
+                    raise
+                reprovisioned = True
+                current_python = Path(self._reprovision_worker(device))
+                self._worker_python = current_python
+                continue
+            except BaseException:
+                try:
+                    parent_sock.close()
+                except OSError:
+                    pass
+                raise
+            break
 
         self._proc = proc
         self._sock = parent_sock
@@ -532,6 +549,7 @@ class PaddleOCRClient:
             self._hello_info = dict(header)
         except BaseException as exc:
             self._handle_worker_failure(exc, phase="init", op_name="hello", device=device)
+        return current_python
 
     def _ensure_started(self) -> None:
         if self.is_alive and self._sock is not None:
@@ -628,7 +646,7 @@ class PaddleOCRClient:
             for label, get_python in candidates:
                 try:
                     candidate_python = get_python()
-                    self._spawn_worker(candidate_python, "cpu")
+                    launched_python = self._spawn_worker(candidate_python, "cpu")
                     smoke_result = self._send_predict(smoke_image, device="cpu")
                 except Exception as exc:
                     self._terminate_and_reap(wait_briefly=True)
@@ -639,7 +657,7 @@ class PaddleOCRClient:
                         raise
                     candidate_errors.append((label, exc))
                 else:
-                    selected_python = candidate_python
+                    selected_python = launched_python
                     break
 
             if selected_python is None:

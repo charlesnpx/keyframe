@@ -1597,7 +1597,7 @@ def test_full_cli_reports_partial_frame_output_with_nonzero_status(
     _stub_cli_media_preflight(monkeypatch, audio=True, video=True)
     monkeypatch.setattr(cli, "_preflight_transcript", lambda _args: _preflight())
 
-    def fail_full_pipeline(*_args):
+    def fail_full_pipeline(*_args, **_kwargs):
         raise FullPipelineFrameError("partial output: injected frame failure")
 
     monkeypatch.setattr(cli, "_run_full_pipeline", fail_full_pipeline)

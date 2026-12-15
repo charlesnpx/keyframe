@@ -198,10 +198,6 @@ def paddleocr_uv_cache_dir(environ: Mapping[str, str] | None = None) -> Path:
     return _xdg_path("XDG_CACHE_HOME", (".cache",), environ) / "keyframe" / "uv" / "paddleocr"
 
 
-uv_paddle_cache_dir = paddle_uv_cache_dir
-uv_paddleocr_cache_dir = paddleocr_uv_cache_dir
-
-
 def paddle_data_dir(environ: Mapping[str, str] | None = None) -> Path:
     return _xdg_path("XDG_DATA_HOME", (".local", "share"), environ) / "keyframe" / "paddle"
 
