@@ -290,26 +290,6 @@ def test_empty_visibility_mask_skips_all_probes():
     assert "hides all" in probe.reason
 
 
-def test_probe_rejects_rocm_even_when_nvidia_smi_succeeds():
-    def runner(command, **_kwargs):
-        if "--query-gpu" in command:
-            return subprocess.CompletedProcess(command, 0, "0, GPU-a, GPU, 8.9\n", "")
-        if command == ("nvidia-smi",):
-            return subprocess.CompletedProcess(command, 0, "CUDA Version: 13.0", "")
-        return subprocess.CompletedProcess(
-            command,
-            0,
-            json.dumps({"hip": "6.2", "cuda_available": False}),
-            "",
-        )
-
-    probe = probe_nvidia(runner=runner, environ={})
-
-    assert probe.rocm
-    assert probe.selected_device is None
-    assert "ROCm" in probe.reason
-
-
 def test_malformed_and_timed_out_probes_return_a_cpu_reason():
     def runner(command, **_kwargs):
         if command == ("nvidia-smi",):
@@ -941,7 +921,8 @@ def test_fingerprint_mismatch_triggers_reverification(
     ).ensure(force=False, verify_cached=False)
 
     assert reverified.status == "gpu", change_kind
-    assert any(
+    assert ("nvidia-smi",) in env.commands, change_kind
+    assert not any(
         len(cmd) > 2 and "torch.cuda.is_available" in cmd[2] for cmd in env.commands
     ), change_kind
     assert any(
@@ -962,59 +943,10 @@ def test_probe_nvidia_caps_torch_cuda_by_driver_smi_cuda():
         torch_cuda="12.8",
     )
 
-    probe = probe_nvidia(runner=env, environ={}, python_executable="python-test")
+    probe = probe_nvidia(runner=env, environ={})
 
     assert probe.cuda_version == (12, 4)
     assert cuda_flavor_for_version(probe.cuda_version) == "cu118"
-
-
-def test_probe_nvidia_omits_uuid_and_fails_closed_on_multigpu_order_mismatch(tmp_path):
-    env = _LiveNvidiaEnvironment(
-        {"paddlepaddle-gpu": PADDLE_VERSION},
-        smi_rows=(
-            "0, GPU-uuid-0, NVIDIA GeForce RTX 2080 Ti, 7.5, 570.124.06\n"
-            "1, GPU-uuid-1, NVIDIA GeForce RTX 4090, 8.9, 570.124.06\n"
-        ),
-        torch_devices=[
-            {
-                "logical_index": 0,
-                "name": "NVIDIA GeForce RTX 4090",
-                "capability": [8, 9],
-            },
-            {
-                "logical_index": 1,
-                "name": "NVIDIA GeForce RTX 2080 Ti",
-                "capability": [7, 5],
-            },
-        ],
-    )
-
-    probe = probe_nvidia(runner=env, environ={}, python_executable="python-test")
-
-    assert probe.selected_device is not None
-    assert probe.selected_device.logical_index == 0
-    assert probe.selected_device.name == "NVIDIA GeForce RTX 4090"
-    assert probe.selected_device.physical_id == "0"
-    assert probe.selected_device.uuid is None
-
-    state_path = tmp_path / "state" / "paddle-runtime.json"
-    manager = PaddleRuntimeManager(
-        state_path=state_path,
-        system="Linux",
-        machine="x86_64",
-        runner=env,
-        distribution_version=env.distribution_version,
-        python_executable="python-test",
-        environ={"PATH": str(_make_executable(tmp_path / "uv-bin" / "uv").parent)},
-    )
-    first = manager.ensure(force=False, verify_cached=True)
-    assert first.status == "gpu"
-    assert first.runtime_fingerprint is None
-
-    env.commands.clear()
-    second = manager.ensure(force=False, verify_cached=False)
-    assert second.status == "gpu"
-    assert any(len(cmd) > 2 and "KEYFRAME_PADDLE_VERIFY" in cmd[2] for cmd in env.commands)
 
 
 def test_rocm_never_uses_cached_gpu_fast_path(tmp_path):
@@ -1034,9 +966,7 @@ def test_rocm_never_uses_cached_gpu_fast_path(tmp_path):
     assert initial.runtime_fingerprint is not None
 
     env.commands.clear()
-    env.installed["torch"] = "2.8.0+rocm6.2"
-    env.torch_hip = "6.2"
-    env.cuda_available = False
+    env.smi_rows = ""
     rocm_result = PaddleRuntimeManager(
         state_path=state_path,
         system="Linux",
@@ -1044,11 +974,11 @@ def test_rocm_never_uses_cached_gpu_fast_path(tmp_path):
         runner=env,
         distribution_version=env.distribution_version,
         python_executable="python-test",
-        environ=uv_env,
+        environ={**uv_env, "ROCR_VISIBLE_DEVICES": "0"},
     ).ensure(force=False, verify_cached=False)
     assert rocm_result.status == "cpu"
     assert "ROCm" in rocm_result.reason
-    assert any(len(cmd) > 2 and "torch.cuda.is_available" in cmd[2] for cmd in env.commands)
+    assert not any(len(cmd) > 2 and "torch.cuda.is_available" in cmd[2] for cmd in env.commands)
 
 
 def test_uv_resolution_order_sibling_package_and_path(tmp_path, monkeypatch):
