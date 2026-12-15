@@ -85,18 +85,118 @@ jobs:
             XDG_CACHE_HOME=/tmp/no-pip-xdg/cache \
             /tmp/no-pip-venv/bin/keyframe setup-paddle --json
           )
-          SETUP_JSON="$SETUP_JSON" /tmp/no-pip-venv/bin/python -c '
+          SETUP_JSON="$SETUP_JSON" \
+          XDG_STATE_HOME=/tmp/no-pip-xdg/state \
+          XDG_DATA_HOME=/tmp/no-pip-xdg/data \
+          XDG_CACHE_HOME=/tmp/no-pip-xdg/cache \
+          /tmp/no-pip-venv/bin/python -c '
+          import importlib
           import json
+          import math
           import os
+          from pathlib import Path
+
+          from keyframe.paddle_ocr_client import PaddleOCRClient, make_ocr_smoke_image
 
           payload = json.loads(os.environ["SETUP_JSON"])
           assert payload["status"] == "cpu", payload
           assert payload["distribution"] == "paddlepaddle", payload
           assert payload["version"] == "3.3.1", payload
+          assert payload["paddleocr_version"] == "3.8.0", payload
           assert payload["changed"] is True, payload
+
+          paddle_venv_root = Path("/tmp/no-pip-xdg/data/keyframe/paddle-venv").resolve()
+          venv_dir = Path(payload["venv_dir"]).resolve()
+          worker_python = Path(payload["worker_python"])
+          assert venv_dir.is_relative_to(paddle_venv_root), (venv_dir, paddle_venv_root)
+          assert worker_python.is_file() and os.access(worker_python, os.X_OK), worker_python
+          assert worker_python.parent.parent.resolve() == venv_dir, (worker_python, venv_dir)
+
+          for module_name in ("paddle", "paddleocr"):
+              try:
+                  importlib.import_module(module_name)
+              except ModuleNotFoundError as exc:
+                  assert exc.name == module_name, exc
+              else:
+                  raise AssertionError(
+                      f"{module_name} must not be importable in /tmp/no-pip-venv"
+                  )
+
+          with PaddleOCRClient(worker_python=worker_python, device="cpu") as client:
+              verify_rows = client.verify()
+              assert isinstance(verify_rows, list), verify_rows
+              rows = client.predict(make_ocr_smoke_image())
+              assert isinstance(rows, list), rows
+              for row in rows:
+                  assert isinstance(row, dict), row
+                  assert set(row.keys()) == {"text", "score"}, row
+                  assert isinstance(row["text"], str), row
+                  assert isinstance(row["score"], float) and math.isfinite(row["score"]), row
+          assert not client.is_alive
           '
 
           if /tmp/no-pip-venv/bin/python -m pip --version >/dev/null 2>&1; then
             echo "Expected /tmp/no-pip-venv to have no pip after setup-paddle" >&2
             exit 1
           fi
+
+  uv-tool-and-install-skill:
+    name: linux-x86_64 / uv tool + Python 3.14 install-skill
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.14"
+      - name: Verify install-skill.sh plan on Python 3.14
+        shell: bash
+        run: |
+          set -euo pipefail
+          PYTHON_314="$(command -v python)"
+          "$PYTHON_314" -c 'import sys; assert sys.version_info[:2] == (3, 14), sys.version_info'
+
+          DEFAULT_PLAN_JSON=$(bash install-skill.sh --plan --target all --json)
+          FORCED_PLAN_JSON=$(PYTHON="$PYTHON_314" bash install-skill.sh --plan --target all --json)
+          DEFAULT_PLAN_JSON="$DEFAULT_PLAN_JSON" FORCED_PLAN_JSON="$FORCED_PLAN_JSON" "$PYTHON_314" -c '
+          import json
+          import os
+
+          for key in ("DEFAULT_PLAN_JSON", "FORCED_PLAN_JSON"):
+              payload = json.loads(os.environ[key])
+              assert payload["kind"] == "delegated", (key, payload)
+              assert payload["operation"] == "plan", (key, payload)
+              assert "claude" in payload["targets"] and "codex" in payload["targets"], (key, payload)
+          '
+      - uses: astral-sh/setup-uv@v5
+      - name: Install keyframe via uv tool with managed Python 3.12
+        shell: bash
+        run: |
+          set -euo pipefail
+          uv tool install --force --reinstall --python 3.12 --python-preference only-managed .
+      - name: Verify uv tool CLI and isolated Python 3.12 venv
+        shell: bash
+        run: |
+          set -euo pipefail
+          KEYFRAME_BIN="$(uv tool dir --bin)/keyframe"
+          test -x "$KEYFRAME_BIN"
+          "$KEYFRAME_BIN" --help >/dev/null
+
+          KEYFRAME_VENV_PYTHON="$(uv tool dir)/keyframe/bin/python"
+          test -x "$KEYFRAME_VENV_PYTHON"
+          "$KEYFRAME_VENV_PYTHON" -c '
+          import importlib
+          import sys
+
+          assert sys.version_info[:2] == (3, 12), sys.version_info
+          for module_name in ("paddle", "paddleocr"):
+              try:
+                  importlib.import_module(module_name)
+              except ModuleNotFoundError as exc:
+                  assert exc.name == module_name, exc
+              else:
+                  raise AssertionError(
+                      f"{module_name} must not be importable in uv tool managed venv"
+                  )
+          '

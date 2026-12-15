@@ -40,13 +40,22 @@ Extract key frames and/or a timestamped transcript from a video or audio file.
    - `--pass1-clusters 20` — more candidate frames (default: 15)
    - `--similarity-threshold` — deprecated no-op; do not tune with this flag
 
-   On Linux x86-64, the first frame-capable run automatically downloads and
-   verifies pinned Paddle 3.3.1. A visible NVIDIA GPU needs compute capability
-   7.5+ and CUDA 11.8+; otherwise Keyframe uses verified CPU Paddle. GPU setup
-   failures remain on CPU until `keyframe setup-paddle --force` is run. State is
-   stored at `$XDG_STATE_HOME/keyframe/paddle-runtime.json` (default
-   `~/.local/state/keyframe/paddle-runtime.json`). If both GPU and CPU setup fail,
-   frame extraction is unavailable but `--transcript-only` still works.
+   On Linux x86-64, the first frame-capable run automatically provisions and
+   verifies an isolated `uv venv` at
+   `$XDG_DATA_HOME/keyframe/paddle-venv/<py-abi>/3.3.1-ocr3.8.0-<flavor>/`
+   (default `~/.local/share/keyframe/paddle-venv/...`) containing
+   `paddlepaddle==3.3.1` or `paddlepaddle-gpu==3.3.1` plus `paddleocr==3.8.0`,
+   and runs OCR in an isolated worker subprocess so Paddle stays out of
+   Keyframe's main venv. Each verified worker venv stores a per-venv
+   `ready.json` marker. A visible NVIDIA GPU needs compute capability 7.5+ and
+   CUDA 11.8+; otherwise Keyframe uses a verified CPU worker. Non-OOM GPU
+   failures record a host marker at
+   `$XDG_STATE_HOME/keyframe/paddle-gpu-failure.json` (default
+   `~/.local/state/keyframe/paddle-gpu-failure.json`) and stay on CPU until the
+   driver/GPU changes or `keyframe setup-paddle --force` is run. If both GPU and
+   CPU worker setup fail, frame extraction is unavailable but
+   `--transcript-only` still works. macOS continues to use Apple Vision with no
+   Paddle or `uv` setup.
 
    The automatic backend uses pinned MLX-Whisper on Apple Silicon running macOS 14 or newer, `faster-whisper` (`float16`, CUDA) on Linux when `faster_whisper` is importable and a CUDA GPU is visible, and OpenAI Whisper elsewhere. Supported Macs resolve the exact pinned snapshot from the local cache before permitting a network download; unsupported platforms neither install MLX nor request its weights. Eligible automatic MLX or `faster-whisper` failures retry OpenAI Whisper in a fresh worker. Automatic diarization prefers MPS on Darwin ARM64, CUDA elsewhere when available, and CPU otherwise. Eligible automatic MPS compute failures retry once in a fresh CPU worker; explicit MPS and non-compute failures are strict. MPS workers disable PyTorch's implicit CPU fallback so retries cannot bypass scheduler admission or evidence. Speaker detection is attempted by default when `HF_TOKEN` exists; pyannote then adds segment-level labels to Whisper segments. To enable it, accept the pyannote model terms at `https://huggingface.co/pyannote/speaker-diarization-community-1`, create a Hugging Face token at `https://huggingface.co/settings/tokens`, and export it as `HF_TOKEN`. If `HF_TOKEN` is missing or pyannote access fails, Keyframe warns and keeps the unlabeled Whisper transcript. The two exact known harmless pyannote warnings are condensed; unrelated warnings stay visible, and malformed diarization rows cannot be published.
 
@@ -81,9 +90,9 @@ Extract key frames and/or a timestamped transcript from a video or audio file.
 
 ## Installation
 
-If `keyframe` is not found: `pipx install --python python3.12 git+ssh://git@github.com/charlesnpx/keyframe.git && keyframe install-skills` (or `uv tool install --python 3.12 git+ssh://git@github.com/charlesnpx/keyframe.git && keyframe install-skills`).
+If `keyframe` is not found: install via `mise-en-place` (`mise-en-place install keyframe`) or `uv tool` with managed Python 3.12 (`uv tool install --python 3.12 --python-preference only-managed git+ssh://git@github.com/charlesnpx/keyframe.git && keyframe install-skills`).
 
-If Linux Paddle setup fails, run `keyframe setup-paddle --force`; use
+If Linux Paddle worker setup fails, run `keyframe setup-paddle --force`; use
 `keyframe setup-paddle --json` for machine-readable diagnostics, or set
-`KEYFRAME_PADDLE_TIMEOUT` / `--timeout <seconds>` to control download timeouts
-(`0` disables the timeout).
+`KEYFRAME_PADDLE_TIMEOUT` / `--timeout <seconds>` (no overall download timeout
+by default; `0` disables timeouts).
