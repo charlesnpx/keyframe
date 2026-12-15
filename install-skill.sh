@@ -16,7 +16,7 @@ choose_python() {
     fi
     if "$candidate" - "$candidate" <<'PY' >/dev/null 2>&1
 import sys
-raise SystemExit(0 if (3, 11) <= sys.version_info < (3, 14) else 1)
+raise SystemExit(0 if sys.version_info >= (3, 11) else 1)
 PY
     then
       command -v "$candidate"
@@ -28,12 +28,16 @@ PY
 }
 
 PYTHON_BIN="$(choose_python || true)"
-if [[ -z "$PYTHON_BIN" ]]; then
-  cat >&2 <<'EOF'
-Error: keyframe requires Python >=3.11,<3.14.
-Install Python 3.12 or set PYTHON=/path/to/python3.12, then rerun install-skill.sh.
-EOF
-  exit 1
+if [[ -n "$PYTHON_BIN" ]]; then
+  exec "$PYTHON_BIN" "$SCRIPT_DIR/keyframe/cli.py" install-skills "$@"
 fi
 
-exec "$PYTHON_BIN" "$SCRIPT_DIR/keyframe/cli.py" install-skills "$@"
+if command -v uv >/dev/null 2>&1; then
+  exec uv run --no-project --python 3.12 --python-preference only-managed "$SCRIPT_DIR/keyframe/cli.py" install-skills "$@"
+fi
+
+cat >&2 <<'EOF'
+Error: keyframe requires Python >=3.11 (or uv on PATH).
+Install Python 3.11+, install uv, or set PYTHON=/path/to/python3, then rerun install-skill.sh.
+EOF
+exit 1
