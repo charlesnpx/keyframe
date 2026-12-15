@@ -19,6 +19,7 @@ Models in order of speed -> accuracy:
 from __future__ import annotations
 
 import argparse
+import gc
 import importlib.util
 import io
 import json
@@ -43,6 +44,10 @@ from keyframe.artifacts import atomic_write_json, atomic_write_text, reject_path
 PYANNOTE_MODEL = "pyannote/speaker-diarization-community-1"
 TRANSCRIPTION_BACKENDS = ("auto", "mlx", "faster-whisper", "whisper")
 DIARIZATION_DEVICES = ("auto", "cpu", "mps", "cuda")
+FASTER_WHISPER_BATCH_SIZES = (16, 8, 4)
+FASTER_WHISPER_BATCH_CHUNK_LENGTH_S = 15
+FASTER_WHISPER_BATCH_MAX_SILENCE_GAP_S = 1.0
+FASTER_WHISPER_BATCH_MIN_SILENCE_MS = 300
 MLX_MINIMUM_MACOS_MAJOR = 14
 MLX_MINIMUM_DARWIN_MAJOR = 23
 DIARIZATION_SOURCE_IGNORED_FIELDS = frozenset({"label", "segment"})
@@ -1397,16 +1402,119 @@ def _extract_with_mlx(
         ) from exc
 
 
-def _load_faster_whisper_model_class() -> Callable[..., Any]:
+def _load_faster_whisper_classes() -> tuple[Callable[..., Any], Callable[..., Any] | None]:
     try:
-        from faster_whisper import WhisperModel
+        import faster_whisper
     except (AttributeError, ImportError, OSError) as exc:
         raise FasterWhisperBackendError(
             "the faster-whisper runtime could not be imported"
         ) from exc
-    if not callable(WhisperModel):
+    whisper_model = getattr(faster_whisper, "WhisperModel", None)
+    if not callable(whisper_model):
         raise FasterWhisperBackendError("faster_whisper.WhisperModel is not callable")
-    return WhisperModel
+    batched_pipeline = getattr(faster_whisper, "BatchedInferencePipeline", None)
+    if batched_pipeline is not None and not callable(batched_pipeline):
+        batched_pipeline = None
+    return whisper_model, batched_pipeline
+
+
+def _build_faster_whisper_clip_timestamps(
+    audio: Any,
+    *,
+    sample_rate: int = 16000,
+    max_chunk_duration_s: float = FASTER_WHISPER_BATCH_CHUNK_LENGTH_S,
+    max_silence_gap_s: float = FASTER_WHISPER_BATCH_MAX_SILENCE_GAP_S,
+) -> list[dict[str, float]]:
+    if getattr(audio, "size", 0) == 0:
+        return []
+    from faster_whisper.vad import VadOptions, get_speech_timestamps
+
+    vad_options = VadOptions(
+        max_speech_duration_s=max_chunk_duration_s,
+        min_silence_duration_ms=FASTER_WHISPER_BATCH_MIN_SILENCE_MS,
+    )
+    speech_chunks = get_speech_timestamps(
+        audio,
+        vad_options,
+        sampling_rate=sample_rate,
+    )
+    padded_gap_limit_s = max(
+        0.0,
+        max_silence_gap_s - 2.0 * getattr(vad_options, "speech_pad_ms", 0) / 1000.0,
+    )
+    total_samples = len(audio)
+    max_samples = max(1, int(max_chunk_duration_s * sample_rate))
+    clips: list[dict[str, float]] = []
+    for chunk in speech_chunks:
+        start_sample = max(0, int(chunk["start"]))
+        end_sample = min(total_samples, int(chunk["end"]))
+        if end_sample <= start_sample:
+            continue
+        split_long = (end_sample - start_sample) > 30 * sample_rate
+        cursor = start_sample
+        while cursor < end_sample:
+            slice_end = min(end_sample, cursor + max_samples) if split_long else end_sample
+            start_s = cursor / sample_rate
+            end_s = slice_end / sample_rate
+            if int(end_s * sample_rate) > int(start_s * sample_rate):
+                if (
+                    clips
+                    and start_s - clips[-1]["end"] <= padded_gap_limit_s + 1e-9
+                    and end_s - clips[-1]["start"] <= max_chunk_duration_s + 1e-9
+                ):
+                    clips[-1]["end"] = end_s
+                else:
+                    clips.append({"start": start_s, "end": end_s})
+            cursor = slice_end
+    return clips
+
+
+def _materialize_faster_whisper_result(
+    transcribe_result: Any,
+    *,
+    batched: bool = False,
+) -> tuple[list[dict[str, Any]], Any]:
+    if (
+        not isinstance(transcribe_result, Sequence)
+        or isinstance(transcribe_result, (str, bytes))
+        or len(transcribe_result) != 2
+    ):
+        raise TypeError(
+            "faster-whisper transcription result must be a (segments, info) pair"
+        )
+    raw_segments_iter, info = transcribe_result
+    if not isinstance(raw_segments_iter, Iterable) or isinstance(
+        raw_segments_iter, (str, bytes, Mapping)
+    ):
+        raise TypeError("faster-whisper transcription result has no segment iterable")
+    raw_segments: list[dict[str, Any]] = []
+    for segment in raw_segments_iter:
+        start = segment.start
+        end = segment.end
+        text = segment.text
+        if batched:
+            start_sec = _finite_seconds(start)
+            end_sec = _finite_seconds(end)
+            valid_timestamps = (
+                start_sec is not None
+                and end_sec is not None
+                and start_sec >= 0
+                and end_sec >= start_sec
+            )
+            if valid_timestamps:
+                if not str(text).strip() or start_sec == end_sec:
+                    continue
+                if raw_segments:
+                    prev_start = _finite_seconds(raw_segments[-1]["start"])
+                    prev_end = _finite_seconds(raw_segments[-1]["end"])
+                    if (
+                        prev_start is not None
+                        and prev_end is not None
+                        and prev_start < start_sec < end_sec <= prev_end
+                    ):
+                        raw_segments[-1]["end"] = start_sec
+        raw_segments.append({"start": start, "end": end, "text": text})
+    return raw_segments, info
 
 
 def _load_audio_for_faster_whisper(video: Path, sample_rate: int = 16000) -> Any:
@@ -1462,7 +1570,7 @@ def _extract_with_faster_whisper(
         raise ValueError(f"unsupported faster-whisper model size: {model_name!r}")
 
     print("Importing faster-whisper runtime...")
-    whisper_model_cls = _load_faster_whisper_model_class()
+    whisper_model_cls, batched_pipeline_cls = _load_faster_whisper_classes()
 
     print("Loading faster-whisper model...")
     try:
@@ -1480,32 +1588,74 @@ def _extract_with_faster_whisper(
 
     print("Transcribing with faster-whisper (CUDA float16)...")
     try:
-        audio = _load_audio_for_faster_whisper(video)
-        transcribe_result = model.transcribe(
-            audio,
-            beam_size=5,
-            vad_filter=False,
-            word_timestamps=False,
-            condition_on_previous_text=True,
-        )
-        if (
-            not isinstance(transcribe_result, Sequence)
-            or isinstance(transcribe_result, (str, bytes))
-            or len(transcribe_result) != 2
-        ):
-            raise TypeError(
-                "faster-whisper transcription result must be a (segments, info) pair"
-            )
-        raw_segments_iter, info = transcribe_result
-        if not isinstance(raw_segments_iter, Iterable) or isinstance(
-            raw_segments_iter, (str, bytes, Mapping)
-        ):
-            raise TypeError("faster-whisper transcription result has no segment iterable")
+        from keyframe.stage_scheduler import is_cuda_oom_error
 
-        raw_segments = [
-            {"start": segment.start, "end": segment.end, "text": segment.text}
-            for segment in raw_segments_iter
-        ]
+        audio = _load_audio_for_faster_whisper(video)
+        raw_segments: list[dict[str, Any]] | None = None
+        info: Any = None
+        effective_batch_size = 1
+
+        if batched_pipeline_cls is not None:
+            clip_timestamps = _build_faster_whisper_clip_timestamps(audio)
+            if not clip_timestamps:
+                return TranscriptionResult(
+                    (),
+                    "unknown",
+                    {
+                        "device": "cuda",
+                        "compute_type": "float16",
+                        "batch_size": FASTER_WHISPER_BATCH_SIZES[0],
+                    },
+                )
+            pipeline = batched_pipeline_cls(model)
+            for batch_size in FASTER_WHISPER_BATCH_SIZES:
+                transcribe_result = None
+                oom_retry = False
+                try:
+                    transcribe_result = pipeline.transcribe(
+                        audio,
+                        batch_size=batch_size,
+                        beam_size=5,
+                        vad_filter=False,
+                        clip_timestamps=clip_timestamps,
+                        chunk_length=FASTER_WHISPER_BATCH_CHUNK_LENGTH_S,
+                        without_timestamps=True,
+                        word_timestamps=False,
+                    )
+                    raw_segments, info = _materialize_faster_whisper_result(
+                        transcribe_result,
+                        batched=True,
+                    )
+                    effective_batch_size = batch_size
+                    break
+                except TranscriptionCancelled:
+                    raise
+                except Exception as exc:
+                    if not is_cuda_oom_error(exc):
+                        raise
+                    oom_retry = True
+                finally:
+                    transcribe_result = None
+                if oom_retry:
+                    gc.collect()
+                    print(
+                        f"faster-whisper CUDA OOM at batch_size={batch_size}; "
+                        "retrying with a smaller batch...",
+                        file=sys.stderr,
+                        flush=True,
+                    )
+
+        if raw_segments is None:
+            transcribe_result = model.transcribe(
+                audio,
+                beam_size=5,
+                vad_filter=False,
+                word_timestamps=False,
+                condition_on_previous_text=True,
+            )
+            raw_segments, info = _materialize_faster_whisper_result(transcribe_result)
+            effective_batch_size = 1
+
         try:
             segments = _normalize_inference_segments(
                 raw_segments,
@@ -1524,6 +1674,7 @@ def _extract_with_faster_whisper(
             {
                 "device": "cuda",
                 "compute_type": "float16",
+                "batch_size": effective_batch_size,
             },
         )
     except TranscriptionCancelled:
