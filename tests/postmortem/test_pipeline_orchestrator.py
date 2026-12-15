@@ -198,7 +198,7 @@ def test_cli_transcript_manifest_rewrite_materializes_candidate_records(tmp_path
     monkeypatch.setattr(cli, "_preflight_transcript", lambda _args: object())
     _stub_cli_preflight(monkeypatch, audio=True)
 
-    def fake_full_pipeline(video_path, output, args, _preflight, supervisor):
+    def fake_full_pipeline(video_path, output, args, _preflight, supervisor, **_kwargs):
         generation = cli._run_frame_generation(
             video_path,
             output,

@@ -254,33 +254,32 @@ def _clone_args_for_video(
     args: argparse.Namespace,
     *,
     video_timing: Any = None,
-    paddle_runtime: Any = None,
-    ocr_device: str | None = None,
-    frame_device: str | None = None,
 ) -> argparse.Namespace:
     copied = argparse.Namespace(**vars(args))
     setattr(copied, "_video_timing", video_timing)
-    if paddle_runtime is not None:
-        setattr(copied, "_paddle_runtime", paddle_runtime)
-    if ocr_device is not None:
-        setattr(copied, "_ocr_device", ocr_device)
-    if frame_device is not None:
-        setattr(copied, "_frame_device", frame_device)
     return copied
 
 
 def _is_tainted_gpu_error(exc: BaseException) -> bool:
+    from keyframe.paddle_ocr_client import PaddleOCRRuntimeError
     from keyframe.stage_scheduler import is_cuda_oom_error
 
-    if is_cuda_oom_error(exc):
-        return True
     seen: set[int] = set()
     current: BaseException | None = exc
     while current is not None and id(current) not in seen:
         seen.add(id(current))
-        name = type(current).__name__
-        if name == "PaddleOCRRuntimeError":
-            return True
+        if isinstance(current, PaddleOCRRuntimeError) or any(
+            cls.__name__ == "PaddleOCRRuntimeError" for cls in type(current).__mro__
+        ):
+            return False
+        current = current.__cause__ or current.__context__
+
+    if is_cuda_oom_error(exc):
+        return True
+    seen.clear()
+    current = exc
+    while current is not None and id(current) not in seen:
+        seen.add(id(current))
         message = str(current).lower()
         if any(
             marker in message
@@ -563,9 +562,6 @@ def run_batch(
                             prefetch_args = _clone_args_for_video(
                                 args,
                                 video_timing=media.selected_video_timing,
-                                paddle_runtime=paddle_runtime,
-                                ocr_device=ocr_device,
-                                frame_device=frame_device,
                             )
                             checkpoint_ready = cli._has_matching_sampling_checkpoint(
                                 predicted_out_dir,
@@ -693,9 +689,6 @@ def run_batch(
                     video_args = _clone_args_for_video(
                         args,
                         video_timing=media.selected_video_timing,
-                        paddle_runtime=paddle_runtime,
-                        ocr_device=ocr_device,
-                        frame_device=frame_device,
                     )
                     if (
                         mode.do_transcript
@@ -733,6 +726,8 @@ def run_batch(
                                 video_args,
                                 transcript_preflight,
                                 session,
+                                paddle_runtime=paddle_runtime,
+                                ocr_device=ocr_device,
                                 predecoded=active_item.decoded,
                                 preloader=active_preloader,
                             )
@@ -751,6 +746,8 @@ def run_batch(
                                 video_args,
                                 session,
                                 frame_device=frame_device,
+                                ocr_device=ocr_device,
+                                paddle_runtime=paddle_runtime,
                                 predecoded=active_item.decoded,
                                 preloader=active_preloader,
                             )

@@ -676,6 +676,51 @@ def test_dangling_worker_python_propagates_file_not_found_without_fallback(
         assert not client.is_alive
 
 
+def test_dangling_worker_python_reprovision_single_retry_and_second_oserror(
+    tmp_path: Path,
+    fake_worker: Path,
+) -> None:
+    dangling_py = tmp_path / "dangling-python"
+    dangling_py.symlink_to(tmp_path / "does-not-exist-python")
+    still_dangling_py = tmp_path / "still-dangling-python"
+    still_dangling_py.symlink_to(tmp_path / "still-does-not-exist")
+    repaired_py = _make_venv_python_wrapper(tmp_path, "repaired-py", "repaired")
+
+    reprovision_devices: list[str] = []
+    fallback_events: list[tuple[str, str]] = []
+
+    with PaddleOCRClient(
+        dangling_py,
+        device="gpu:0",
+        worker_script=fake_worker,
+        reprovision_worker=lambda dev: (reprovision_devices.append(dev), repaired_py)[1],
+        on_gpu_fallback=lambda phase, reason: fallback_events.append((phase, reason)),
+        env=_worker_env({"compiled_with_cuda": True}),
+    ) as client:
+        result = client.predict(_sample_rgb(20, 10))
+        assert result == [{"text": "repaired:gpu:0:20x10", "score": 0.95}]
+        assert reprovision_devices == ["gpu:0"]
+        assert client.worker_python == str(repaired_py)
+        assert client.device == "gpu:0"
+        assert fallback_events == []
+
+    reprovision_devices.clear()
+    with PaddleOCRClient(
+        dangling_py,
+        device="gpu:0",
+        worker_script=fake_worker,
+        reprovision_worker=lambda dev: (reprovision_devices.append(dev), still_dangling_py)[1],
+        on_gpu_fallback=lambda phase, reason: fallback_events.append((phase, reason)),
+        env=_worker_env({"compiled_with_cuda": True}),
+    ) as client:
+        with pytest.raises(FileNotFoundError):
+            client.verify()
+        assert reprovision_devices == ["gpu:0"]
+        assert fallback_events == []
+        assert client.device == "gpu:0"
+        assert not client.is_alive
+
+
 # ── Partition 8: timeout=0 disables deadlines ──
 
 

@@ -544,7 +544,6 @@ def test_cli_full_pipeline_skips_redundant_cpu_decode_when_checkpoint_exists(
         pass1_clusters=4,
         similarity_threshold=0.85,
         stage_concurrency="auto",
-        _ocr_device="cpu",
     )
     cfg = cli._frame_config(args, device="cpu")
     sampling, features = _make_synthetic_pass1_outputs()

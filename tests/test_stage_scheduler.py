@@ -1479,22 +1479,62 @@ def test_gpu_scheduler_acquire_lease_respects_exclusive_waiter_registered_during
     assert order == ["exclusive-acquired", "clip-acquired"]
 
 
-def test_managed_paddle_ocr_coscheduled_oom_propagates_without_persisting_failure(tmp_path):
+def test_paddle_ocr_client_coscheduled_oom_propagates_without_persisting_failure(tmp_path):
+    import sys
     import threading
-    from keyframe.frames import ManagedPaddleOCR
-    from keyframe.paddle_runtime import PaddleRuntimeSelection, load_paddle_runtime_state
+    import numpy as np
+    from keyframe.paddle_ocr_client import PaddleOCRClient, PaddleOCRCudaOOMError
+    from keyframe.paddle_runtime import gpu_failure_marker_path
 
-    state_path = tmp_path / "paddle-runtime.json"
-    selection = PaddleRuntimeSelection(
-        schema_version=1,
-        status="gpu",
-        distribution="paddlepaddle-gpu",
-        version="3.3.1",
-        ocr_device="gpu:0",
-        cuda_flavor="cu126",
-        reason="ready",
-        state_path=state_path,
+    assert scheduler_module.is_cuda_oom_error(PaddleOCRCudaOOMError("oom")) is True
+
+    oom_flag = tmp_path / "fail_gpu_oom.flag"
+    oom_flag.write_text("1", encoding="utf-8")
+    worker_script = tmp_path / "fake_oom_worker.py"
+    worker_script.write_text(
+        "import argparse, json, os, pathlib, socket, struct\n"
+        "def send(sock, hdr, payload=b''):\n"
+        "    hdr = dict(hdr, payload_len=len(payload))\n"
+        "    raw = json.dumps(hdr).encode('utf-8')\n"
+        "    sock.sendall(struct.pack('!I', len(raw)) + raw + payload)\n"
+        "def recv_exact(sock, n):\n"
+        "    buf = bytearray()\n"
+        "    while len(buf) < n:\n"
+        "        chunk = sock.recv(n - len(buf))\n"
+        "        if not chunk:\n"
+        "            raise EOFError()\n"
+        "        buf.extend(chunk)\n"
+        "    return bytes(buf)\n"
+        "def recv(sock):\n"
+        "    hlen = struct.unpack('!I', recv_exact(sock, 4))[0]\n"
+        "    hdr = json.loads(recv_exact(sock, hlen).decode('utf-8'))\n"
+        "    return hdr, recv_exact(sock, hdr.get('payload_len', 0))\n"
+        "p = argparse.ArgumentParser()\n"
+        "p.add_argument('--device', required=True)\n"
+        "p.add_argument('--fd', type=int, required=True)\n"
+        "args = p.parse_args()\n"
+        "sock = socket.socket(fileno=args.fd)\n"
+        "send(sock, {'op': 'hello', 'protocol_version': 1, 'device': args.device, 'compiled_with_cuda': True, 'paddle_version': '3.3.1', 'paddleocr_version': '3.8.0', 'pid': os.getpid()})\n"
+        f"flag = pathlib.Path({str(oom_flag)!r})\n"
+        "while True:\n"
+        "    try:\n"
+        "        hdr, _payload = recv(sock)\n"
+        "    except EOFError:\n"
+        "        break\n"
+        "    op = hdr.get('op')\n"
+        "    if op == 'shutdown':\n"
+        "        send(sock, {'op': 'shutdown', 'id': hdr.get('id')})\n"
+        "        break\n"
+        "    if op == 'predict':\n"
+        "        if args.device.startswith('gpu:') and flag.exists():\n"
+        "            send(sock, {'op': 'error', 'id': hdr.get('id'), 'phase': 'predict', 'code': 'cuda_oom', 'message': 'Out of memory error on GPU', 'effective_device': args.device})\n"
+        "        else:\n"
+        "            body = json.dumps([{'text': 'ok', 'score': 0.99}]).encode('utf-8')\n"
+        "            send(sock, {'op': 'result', 'id': hdr.get('id')}, body)\n",
+        encoding="utf-8",
     )
+
+    state_env = {"XDG_STATE_HOME": str(tmp_path / "state")}
     resources = RuntimeResources(
         16,
         64 * GIB,
@@ -1511,69 +1551,57 @@ def test_managed_paddle_ocr_coscheduled_oom_propagates_without_persisting_failur
     whisper_lease = gpu_scheduler.acquire_lease(whisper)
     oom_seen = threading.Event()
     calls = []
+    fallback_callbacks = []
+    sample_img = np.zeros((16, 16, 3), dtype=np.uint8)
 
     def release_whisper():
         assert oom_seen.wait(timeout=5.0)
+        oom_flag.unlink(missing_ok=True)
         gpu_scheduler.release_lease(whisper_lease)
 
     releaser = threading.Thread(target=release_whisper, daemon=True)
     releaser.start()
 
-    class _Engine:
-        def __init__(self, fail_oom):
-            self.fail_oom = fail_oom
-
-        def predict(self, _img):
-            if self.fail_oom:
-                oom_seen.set()
-                raise RuntimeError("CUDA out of memory in PaddleOCR")
-            return [{"rec_texts": ["ok"], "rec_scores": [0.99]}]
-
     def run_ocr(lease):
         coscheduled = lease.coscheduled_at_launch
         calls.append(("attempt", coscheduled, lease.exclusive))
-        managed = ManagedPaddleOCR(
-            "gpu:0",
-            selection,
-            constructor=lambda dev: _Engine(fail_oom=coscheduled and dev == "gpu:0"),
+        with PaddleOCRClient(
+            worker_python=sys.executable,
+            device="gpu:0",
+            worker_script=worker_script,
             propagate_cuda_oom=coscheduled,
-        )
-        return managed.predict(object()), managed.device
+            on_gpu_fallback=lambda phase, reason: fallback_callbacks.append((phase, reason)),
+        ) as client:
+            try:
+                return client.predict(sample_img), client.device
+            except PaddleOCRCudaOOMError:
+                oom_seen.set()
+                raise
 
     output, final_device = gpu_scheduler.run_phase(ocr_demand, run_ocr)
     releaser.join(timeout=5.0)
 
-    assert output == [{"rec_texts": ["ok"], "rec_scores": [0.99]}]
+    assert output == [{"text": "ok", "score": 0.99}]
     assert final_device == "gpu:0"
     assert calls == [("attempt", True, False), ("attempt", False, True)]
     assert gpu_scheduler.gpu_oom_serial_retry is True
-    assert not state_path.exists()
+    assert fallback_callbacks == []
+    assert not gpu_failure_marker_path(state_env).exists()
 
-    # Co-scheduled init CUDA OOM also propagates without writing paddle-runtime.json.
-    with pytest.raises(RuntimeError, match="CUDA out of memory"):
-        ManagedPaddleOCR(
-            "gpu:0",
-            selection,
-            constructor=lambda _dev: (_ for _ in ()).throw(
-                RuntimeError("CUDA out of memory during Paddle init")
-            ),
-            propagate_cuda_oom=True,
-        )
-    assert not state_path.exists()
-
-    # Solo/exclusive CUDA OOM still falls back to CPU and persists gpu_failure.
-    solo_managed = ManagedPaddleOCR(
-        "gpu:0",
-        selection,
-        constructor=lambda dev: _Engine(fail_oom=(dev == "gpu:0")),
+    # Solo/exclusive CUDA OOM (propagate_cuda_oom=False) falls back to CPU without
+    # recording a persistent gpu-failure marker.
+    oom_flag.write_text("1", encoding="utf-8")
+    with PaddleOCRClient(
+        worker_python=sys.executable,
+        device="gpu:0",
+        worker_script=worker_script,
         propagate_cuda_oom=False,
-    )
-    assert solo_managed.predict(object()) == [{"rec_texts": ["ok"], "rec_scores": [0.99]}]
-    assert solo_managed.device == "cpu"
-    recorded = load_paddle_runtime_state(state_path)
-    assert recorded is not None
-    assert recorded.status == "cpu"
-    assert "CUDA out of memory" in (recorded.gpu_failure or "")
+        on_gpu_fallback=lambda phase, reason: fallback_callbacks.append((phase, reason)),
+    ) as solo_client:
+        assert solo_client.predict(sample_img) == [{"text": "ok", "score": 0.99}]
+        assert solo_client.device == "cpu"
+    assert fallback_callbacks == []
+    assert not gpu_failure_marker_path(state_env).exists()
 
 
 def test_gpu_vram_probe_supports_uuid_cuda_visible_devices(monkeypatch):

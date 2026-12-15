@@ -1597,7 +1597,7 @@ def test_full_cli_reports_partial_frame_output_with_nonzero_status(
     _stub_cli_media_preflight(monkeypatch, audio=True, video=True)
     monkeypatch.setattr(cli, "_preflight_transcript", lambda _args: _preflight())
 
-    def fail_full_pipeline(*_args):
+    def fail_full_pipeline(*_args, **_kwargs):
         raise FullPipelineFrameError("partial output: injected frame failure")
 
     monkeypatch.setattr(cli, "_run_full_pipeline", fail_full_pipeline)
@@ -2035,10 +2035,11 @@ def test_cli_full_pipeline_wires_stage3_decode_overlap_and_gpu_scheduler(
         pass1_clusters=8,
         similarity_threshold=0.85,
         stage_concurrency="auto",
-        _ocr_device="cpu",
     )
 
-    result = cli._run_full_pipeline(video, output, args, preflight, supervisor)
+    result = cli._run_full_pipeline(
+        video, output, args, preflight, supervisor, ocr_device="cpu"
+    )
 
     assert result.critical_path == "max(T, F_cpu) + F_gpu + M + E"
     assert captured["decode_video"] == video
@@ -2361,18 +2362,24 @@ def test_cli_full_pipeline_verifies_ocr_before_decode_and_aborts_on_failure(
         decode_called = True
         raise AssertionError("Pass 1 decode must not start when OCR fails")
 
-    class _BrokenEngine:
-        device = "cpu"
-        runtime_selection = None
+    from keyframe.paddle_runtime import PADDLE_VERSION, PADDLEOCR_VERSION, PaddleWorkerSelection
 
-        def predict(self, _image):
+    class _BrokenClient:
+        device = "cpu"
+        worker_python = "/fake/bin/python"
+        is_alive = True
+
+        def verify(self):
             raise frames_mod.PaddleOCRRuntimeError("broken oneDNN in full pipeline")
+
+        def close(self):
+            self.is_alive = False
 
     monkeypatch.setattr(frames_mod, "_is_macos", lambda: False)
     monkeypatch.setattr(
-        frames_mod,
-        "_load_ocr_engine",
-        lambda *_a, **_kw: _BrokenEngine(),
+        frames_mod.ModelPreloader,
+        "_create_ocr_client",
+        lambda *_a, **_kw: _BrokenClient(),
     )
     monkeypatch.setattr(
         full_pipeline,
@@ -2388,13 +2395,20 @@ def test_cli_full_pipeline_verifies_ocr_before_decode_and_aborts_on_failure(
         diarization_device=None,
         speaker_detection=False,
     )
+    paddle_selection = PaddleWorkerSelection(
+        status="cpu",
+        distribution="paddlepaddle",
+        version=PADDLE_VERSION,
+        paddleocr_version=PADDLEOCR_VERSION,
+        ocr_device="cpu",
+        worker_python="/fake/bin/python",
+        venv_dir="/fake",
+    )
     args = SimpleNamespace(
         sample_interval=0.5,
         pass1_clusters=8,
         similarity_threshold=0.85,
         stage_concurrency="auto",
-        _ocr_device="cpu",
-        _paddle_runtime=SimpleNamespace(status="cpu", ocr_device="cpu"),
     )
     video = tmp_path / "recording.mp4"
     out_dir = tmp_path / "out"
@@ -2426,6 +2440,75 @@ def test_cli_full_pipeline_verifies_ocr_before_decode_and_aborts_on_failure(
         )
 
     with pytest.raises(frames_mod.PaddleOCRRuntimeError, match="broken oneDNN in full pipeline"):
-        cli._run_full_pipeline(video, out_dir, args, preflight, object())
+        cli._run_full_pipeline(
+            video,
+            out_dir,
+            args,
+            preflight,
+            object(),
+            paddle_runtime=paddle_selection,
+            ocr_device="cpu",
+        )
     assert orchestrator_called is False
     assert decode_called is False
+
+
+def test_full_pipeline_warm_preloader_verifies_and_forwards_gpu_ocr_device(
+    tmp_path, monkeypatch
+):
+    from keyframe import cli, full_pipeline
+
+    observed: dict[str, object] = {}
+
+    class _WarmPreloader:
+        ocr_device = "gpu:0"
+        paddle_runtime = None
+
+        def __init__(self):
+            self.verify_calls = 0
+            self.shutdown_calls = 0
+
+        def verify_ocr_ready(self):
+            self.verify_calls += 1
+            return True
+
+        def shutdown(self):
+            self.shutdown_calls += 1
+
+    def fake_run_supervised(video, out_dir, preflight, **kwargs):
+        del video, out_dir, preflight
+        observed.update(kwargs)
+        return SimpleNamespace(frames=SimpleNamespace(final_frame_count=0))
+
+    monkeypatch.setattr(
+        full_pipeline,
+        "run_supervised_full_pipeline",
+        fake_run_supervised,
+    )
+    preflight = _preflight(
+        runtime=LINUX,
+        backend="faster-whisper",
+        transcription_device="cuda",
+        diarization_device=None,
+        speaker_detection=False,
+    )
+    args = SimpleNamespace(
+        sample_interval=0.5,
+        pass1_clusters=8,
+        similarity_threshold=0.85,
+        stage_concurrency="auto",
+    )
+    warm = _WarmPreloader()
+
+    cli._run_full_pipeline(
+        tmp_path / "video.mp4",
+        tmp_path / "out",
+        args,
+        preflight,
+        object(),
+        preloader=warm,
+    )
+
+    assert warm.verify_calls == 1
+    assert warm.shutdown_calls == 0
+    assert observed["ocr_device"] == "gpu:0"
