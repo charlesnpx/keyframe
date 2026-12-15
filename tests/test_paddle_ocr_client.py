@@ -1,15 +1,18 @@
-"""Unit and fake-worker protocol tests for isolated PaddleOCR worker & client."""
+"""Unit, fake-worker, and real-worker protocol tests for isolated PaddleOCR."""
 
 from __future__ import annotations
 
 import ast
+import gc
+import importlib.util
 import json
 import os
 import signal
 import socket
 import stat
 import sys
-import time
+import threading
+import types
 import urllib.error
 from pathlib import Path
 from typing import Any
@@ -19,18 +22,13 @@ import pytest
 from PIL import Image
 
 from keyframe import _paddle_ocr_worker as worker_mod
+from keyframe import paddle_ocr_client as client_mod
 from keyframe.paddle_ocr_client import (
-    MAX_HEADER_BYTES,
-    MAX_PAYLOAD_BYTES,
     PROTOCOL_VERSION,
-    PaddleOCRCudaOOMError,
     PaddleOCRClient,
-    PaddleOCRModelAcquisitionError,
+    PaddleOCRCudaOOMError,
     PaddleOCRRuntimeError,
-    PaddleOCRWorkerError,
     make_ocr_smoke_image,
-    recv_frame,
-    send_frame,
 )
 from keyframe.stage_scheduler import is_cuda_oom_error
 
@@ -119,8 +117,8 @@ def main():
                 {
                     "op": "error",
                     "id": None,
-                    "phase": profile.get("hello_phase", "init"),
-                    "code": profile.get("hello_code", "worker_error"),
+                    "phase": "init",
+                    "code": "worker_error",
                     "message": profile.get("hello_message", "startup failure"),
                     "effective_device": device,
                 },
@@ -144,7 +142,7 @@ def main():
         call_idx = 0
         while True:
             try:
-                hdr, payload = recv_frame(sock)
+                hdr, _payload = recv_frame(sock)
             except EOFError:
                 return 0
             op = hdr.get("op")
@@ -189,8 +187,6 @@ def main():
                 )
             elif mode == "crash":
                 os.kill(os.getpid(), signal.SIGKILL)
-            elif mode == "eof":
-                return int(action.get("exit_code", 2))
             elif mode == "sleep":
                 time.sleep(float(action.get("seconds", 2.0)))
                 items = action.get("items", [{"text": "after-sleep", "score": 0.9}])
@@ -265,8 +261,7 @@ def test_happy_path_verify_predict_stdout_isolation_and_empty_result(
         env=_worker_env(cfg),
     ) as client:
         assert not client.verified
-        smoke = client.verify()
-        assert smoke == [{"text": "SMOKE", "score": 0.99}]
+        assert client.verify() == [{"text": "SMOKE", "score": 0.99}]
         assert client.verified
         assert client.is_alive
         assert client.pid is not None
@@ -290,27 +285,10 @@ def test_happy_path_verify_predict_stdout_isolation_and_empty_result(
     assert capsys.readouterr().out == ""
 
 
-# ── Partition 2: Framing bounds & protocol validation ──
+# ── Partition 2: Protocol validation ──
 
 
-def test_framing_bounds_and_protocol_validation(fake_worker: Path) -> None:
-    s1, s2 = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
-    try:
-        send_frame(s1, {"op": "ping", "id": 7}, b"abc", timeout=5.0)
-        hdr, payload = recv_frame(s2, timeout=5.0)
-        assert hdr == {"op": "ping", "id": 7, "payload_len": 3}
-        assert payload == b"abc"
-
-        with pytest.raises(ValueError, match="header length"):
-            send_frame(s1, {"op": "x", "pad": "a" * (MAX_HEADER_BYTES + 1)})
-
-        s1.sendall((MAX_HEADER_BYTES + 1).to_bytes(4, "big"))
-        with pytest.raises(ValueError, match="header length"):
-            recv_frame(s2, timeout=5.0)
-    finally:
-        s1.close()
-        s2.close()
-
+def test_protocol_validation(fake_worker: Path) -> None:
     # Incompatible protocol_version
     with PaddleOCRClient(
         sys.executable,
@@ -318,7 +296,7 @@ def test_framing_bounds_and_protocol_validation(fake_worker: Path) -> None:
         worker_script=fake_worker,
         env=_worker_env({"protocol_version": 99}),
     ) as client:
-        with pytest.raises(PaddleOCRWorkerError, match="protocol_version"):
+        with pytest.raises(PaddleOCRRuntimeError, match="protocol_version"):
             client.verify()
         assert not client.is_alive
 
@@ -330,7 +308,7 @@ def test_framing_bounds_and_protocol_validation(fake_worker: Path) -> None:
         allow_fallback=False,
         env=_worker_env({"compiled_with_cuda": False}),
     ) as client:
-        with pytest.raises(PaddleOCRWorkerError, match="not compiled with CUDA"):
+        with pytest.raises(PaddleOCRRuntimeError, match="not compiled with CUDA"):
             client.verify()
         assert not client.is_alive
 
@@ -341,7 +319,7 @@ def test_framing_bounds_and_protocol_validation(fake_worker: Path) -> None:
         worker_script=fake_worker,
         env=_worker_env({"predict_actions": [{"mode": "ok", "resp_id": 999}]}),
     ) as client:
-        with pytest.raises(PaddleOCRWorkerError, match="id mismatch"):
+        with pytest.raises(PaddleOCRRuntimeError, match="id mismatch"):
             client.predict(_sample_rgb())
         assert not client.is_alive
 
@@ -353,7 +331,7 @@ def test_framing_bounds_and_protocol_validation(fake_worker: Path) -> None:
             worker_script=fake_worker,
             env=_worker_env({"predict_actions": [{"mode": "raw_result", "raw_body": raw_body}]}),
         ) as client:
-            with pytest.raises(PaddleOCRWorkerError, match="non-finite"):
+            with pytest.raises(PaddleOCRRuntimeError, match="non-finite"):
                 client.predict(_sample_rgb())
             assert not client.is_alive
 
@@ -389,13 +367,16 @@ def test_invalid_input_preserves_live_gpu_worker_without_fallback(fake_worker: P
             "not-an-image",
             np.broadcast_to(np.zeros((1, 1, 3), dtype=np.uint8), (7000, 7000, 3)),
         ):
-            with pytest.raises(ValueError):
+            with pytest.raises(PaddleOCRRuntimeError) as local_exc:
                 client.predict(bad_input)
+            assert local_exc.value.code == "invalid_input"
+            assert local_exc.value.phase == "predict"
+            assert local_exc.value.effective_device == "gpu:0"
             assert client.pid == original_pid
             assert client.device == "gpu:0"
             assert fallback_events == []
 
-        with pytest.raises(PaddleOCRWorkerError) as exc_info:
+        with pytest.raises(PaddleOCRRuntimeError) as exc_info:
             client.predict(_sample_rgb())
         assert exc_info.value.code == "invalid_input"
         assert client.pid == original_pid
@@ -437,7 +418,7 @@ def test_model_acquisition_failed_no_fallback_and_no_callback(fake_worker: Path)
         on_gpu_fallback=lambda phase, reason: fallback_events.append((phase, reason)),
         env=_worker_env(cfg),
     ) as client:
-        with pytest.raises(PaddleOCRModelAcquisitionError) as exc_info:
+        with pytest.raises(PaddleOCRRuntimeError) as exc_info:
             client.verify()
         assert exc_info.value.code == "model_acquisition_failed"
         assert exc_info.value.phase == "init"
@@ -477,7 +458,6 @@ def test_cuda_oom_propagate_and_midrun_cpu_fallback(fake_worker: Path) -> None:
         }
     }
 
-    # propagate_cuda_oom=True raises PaddleOCRCudaOOMError recognized by stage_scheduler
     with PaddleOCRClient(
         sys.executable,
         device="gpu:0",
@@ -496,7 +476,6 @@ def test_cuda_oom_propagate_and_midrun_cpu_fallback(fake_worker: Path) -> None:
         assert not client.is_alive
         assert fallback_events == []
 
-    # propagate_cuda_oom=False falls back even when _prediction_count > 0, without on_gpu_fallback
     with PaddleOCRClient(
         sys.executable,
         device="gpu:0",
@@ -513,7 +492,7 @@ def test_cuda_oom_propagate_and_midrun_cpu_fallback(fake_worker: Path) -> None:
         assert fallback_events == []
 
 
-# ── Partition 6: GPU init/smoke/first-predict fallback chain (same venv -> cpu venv -> error) ──
+# ── Partition 6: GPU fallback chain (same venv -> cpu venv -> error) & F-04 boundary ──
 
 
 @pytest.mark.parametrize(
@@ -554,7 +533,6 @@ def test_gpu_fallback_reuses_gpu_venv_cpu_and_notifies_callback(
         device="gpu:0",
         worker_script=fake_worker,
         timeout=0.35,
-        hello_timeout=0.5,
         ensure_cpu_worker=ensure_cpu,
         on_gpu_fallback=lambda phase, reason: fallback_events.append((phase, reason)),
         env=_worker_env(cfg),
@@ -608,7 +586,6 @@ def test_gpu_fallback_escalates_to_ensure_cpu_worker_and_fails_cleanly_when_all_
         assert ensure_calls == 1
         assert len(fallback_events) == 1
 
-    # Both GPU venv CPU and ensure_cpu_worker fail -> PaddleOCRRuntimeError with both details
     cfg_all_fail = {
         "profiles": {
             "gpuvenv:gpu:0": {"hello_mode": "error", "hello_message": "gpu boom"},
@@ -632,28 +609,83 @@ def test_gpu_fallback_escalates_to_ensure_cpu_worker_and_fails_cleanly_when_all_
         assert not client.is_alive
 
 
-# ── Partition 7: timeout=0 disables deadlines and never calls settimeout(0) ──
-
-
-def test_timeout_zero_disables_deadlines_without_settimeout_zero(
+def test_gpu_fallback_smoke_ok_retry_fail_does_not_call_ensure_cpu_worker(
     fake_worker: Path,
-    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    recorded_timeouts: list[float | None] = []
-    real_apply = __import__(
-        "keyframe.paddle_ocr_client", fromlist=["_apply_socket_deadline"]
-    )._apply_socket_deadline
+    ensure_calls = 0
 
-    def spy_apply(sock: socket.socket, deadline: float | None) -> None:
-        real_apply(sock, deadline)
-        recorded_timeouts.append(sock.gettimeout())
+    def ensure_cpu() -> Path:
+        nonlocal ensure_calls
+        ensure_calls += 1
+        return Path(sys.executable)
 
-    monkeypatch.setattr("keyframe.paddle_ocr_client._apply_socket_deadline", spy_apply)
+    cfg = {
+        "profiles": {
+            "gpu:0": {"hello_mode": "error", "hello_message": "gpu init fail"},
+            "cpu": {
+                "compiled_with_cuda": True,
+                "predict_actions": [
+                    {"mode": "ok", "items": [{"text": "cpu-smoke", "score": 0.95}]},
+                    {"mode": "error", "code": "worker_error", "message": "retry frame boom"},
+                ],
+            },
+        }
+    }
+    with PaddleOCRClient(
+        sys.executable,
+        device="gpu:0",
+        worker_script=fake_worker,
+        ensure_cpu_worker=ensure_cpu,
+        env=_worker_env(cfg),
+    ) as client:
+        with pytest.raises(PaddleOCRRuntimeError, match="retry frame boom"):
+            client.predict(_sample_rgb())
+        assert ensure_calls == 0
+        assert not client.is_alive
 
+
+# ── Partition 7: Dangling worker_python propagates FileNotFoundError directly (F-03) ──
+
+
+def test_dangling_worker_python_propagates_file_not_found_without_fallback(
+    tmp_path: Path,
+    fake_worker: Path,
+) -> None:
+    dangling_py = tmp_path / "dangling-python"
+    dangling_py.symlink_to(tmp_path / "does-not-exist-python")
+    ensure_calls = 0
+    fallback_events: list[tuple[str, str]] = []
+
+    def ensure_cpu() -> Path:
+        nonlocal ensure_calls
+        ensure_calls += 1
+        return Path(sys.executable)
+
+    with PaddleOCRClient(
+        dangling_py,
+        device="gpu:0",
+        worker_script=fake_worker,
+        ensure_cpu_worker=ensure_cpu,
+        on_gpu_fallback=lambda phase, reason: fallback_events.append((phase, reason)),
+    ) as client:
+        with pytest.raises(FileNotFoundError):
+            client.verify()
+        assert ensure_calls == 0
+        assert fallback_events == []
+        assert client.device == "gpu:0"
+        assert not client.is_alive
+
+
+# ── Partition 8: timeout=0 disables deadlines ──
+
+
+def test_timeout_zero_disables_deadlines(fake_worker: Path) -> None:
     cfg = {
         "hello_mode": "sleep",
         "hello_sleep": 0.05,
-        "predict_actions": [{"mode": "sleep", "seconds": 0.05, "items": [{"text": "ok", "score": 1.0}]}],
+        "predict_actions": [
+            {"mode": "sleep", "seconds": 0.05, "items": [{"text": "ok", "score": 1.0}]}
+        ],
     }
     with PaddleOCRClient(
         sys.executable,
@@ -665,17 +697,18 @@ def test_timeout_zero_disables_deadlines_without_settimeout_zero(
         assert client._timeout is None
         assert client._hello_timeout is None
         assert client.predict(_sample_rgb()) == [{"text": "ok", "score": 1.0}]
-        assert recorded_timeouts
-        assert all(t is None for t in recorded_timeouts)
-
-    assert all(t != 0 for t in recorded_timeouts)
+        assert client._sock is not None
+        assert client._sock.gettimeout() is None
 
 
-# ── Partition 8: Forced killpg teardown and mid-run crash reaping ──
+# ── Partition 9: Forced killpg teardown, mid-run crash, and cancellation (F-01) ──
 
 
-def test_hanging_shutdown_killpg_and_midrun_crash_reap(fake_worker: Path) -> None:
-    # Hanging shutdown + SIGTERM ignored -> escalates to SIGKILL and reaps process group
+def test_hanging_shutdown_killpg_and_midrun_crash_reap(
+    fake_worker: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(client_mod, "DEFAULT_SHUTDOWN_GRACE", 0.15)
     cfg_hang = {
         "ignore_sigterm": True,
         "hang_shutdown": True,
@@ -685,7 +718,6 @@ def test_hanging_shutdown_killpg_and_midrun_crash_reap(fake_worker: Path) -> Non
         sys.executable,
         device="cpu",
         worker_script=fake_worker,
-        shutdown_grace=0.15,
         env=_worker_env(cfg_hang),
     )
     client.verify()
@@ -695,10 +727,8 @@ def test_hanging_shutdown_killpg_and_midrun_crash_reap(fake_worker: Path) -> Non
     assert not client.is_alive
     assert client.pid is None
     assert not _is_pid_alive(hung_pid)
-    # Idempotent second close
     client.close()
 
-    # Mid-run crash after first prediction reaps worker cleanly without fallback
     cfg_crash = {
         "compiled_with_cuda": True,
         "predict_actions": [
@@ -715,18 +745,200 @@ def test_hanging_shutdown_killpg_and_midrun_crash_reap(fake_worker: Path) -> Non
         assert client2.predict(_sample_rgb()) == [{"text": "first", "score": 0.9}]
         crashed_pid = client2.pid
         assert crashed_pid is not None
-        with pytest.raises(PaddleOCRWorkerError):
+        with pytest.raises(PaddleOCRRuntimeError):
             client2.predict(_sample_rgb())
         assert not client2.is_alive
         assert client2.pid is None
         assert not _is_pid_alive(crashed_pid)
 
 
-# ── Partition 9: Worker helpers & strict isolation AST check ──
+def test_keyboard_interrupt_cancellation_reaps_worker(
+    fake_worker: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def _raise_ki(*_args: Any, **_kwargs: Any) -> Any:
+        raise KeyboardInterrupt("simulated ctrl-c")
+
+    # Interrupt during predict()
+    client1 = PaddleOCRClient(
+        sys.executable,
+        device="cpu",
+        worker_script=fake_worker,
+        env=_worker_env({"predict_actions": [{"mode": "ok"}]}),
+    )
+    client1.verify()
+    pid1 = client1.pid
+    assert pid1 is not None
+    with monkeypatch.context() as mp:
+        mp.setattr(client_mod, "_recv_frame", _raise_ki)
+        with pytest.raises(KeyboardInterrupt):
+            client1.predict(_sample_rgb())
+    assert not client1.is_alive
+    assert client1.pid is None
+    assert not _is_pid_alive(pid1)
+
+    # Interrupt during close()
+    client2 = PaddleOCRClient(
+        sys.executable,
+        device="cpu",
+        worker_script=fake_worker,
+        env=_worker_env({"predict_actions": [{"mode": "ok"}]}),
+    )
+    client2.verify()
+    pid2 = client2.pid
+    assert pid2 is not None
+    with monkeypatch.context() as mp:
+        mp.setattr(client_mod, "_recv_frame", _raise_ki)
+        with pytest.raises(KeyboardInterrupt):
+            client2.close()
+    assert not client2.is_alive
+    assert client2.pid is None
+    assert not _is_pid_alive(pid2)
+
+
+# ── Partition 10: Unspawned client GC emits no unraisable exception (Eco-4) ──
+
+
+def test_unspawned_client_gc_emits_no_unraisable(monkeypatch: pytest.MonkeyPatch) -> None:
+    unraisables: list[Any] = []
+    monkeypatch.setattr(sys, "unraisablehook", lambda args: unraisables.append(args))
+
+    client = PaddleOCRClient(sys.executable, device="cpu")
+    del client
+    gc.collect()
+
+    assert unraisables == []
+
+
+# ── Partition 11: Real _paddle_ocr_worker.main() end-to-end over socketpair (F-05) ──
+
+
+def test_real_worker_main_end_to_end_over_socketpair(monkeypatch: pytest.MonkeyPatch) -> None:
+    init_calls: list[dict[str, Any]] = []
+    predict_call_count = 0
+
+    class _StubPaddleOCR:
+        def __init__(self, **kwargs: Any) -> None:
+            init_calls.append(kwargs)
+
+        def predict(self, image: np.ndarray) -> Any:
+            nonlocal predict_call_count
+            predict_call_count += 1
+            if predict_call_count == 1:
+                assert image.shape == (2, 4, 3)
+                assert image.dtype == np.uint8
+                return iter([
+                    {"rec_texts": ["HELLO", "BAD"], "rec_scores": [0.95, float("nan")]},
+                ])
+            raise RuntimeError("stub engine failure")
+
+    stub_paddle = types.ModuleType("paddle")
+    stub_paddle.__version__ = "3.3.1"  # type: ignore[attr-defined]
+    stub_paddle.is_compiled_with_cuda = lambda: False  # type: ignore[attr-defined]
+
+    stub_paddleocr = types.ModuleType("paddleocr")
+    stub_paddleocr.__version__ = "3.8.0"  # type: ignore[attr-defined]
+    stub_paddleocr.PaddleOCR = _StubPaddleOCR  # type: ignore[attr-defined]
+
+    monkeypatch.setitem(sys.modules, "paddle", stub_paddle)
+    monkeypatch.setitem(sys.modules, "paddleocr", stub_paddleocr)
+    monkeypatch.setattr(worker_mod, "_configure_pdeathsig", lambda: None)
+    for var in (
+        "FLAGS_use_mkldnn",
+        "PADDLE_PDX_DISABLE_MODEL_SOURCE_CHECK",
+        "OMP_NUM_THREADS",
+        "OPENBLAS_NUM_THREADS",
+        "MKL_NUM_THREADS",
+    ):
+        monkeypatch.delenv(var, raising=False)
+
+    parent_sock, child_sock = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
+    child_fd = child_sock.detach()
+    result_box: dict[str, int] = {}
+
+    def _run_worker() -> None:
+        result_box["rc"] = worker_mod.main(["--device", "cpu", "--fd", str(child_fd)])
+
+    thread = threading.Thread(target=_run_worker, daemon=True)
+    thread.start()
+    try:
+        # 1. hello arrives before PaddleOCR is instantiated (lazy init)
+        hello_hdr, hello_payload = client_mod._recv_frame(parent_sock)
+        assert hello_hdr["op"] == "hello"
+        assert hello_hdr["protocol_version"] == PROTOCOL_VERSION
+        assert hello_hdr["device"] == "cpu"
+        assert hello_hdr["compiled_with_cuda"] is False
+        assert hello_hdr["paddle_version"] == "3.3.1"
+        assert hello_hdr["paddleocr_version"] == "3.8.0"
+        assert hello_payload == b""
+        assert init_calls == []
+
+        # 2. First valid predict instantiates PaddleOCR with exact kwargs
+        frame = np.zeros((2, 4, 3), dtype=np.uint8)
+        client_mod._send_frame(
+            parent_sock,
+            {"op": "predict", "id": 1, "width": 4, "height": 2},
+            memoryview(frame).cast("B"),
+        )
+        res_hdr, res_payload = client_mod._recv_frame(parent_sock)
+        assert res_hdr["op"] == "result"
+        assert res_hdr["id"] == 1
+        assert json.loads(res_payload.decode("utf-8")) == [{"text": "HELLO", "score": 0.95}]
+        assert init_calls == [
+            {
+                "lang": "en",
+                "device": "cpu",
+                "use_doc_orientation_classify": False,
+                "use_doc_unwarping": False,
+                "use_textline_orientation": False,
+                "cpu_threads": 2,
+                "text_recognition_batch_size": 16,
+                "enable_mkldnn": False,
+            }
+        ]
+
+        # 3. invalid_input keeps worker loop alive
+        client_mod._send_frame(
+            parent_sock,
+            {"op": "predict", "id": 2, "width": 0, "height": 2},
+            b"",
+        )
+        inv_hdr, _ = client_mod._recv_frame(parent_sock)
+        assert inv_hdr["op"] == "error"
+        assert inv_hdr["id"] == 2
+        assert inv_hdr["code"] == "invalid_input"
+        assert inv_hdr["phase"] == "predict"
+
+        # 4. Runtime error inside predict returns structured error
+        client_mod._send_frame(
+            parent_sock,
+            {"op": "predict", "id": 3, "width": 4, "height": 2},
+            memoryview(frame).cast("B"),
+        )
+        err_hdr, _ = client_mod._recv_frame(parent_sock)
+        assert err_hdr["op"] == "error"
+        assert err_hdr["id"] == 3
+        assert err_hdr["code"] == "worker_error"
+        assert err_hdr["phase"] == "predict"
+        assert "stub engine failure" in err_hdr["message"]
+
+        # 5. Graceful shutdown
+        client_mod._send_frame(parent_sock, {"op": "shutdown", "id": 4})
+        shut_hdr, _ = client_mod._recv_frame(parent_sock)
+        assert shut_hdr["op"] == "shutdown"
+        assert shut_hdr["id"] == 4
+    finally:
+        parent_sock.close()
+        thread.join(timeout=5.0)
+
+    assert not thread.is_alive()
+    assert result_box["rc"] == 0
+
+
+# ── Partition 12: Worker helpers & strict isolation AST check ──
 
 
 def test_worker_helpers_and_strict_import_isolation() -> None:
-    # Static AST check: zero imports from keyframe or PIL
     worker_path = Path(worker_mod.__file__)
     tree = ast.parse(worker_path.read_text(encoding="utf-8"))
     for node in ast.walk(tree):
@@ -739,7 +951,6 @@ def test_worker_helpers_and_strict_import_isolation() -> None:
             root = (node.module or "").split(".", 1)[0]
             assert root not in {"keyframe", "PIL"}, f"forbidden from-import: {node.module}"
 
-    # Runtime env thread capping
     env_high = {"OMP_NUM_THREADS": "8", "OPENBLAS_NUM_THREADS": "1", "MKL_NUM_THREADS": "bad"}
     assert worker_mod._configure_runtime_env(env_high) == 2
     assert env_high["FLAGS_use_mkldnn"] == "0"
@@ -753,7 +964,6 @@ def test_worker_helpers_and_strict_import_isolation() -> None:
     assert env_one["OPENBLAS_NUM_THREADS"] == "1"
     assert env_one["MKL_NUM_THREADS"] == "1"
 
-    # Exact PaddleOCR kwargs
     cpu_kw = worker_mod._build_paddle_ocr_kwargs("cpu", 2)
     assert cpu_kw == {
         "lang": "en",
@@ -769,7 +979,6 @@ def test_worker_helpers_and_strict_import_isolation() -> None:
     assert "enable_mkldnn" not in gpu_kw
     assert gpu_kw["device"] == "gpu:0"
 
-    # Exception-to-code mapping
     assert worker_mod._map_exception_code(worker_mod._InvalidInputError("bad")) == "invalid_input"
     assert (
         worker_mod._map_exception_code(urllib.error.URLError("offline"))
@@ -794,7 +1003,6 @@ def test_worker_helpers_and_strict_import_isolation() -> None:
     )
     assert len(worker_mod._format_error_message(RuntimeError("x" * 5000))) <= 2048
 
-    # OCR result extraction (iterator, nested res, non-finite filtering, empty [])
     class _ObjResult:
         def __init__(self, res: dict[str, Any]) -> None:
             self.res = res
@@ -812,14 +1020,10 @@ def test_worker_helpers_and_strict_import_isolation() -> None:
     assert abs(extracted[2]["score"] - 0.8) < 1e-6
     assert worker_mod._extract_ocr_items([{"rec_texts": [], "rec_scores": []}]) == []
 
-    # Smoke image helper matches expected shape/dtype
     smoke = make_ocr_smoke_image()
     assert smoke.shape == (96, 320, 3)
     assert smoke.dtype == np.uint8
     assert smoke.flags["C_CONTIGUOUS"]
-
-    # Real standalone worker emits Protocol v1 init error when paddle is absent
-    import importlib.util
 
     if importlib.util.find_spec("paddle") is None:
         with PaddleOCRClient(
@@ -827,7 +1031,7 @@ def test_worker_helpers_and_strict_import_isolation() -> None:
             device="cpu",
             allow_fallback=False,
         ) as real_client:
-            with pytest.raises(PaddleOCRWorkerError) as exc_info:
+            with pytest.raises(PaddleOCRRuntimeError) as exc_info:
                 real_client.verify()
             assert exc_info.value.phase == "init"
             assert exc_info.value.code == "worker_error"

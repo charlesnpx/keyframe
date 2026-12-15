@@ -18,7 +18,7 @@ import ssl
 import struct
 import sys
 import urllib.error
-from collections.abc import Iterable, Mapping, MutableMapping
+from collections.abc import Iterator, Mapping, MutableMapping
 from typing import Any
 
 
@@ -89,10 +89,6 @@ class _InvalidInputError(ValueError):
     """Malformed request framing, op, dimensions, or payload length."""
 
 
-class _ProtocolStreamError(_InvalidInputError):
-    """Stream-level framing corruption that desynchronizes the socket."""
-
-
 def _is_strict_int(value: Any) -> bool:
     return isinstance(value, int) and not isinstance(value, bool)
 
@@ -106,28 +102,22 @@ def _configure_pdeathsig() -> None:
         raise SystemExit(1)
 
 
-def _resolve_cpu_threads(environ: Mapping[str, str] | None = None) -> int:
-    env = os.environ if environ is None else environ
-    raw = env.get("OMP_NUM_THREADS")
-    if raw is not None:
-        try:
-            parsed = int(raw)
-            if parsed >= 1:
-                return min(parsed, _DEFAULT_CPU_THREADS)
-        except ValueError:
-            pass
-    return _DEFAULT_CPU_THREADS
-
-
 def _configure_runtime_env(environ: MutableMapping[str, str] | None = None) -> int:
     env = os.environ if environ is None else environ
     env["FLAGS_use_mkldnn"] = "0"
     env.setdefault("PADDLE_PDX_DISABLE_MODEL_SOURCE_CHECK", "True")
-    cpu_threads = _resolve_cpu_threads(env)
-    for var in _THREAD_ENV_VARS:
-        raw = env.get(var)
+    cpu_threads = _DEFAULT_CPU_THREADS
+    raw_omp = env.get("OMP_NUM_THREADS")
+    if raw_omp is not None:
         try:
-            current = int(raw) if raw is not None else None
+            parsed = int(raw_omp)
+            if parsed >= 1:
+                cpu_threads = min(parsed, _DEFAULT_CPU_THREADS)
+        except ValueError:
+            pass
+    for var in _THREAD_ENV_VARS:
+        try:
+            current = int(env[var]) if var in env else None
         except ValueError:
             current = None
         if current is None or current < 1 or current > cpu_threads:
@@ -135,9 +125,7 @@ def _configure_runtime_env(environ: MutableMapping[str, str] | None = None) -> i
     return cpu_threads
 
 
-def _is_model_acquisition_error(exc: BaseException) -> bool:
-    if isinstance(exc, _NON_ACQUISITION_ERRORS):
-        return False
+def _iter_exception_chain(exc: BaseException) -> Iterator[BaseException]:
     pending: list[BaseException] = [exc]
     seen: set[int] = set()
     while pending:
@@ -145,36 +133,38 @@ def _is_model_acquisition_error(exc: BaseException) -> bool:
         if id(current) in seen:
             continue
         seen.add(id(current))
-        if not isinstance(current, _NON_ACQUISITION_ERRORS):
-            if isinstance(current, _STDLIB_NETWORK_ERRORS):
-                return True
-            if any(
-                (getattr(cls, "__module__", "") or "").split(".", 1)[0]
-                in _MODEL_ACQUISITION_EXC_ROOTS
-                and cls.__name__ in _MODEL_ACQUISITION_EXC_NAMES
-                for cls in type(current).__mro__
-            ):
-                return True
-            lowered = str(current).lower()
-            if not any(e in lowered for e in _MODEL_ACQUISITION_MSG_EXCLUSIONS) and any(
-                m in lowered for m in _MODEL_ACQUISITION_MSG_MARKERS
-            ):
-                return True
+        yield current
         if current.__cause__ is not None:
             pending.append(current.__cause__)
         if current.__context__ is not None:
             pending.append(current.__context__)
+
+
+def _is_model_acquisition_error(exc: BaseException) -> bool:
+    if isinstance(exc, _NON_ACQUISITION_ERRORS):
+        return False
+    for current in _iter_exception_chain(exc):
+        if isinstance(current, _NON_ACQUISITION_ERRORS):
+            continue
+        if isinstance(current, _STDLIB_NETWORK_ERRORS):
+            return True
+        if any(
+            (getattr(cls, "__module__", "") or "").split(".", 1)[0]
+            in _MODEL_ACQUISITION_EXC_ROOTS
+            and cls.__name__ in _MODEL_ACQUISITION_EXC_NAMES
+            for cls in type(current).__mro__
+        ):
+            return True
+        lowered = str(current).lower()
+        if not any(e in lowered for e in _MODEL_ACQUISITION_MSG_EXCLUSIONS) and any(
+            m in lowered for m in _MODEL_ACQUISITION_MSG_MARKERS
+        ):
+            return True
     return False
 
 
 def _is_cuda_oom_error(exc: BaseException) -> bool:
-    pending: list[BaseException] = [exc]
-    seen: set[int] = set()
-    while pending:
-        current = pending.pop()
-        if id(current) in seen:
-            continue
-        seen.add(id(current))
+    for current in _iter_exception_chain(exc):
         if isinstance(current, MemoryError):
             return True
         if any(cls.__name__ in _OOM_CLASS_NAMES for cls in type(current).__mro__):
@@ -182,10 +172,6 @@ def _is_cuda_oom_error(exc: BaseException) -> bool:
         lowered = str(current).lower()
         if any(marker in lowered for marker in _OOM_MSG_MARKERS):
             return True
-        if current.__cause__ is not None:
-            pending.append(current.__cause__)
-        if current.__context__ is not None:
-            pending.append(current.__context__)
     return False
 
 
@@ -207,70 +193,44 @@ def _format_error_message(exc: BaseException) -> str:
     return text
 
 
-def _send_all(sock: socket.socket, data: bytes | bytearray | memoryview) -> None:
-    view = memoryview(data).cast("B")
-    sent = 0
-    total = len(view)
-    while sent < total:
-        try:
-            n = sock.send(view[sent:])
-        except InterruptedError:
-            continue
-        if n == 0:
-            raise ConnectionResetError("socket closed while sending frame")
-        sent += n
-
-
-def _recv_exact(sock: socket.socket, size: int, *, allow_clean_eof: bool = False) -> bytearray:
+def _recv_exact(sock: socket.socket, size: int) -> bytearray:
     if size == 0:
         return bytearray()
     buf = bytearray(size)
     view = memoryview(buf)
     received = 0
     while received < size:
-        try:
-            n = sock.recv_into(view[received:])
-        except InterruptedError:
-            continue
+        n = sock.recv_into(view[received:])
         if n == 0:
-            if allow_clean_eof and received == 0:
-                raise EOFError("parent closed socket")
             raise EOFError(f"truncated frame: expected {size} bytes, got {received}")
         received += n
     return buf
 
 
 def _send_frame(sock: socket.socket, header: Mapping[str, Any], payload: bytes = b"") -> None:
-    payload_len = len(payload)
-    if payload_len > MAX_PAYLOAD_BYTES:
-        raise ValueError(f"payload exceeds max size ({payload_len} > {MAX_PAYLOAD_BYTES})")
     out_header = dict(header)
-    out_header["payload_len"] = payload_len
+    out_header["payload_len"] = len(payload)
     header_bytes = json.dumps(out_header, separators=(",", ":"), allow_nan=False).encode("utf-8")
-    if not (1 <= len(header_bytes) <= MAX_HEADER_BYTES):
-        raise ValueError(f"header length out of bounds: {len(header_bytes)}")
-    _send_all(sock, struct.pack("!I", len(header_bytes)) + header_bytes)
-    if payload_len:
-        _send_all(sock, payload)
+    sock.sendall(struct.pack("!I", len(header_bytes)) + header_bytes)
+    if payload:
+        sock.sendall(payload)
 
 
 def _recv_frame(sock: socket.socket) -> tuple[dict[str, Any], bytearray]:
-    prefix = _recv_exact(sock, 4, allow_clean_eof=True)
-    header_len = struct.unpack("!I", prefix)[0]
+    header_len = struct.unpack("!I", _recv_exact(sock, 4))[0]
     if not (1 <= header_len <= MAX_HEADER_BYTES):
-        raise _ProtocolStreamError(f"invalid header length: {header_len}")
+        raise _InvalidInputError(f"invalid header length: {header_len}")
     header_bytes = _recv_exact(sock, header_len)
     try:
         header = json.loads(header_bytes.decode("utf-8"))
     except (UnicodeDecodeError, json.JSONDecodeError) as exc:
-        raise _ProtocolStreamError(f"malformed JSON header: {exc}") from exc
+        raise _InvalidInputError(f"malformed JSON header: {exc}") from exc
     if not isinstance(header, dict):
-        raise _ProtocolStreamError("frame header must be a JSON object")
+        raise _InvalidInputError("frame header must be a JSON object")
     payload_len = header.get("payload_len", 0)
     if not _is_strict_int(payload_len) or not (0 <= payload_len <= MAX_PAYLOAD_BYTES):
-        raise _ProtocolStreamError(f"invalid payload_len: {payload_len!r}")
-    payload = _recv_exact(sock, payload_len)
-    return header, payload
+        raise _InvalidInputError(f"invalid payload_len: {payload_len!r}")
+    return header, _recv_exact(sock, payload_len)
 
 
 def _send_error(
@@ -294,54 +254,23 @@ def _send_error(
     )
 
 
-def _get_field(obj: Any, key: str) -> Any:
-    if isinstance(obj, Mapping):
-        return obj.get(key)
-    getter = getattr(obj, "get", None)
-    if callable(getter):
-        try:
-            return getter(key)
-        except TypeError:
-            pass
-    return getattr(obj, key, None)
-
-
 def _extract_ocr_items(prediction: Any) -> list[dict[str, Any]]:
     if prediction is None:
         return []
-    if isinstance(prediction, (Mapping, str, bytes)) or not isinstance(prediction, Iterable):
-        raw_items: list[Any] = [prediction]
-    else:
-        raw_items = list(prediction)
-
     results: list[dict[str, Any]] = []
-    stack = list(reversed(raw_items))
-    while stack:
-        item = stack.pop()
-        if item is None:
+    for item in prediction:
+        data = item if isinstance(item, Mapping) and "rec_texts" in item else getattr(item, "res", item)
+        if not isinstance(data, Mapping):
             continue
-        if isinstance(item, (list, tuple)):
-            stack.extend(reversed(item))
-            continue
-        rec_texts = _get_field(item, "rec_texts")
-        rec_scores = _get_field(item, "rec_scores")
-        if rec_texts is None and rec_scores is None:
-            nested = _get_field(item, "res")
-            if nested is not None and nested is not item:
-                rec_texts = _get_field(nested, "rec_texts")
-                rec_scores = _get_field(nested, "rec_scores")
-        if rec_texts is None or rec_scores is None:
-            continue
-        for text, score in zip(rec_texts, rec_scores):
+        for text, score in zip(data.get("rec_texts") or (), data.get("rec_scores") or ()):
             if text is None or isinstance(score, bool):
                 continue
             try:
                 score_val = float(score)
             except (TypeError, ValueError):
                 continue
-            if not math.isfinite(score_val):
-                continue
-            results.append({"text": str(text), "score": score_val})
+            if math.isfinite(score_val):
+                results.append({"text": str(text), "score": score_val})
     return results
 
 
@@ -393,9 +322,7 @@ def main(argv: list[str] | None = None) -> int:
                 "paddleocr_version": str(getattr(paddleocr, "__version__", "")),
                 "pid": os.getpid(),
             }
-        except BaseException as exc:
-            if isinstance(exc, (KeyboardInterrupt, SystemExit)):
-                raise
+        except Exception as exc:
             try:
                 _send_error(sock, req_id=None, phase="init", exc=exc, device=device)
             except OSError:
@@ -409,7 +336,7 @@ def main(argv: list[str] | None = None) -> int:
                 header, payload = _recv_frame(sock)
             except EOFError:
                 return 0
-            except _ProtocolStreamError as exc:
+            except _InvalidInputError as exc:
                 try:
                     _send_error(sock, req_id=None, phase="predict", exc=exc, device=device)
                 except OSError:
@@ -420,75 +347,41 @@ def main(argv: list[str] | None = None) -> int:
             req_id = header.get("id")
 
             if op == "shutdown":
-                if payload:
-                    _send_error(
-                        sock,
-                        req_id=req_id,
-                        phase="predict",
-                        exc=_InvalidInputError("shutdown must not include a payload"),
-                        device=device,
-                    )
-                    continue
                 _send_frame(sock, {"op": "shutdown", "id": req_id})
                 engine = None
                 return 0
 
-            if op != "predict":
-                _send_error(
-                    sock,
-                    req_id=req_id,
-                    phase="predict",
-                    exc=_InvalidInputError(f"unsupported op: {op!r}"),
-                    device=device,
-                )
-                continue
-
-            width = header.get("width")
-            height = header.get("height")
-            if (
-                not _is_strict_int(width)
-                or not _is_strict_int(height)
-                or width <= 0
-                or height <= 0
-            ):
-                _send_error(
-                    sock,
-                    req_id=req_id,
-                    phase="predict",
-                    exc=_InvalidInputError(
+            phase = "predict"
+            try:
+                if op != "predict":
+                    raise _InvalidInputError(f"unsupported op: {op!r}")
+                width = header.get("width")
+                height = header.get("height")
+                if (
+                    not _is_strict_int(width)
+                    or not _is_strict_int(height)
+                    or width <= 0
+                    or height <= 0
+                ):
+                    raise _InvalidInputError(
                         f"width and height must be positive integers, got {width!r}x{height!r}"
-                    ),
-                    device=device,
-                )
-                continue
-
-            expected_bytes = width * height * 3
-            if expected_bytes > MAX_PAYLOAD_BYTES or len(payload) != expected_bytes:
-                _send_error(
-                    sock,
-                    req_id=req_id,
-                    phase="predict",
-                    exc=_InvalidInputError(
+                    )
+                expected_bytes = width * height * 3
+                if expected_bytes > MAX_PAYLOAD_BYTES or len(payload) != expected_bytes:
+                    raise _InvalidInputError(
                         f"payload size mismatch: expected {expected_bytes} bytes "
                         f"for {width}x{height} RGB, got {len(payload)}"
-                    ),
-                    device=device,
-                )
-                continue
-
-            phase = "init" if engine is None else "predict"
-            try:
+                    )
                 if engine is None:
+                    phase = "init"
                     engine = PaddleOCR(**_build_paddle_ocr_kwargs(device, cpu_threads))
-                phase = "predict"
+                    phase = "predict"
                 image = np.frombuffer(payload, dtype=np.uint8).reshape((height, width, 3))
                 prediction = engine.predict(image)
                 items = _extract_ocr_items(prediction)
                 body = json.dumps(items, separators=(",", ":"), allow_nan=False).encode("utf-8")
                 _send_frame(sock, {"op": "result", "id": req_id}, body)
-            except BaseException as exc:
-                if isinstance(exc, (KeyboardInterrupt, SystemExit)):
-                    raise
+            except Exception as exc:
                 _send_error(sock, req_id=req_id, phase=phase, exc=exc, device=device)
     finally:
         engine = None
