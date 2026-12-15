@@ -20,9 +20,12 @@ EXPECTED_MLX_VERSIONS = {
     "mlx": "0.32.0",
     "mlx-whisper": "0.4.3",
 }
-EXPECTED_LINUX_X86_64_PADDLE_OCR = "paddleocr"
 EXPECTED_LINUX_X86_64_UV = "uv"
+EXPECTED_PADDLE_VERSION = "3.3.1"
+EXPECTED_PADDLEOCR_VERSION = "3.8.0"
 PADDLE_ENGINES = ("paddlepaddle", "paddlepaddle-gpu")
+FORBIDDEN_PADDLE_DISTRIBUTIONS = ("paddlepaddle", "paddlepaddle-gpu", "paddleocr")
+FORBIDDEN_PADDLE_MODULES = ("paddle", "paddleocr")
 IMPORT_SMOKE_MODULES = (
     "keyframe",
     "keyframe.cli",
@@ -91,6 +94,41 @@ def _is_unconditional_linux_x86_64_marker(marker: str) -> bool:
         and "sys_platform == 'linux'" in normalized
         and "platform_machine == 'x86_64'" in normalized
     )
+
+
+def _assert_paddle_isolated(context: str) -> dict[str, str | None]:
+    installed_paddle = {
+        name: _distribution_version(name)
+        for name in FORBIDDEN_PADDLE_DISTRIBUTIONS
+    }
+    unexpected_distributions = {
+        name: version
+        for name, version in installed_paddle.items()
+        if version is not None
+    }
+    if unexpected_distributions:
+        raise InstallValidationError(
+            f"{context} contains unexpected Paddle distributions: {unexpected_distributions}"
+        )
+    for module_name in FORBIDDEN_PADDLE_MODULES:
+        try:
+            importlib.import_module(module_name)
+        except ModuleNotFoundError as exc:
+            if exc.name is not None and exc.name != module_name:
+                raise InstallValidationError(
+                    f"{context} found {module_name!r} in the main venv "
+                    f"(import failed on nested module {exc.name!r})"
+                ) from exc
+        except Exception as exc:
+            raise InstallValidationError(
+                f"{context} found {module_name!r} in the main venv "
+                f"(import raised {type(exc).__name__}: {exc})"
+            ) from exc
+        else:
+            raise InstallValidationError(
+                f"{context} must not allow importing {module_name!r} in the main venv"
+            )
+    return installed_paddle
 
 
 def _validate_expected_platform(expected: str) -> None:
@@ -170,71 +208,40 @@ def validate_install(
                 f"unsupported platform installed MLX distributions: {unexpected}"
             )
 
-    for dep_name in (EXPECTED_LINUX_X86_64_PADDLE_OCR, EXPECTED_LINUX_X86_64_UV):
-        dep_requirements = requirements_by_name.get(dep_name)
-        if not dep_requirements:
-            raise InstallValidationError(
-                f"installed keyframe metadata is missing the {dep_name} dependency"
-            )
-        dep_markers = [
-            requirement.partition(";")[2] for requirement in dep_requirements
-        ]
-        if not any(
-            _is_unconditional_linux_x86_64_marker(marker) for marker in dep_markers
-        ):
-            raise InstallValidationError(
-                f"installed {dep_name} requirement is missing the unconditional Linux x86_64 platform gate"
-            )
-
-    paddle_engine_requirements = requirements_by_name.get("paddlepaddle", [])
+    uv_requirements = requirements_by_name.get(EXPECTED_LINUX_X86_64_UV)
+    if not uv_requirements:
+        raise InstallValidationError(
+            f"installed keyframe metadata is missing the {EXPECTED_LINUX_X86_64_UV} dependency"
+        )
+    uv_markers = [requirement.partition(";")[2] for requirement in uv_requirements]
     if not any(
-        "paddlepaddle==3.3.1" in requirement.replace(" ", "").lower()
-        and "extra" in requirement.partition(";")[2].lower()
-        and "linux" in requirement.partition(";")[2].lower()
-        and "platform_machine" in requirement.partition(";")[2].lower()
-        for requirement in paddle_engine_requirements
+        _is_unconditional_linux_x86_64_marker(marker) for marker in uv_markers
     ):
         raise InstallValidationError(
-            "the Linux x86-64 paddle extra must pin CPU paddlepaddle==3.3.1"
-        )
-    if any(
-        "linux" in requirement.partition(";")[2].lower()
-        and "extra" not in requirement.partition(";")[2].lower()
-        for requirement in paddle_engine_requirements
-    ):
-        raise InstallValidationError(
-            "Linux metadata must not force-install a Paddle engine before setup"
+            f"installed {EXPECTED_LINUX_X86_64_UV} requirement is missing the unconditional Linux x86_64 platform gate"
         )
 
-    initial_paddle_engines = {
-        name: _distribution_version(name) for name in PADDLE_ENGINES
+    forbidden_requirements = {
+        name: requirements_by_name[name]
+        for name in FORBIDDEN_PADDLE_DISTRIBUTIONS
+        if requirements_by_name.get(name)
     }
-    installed_paddleocr = _distribution_version("paddleocr")
+    if forbidden_requirements:
+        raise InstallValidationError(
+            "installed keyframe metadata must not declare Paddle dependencies: "
+            f"{forbidden_requirements}"
+        )
+
+    initial_paddle_distributions = _assert_paddle_isolated("main venv")
     installed_uv = _distribution_version("uv")
     paddle_setup = None
     actual_platform = (platform.system(), platform.machine().lower())
     if actual_platform == ("Darwin", "arm64"):
-        unexpected_engines = {
-            name: version
-            for name, version in {
-                **initial_paddle_engines,
-                "paddleocr": installed_paddleocr,
-            }.items()
-            if version is not None
-        }
-        if unexpected_engines:
-            raise InstallValidationError(
-                f"macOS clean install contains unexpected Paddle engines: {unexpected_engines}"
-            )
         if installed_uv is not None:
             raise InstallValidationError(
                 f"macOS clean install contains unexpected uv distribution: {installed_uv}"
             )
     if setup_paddle and actual_platform == ("Linux", "x86_64"):
-        if installed_paddleocr is None:
-            raise InstallValidationError(
-                "clean Linux install is missing the gated PaddleOCR distribution"
-            )
         if installed_uv is None:
             raise InstallValidationError(
                 "clean Linux install is missing the gated uv distribution"
@@ -251,15 +258,6 @@ def validate_install(
             raise InstallValidationError(
                 f"clean Linux install resolved unusable uv binary: {uv_bin!r}"
             )
-        unexpected = {
-            name: version
-            for name, version in initial_paddle_engines.items()
-            if version is not None
-        }
-        if unexpected:
-            raise InstallValidationError(
-                f"clean Linux install already contains a Paddle engine: {unexpected}"
-            )
         from keyframe.paddle_runtime import PaddleSetupError, ensure_paddle_worker
 
         try:
@@ -271,23 +269,19 @@ def validate_install(
         if (
             not selection.usable
             or selection.distribution not in PADDLE_ENGINES
-            or selection.version != "3.3.1"
+            or selection.version != EXPECTED_PADDLE_VERSION
+            or selection.paddleocr_version != EXPECTED_PADDLEOCR_VERSION
             or worker_python is None
             or not worker_python.is_file()
             or not os.access(worker_python, os.X_OK)
         ):
             raise InstallValidationError(
-                "Paddle setup did not produce a usable isolated 3.3.1 worker: "
+                "Paddle setup did not produce a usable isolated "
+                f"{EXPECTED_PADDLE_VERSION} / paddleocr {EXPECTED_PADDLEOCR_VERSION} worker: "
                 f"{paddle_setup}"
             )
-        installed_after_setup = {
-            name: _distribution_version(name) for name in PADDLE_ENGINES
-        }
-        if any(version is not None for version in installed_after_setup.values()):
-            raise InstallValidationError(
-                "Paddle setup leaked a Paddle engine into the main venv: "
-                f"{installed_after_setup}"
-            )
+        importlib.invalidate_caches()
+        _assert_paddle_isolated("post-setup main venv")
 
     for module_name in IMPORT_SMOKE_MODULES:
         importlib.import_module(module_name)
@@ -301,9 +295,9 @@ def validate_install(
         "keyframe": keyframe_version,
         "supports_mlx": supports_mlx,
         "installed_mlx": installed_mlx,
-        "linux_x86_64_paddleocr_requirement": EXPECTED_LINUX_X86_64_PADDLE_OCR,
-        "initial_paddle_engines": initial_paddle_engines,
-        "installed_paddleocr": installed_paddleocr,
+        "linux_x86_64_uv_requirement": EXPECTED_LINUX_X86_64_UV,
+        "paddle_isolated": True,
+        "initial_paddle_distributions": initial_paddle_distributions,
         "installed_uv": installed_uv,
         "paddle_setup": paddle_setup,
         "imports": list(IMPORT_SMOKE_MODULES),
