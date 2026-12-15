@@ -52,7 +52,7 @@ GPU_VRAM_SAFETY_MARGIN_RATIO = 0.15
 
 PHASE_VRAM_MIB: dict[str, int] = {
     "transcription.whisper": 3584,
-    "transcription.faster-whisper": 2048,
+    "transcription.faster-whisper": 4096,
     "diarization": 2048,
     "frames.decode_and_metrics": 0,
     "frames.clip_embed": 1024,

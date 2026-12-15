@@ -45,6 +45,7 @@ PYANNOTE_MODEL = "pyannote/speaker-diarization-community-1"
 TRANSCRIPTION_BACKENDS = ("auto", "mlx", "faster-whisper", "whisper")
 DIARIZATION_DEVICES = ("auto", "cpu", "mps", "cuda")
 FASTER_WHISPER_BATCH_SIZES = (16, 8, 4)
+FASTER_WHISPER_BATCH_CHUNK_LENGTH_S = 15
 MLX_MINIMUM_MACOS_MAJOR = 14
 MLX_MINIMUM_DARWIN_MAJOR = 23
 DIARIZATION_SOURCE_IGNORED_FIELDS = frozenset({"label", "segment"})
@@ -1417,6 +1418,8 @@ def _load_faster_whisper_classes() -> tuple[Callable[..., Any], Callable[..., An
 
 def _materialize_faster_whisper_result(
     transcribe_result: Any,
+    *,
+    batched: bool = False,
 ) -> tuple[list[dict[str, Any]], Any]:
     if (
         not isinstance(transcribe_result, Sequence)
@@ -1431,10 +1434,29 @@ def _materialize_faster_whisper_result(
         raw_segments_iter, (str, bytes, Mapping)
     ):
         raise TypeError("faster-whisper transcription result has no segment iterable")
-    raw_segments = [
-        {"start": segment.start, "end": segment.end, "text": segment.text}
-        for segment in raw_segments_iter
-    ]
+    raw_segments: list[dict[str, Any]] = []
+    for segment in raw_segments_iter:
+        start = segment.start
+        end = segment.end
+        text = segment.text
+        if batched:
+            start_sec = _finite_seconds(start)
+            end_sec = _finite_seconds(end)
+            if not str(text).strip():
+                continue
+            if start_sec is not None and end_sec is not None:
+                if start_sec == end_sec:
+                    continue
+                if raw_segments:
+                    prev_start = _finite_seconds(raw_segments[-1]["start"])
+                    prev_end = _finite_seconds(raw_segments[-1]["end"])
+                    if (
+                        prev_start is not None
+                        and prev_end is not None
+                        and prev_start < start_sec < end_sec <= prev_end
+                    ):
+                        raw_segments[-1]["end"] = start_sec
+        raw_segments.append({"start": start, "end": end, "text": text})
     return raw_segments, info
 
 
@@ -1519,17 +1541,21 @@ def _extract_with_faster_whisper(
         if batched_pipeline_cls is not None:
             pipeline = batched_pipeline_cls(model)
             for batch_size in FASTER_WHISPER_BATCH_SIZES:
+                transcribe_result = None
+                oom_retry = False
                 try:
                     transcribe_result = pipeline.transcribe(
                         audio,
                         batch_size=batch_size,
                         beam_size=5,
                         vad_filter=True,
-                        without_timestamps=False,
+                        chunk_length=FASTER_WHISPER_BATCH_CHUNK_LENGTH_S,
+                        without_timestamps=True,
                         word_timestamps=False,
                     )
                     raw_segments, info = _materialize_faster_whisper_result(
-                        transcribe_result
+                        transcribe_result,
+                        batched=True,
                     )
                     effective_batch_size = batch_size
                     break
@@ -1538,6 +1564,10 @@ def _extract_with_faster_whisper(
                 except Exception as exc:
                     if not is_cuda_oom_error(exc):
                         raise
+                    oom_retry = True
+                finally:
+                    transcribe_result = None
+                if oom_retry:
                     gc.collect()
                     print(
                         f"faster-whisper CUDA OOM at batch_size={batch_size}; "
