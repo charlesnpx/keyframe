@@ -17,7 +17,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from keyframe.paddle_runtime import match_visible_device, visible_cuda_tokens
+from keyframe.gpu_probe import match_visible_device, visible_cuda_tokens
 
 
 LOGGER = logging.getLogger(__name__)

@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import codecs
-import csv
 import http.client
 import importlib
 import json
@@ -22,14 +21,35 @@ import time
 import urllib.error
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
+from datetime import datetime, timezone
 from importlib import metadata as importlib_metadata
 from pathlib import Path
 from typing import Any, NoReturn
 
+from keyframe.gpu_probe import (
+    CUDA_FLAVORS,
+    MINIMUM_COMPUTE_CAPABILITY,
+    PADDLE_CUDA_FLAVORS,
+    NvidiaDevice,
+    NvidiaProbe,
+    _default_runner,
+    _parse_capability,
+    _parse_version,
+    _run_probe,
+    cuda_flavor_for_version,
+    match_visible_device,
+    parse_nvidia_smi_devices,
+    probe_nvidia,
+    query_nvidia_smi_devices,
+    visible_cuda_tokens,
+)
+
 
 PADDLE_VERSION = "3.3.1"
-STATE_SCHEMA_VERSION = 1
-MINIMUM_COMPUTE_CAPABILITY = (7, 5)
+PADDLEOCR_VERSION = "3.8.0"
+STATE_SCHEMA_VERSION = 2
+_LEGACY_STATE_SCHEMA_VERSION = 1
+_PADDLE_CONSTRAINTS_NUMPY = "numpy<2.4"
 TIMEOUT_ENV_VAR = "KEYFRAME_PADDLE_TIMEOUT"
 _TIMEOUT_RETRY_HINT = (
     f"{TIMEOUT_ENV_VAR}=<seconds> keyframe setup-paddle --force "
@@ -68,18 +88,16 @@ PADDLE_INDEXES = {
     "cu129": "https://www.paddlepaddle.org.cn/packages/stable/cu129/",
     "cu130": "https://www.paddlepaddle.org.cn/packages/stable/cu130/",
 }
-CUDA_FLAVORS = (
-    ((13, 0), "cu130"),
-    ((12, 9), "cu129"),
-    ((12, 6), "cu126"),
-    ((11, 8), "cu118"),
-)
 
 
 class PaddleSetupError(RuntimeError):
     """No verified Paddle runtime could be established."""
 
-    def __init__(self, message: str, result: PaddleRuntimeSelection | None = None):
+    def __init__(
+        self,
+        message: str,
+        result: PaddleRuntimeSelection | PaddleWorkerSelection | None = None,
+    ):
         super().__init__(message)
         self.result = result
 
@@ -90,6 +108,14 @@ class _PaddleCommandTimeoutError(PaddleSetupError):
 
 class _PaddleModelAcquisitionError(PaddleSetupError):
     """PP-OCR model download or remote host access failed during verification."""
+
+
+class _PaddleWorkerCudaOOMError(PaddleSetupError):
+    """Worker verification hit CUDA out-of-memory."""
+
+
+class _PaddleUvUnavailableError(PaddleSetupError):
+    """uv binary could not be located or executed."""
 
 
 class _GpuFallback(Exception):
@@ -199,35 +225,43 @@ def _resolve_download_timeout(
 
 
 @dataclass(frozen=True)
-class NvidiaDevice:
-    logical_index: int
-    physical_id: str
-    name: str
-    capability: tuple[int, int]
-    uuid: str | None = None
-    driver_version: str | None = None
-
-
-@dataclass(frozen=True)
-class NvidiaProbe:
-    devices: tuple[NvidiaDevice, ...] = ()
-    cuda_version: tuple[int, int] | None = None
-    reason: str = "no compatible NVIDIA GPU was detected"
-    rocm: bool = False
+class PaddleWorkerSelection:
+    status: str
+    distribution: str | None
+    version: str | None
+    paddleocr_version: str | None
+    ocr_device: str | None
+    cuda_flavor: str | None
+    worker_python: str | None
+    venv_dir: str | None
+    changed: bool
+    reason: str
+    gpu_failure: str | None = None
+    schema_version: int = STATE_SCHEMA_VERSION
 
     @property
-    def selected_device(self) -> NvidiaDevice | None:
-        compatible = tuple(
-            device
-            for device in self.devices
-            if device.capability >= MINIMUM_COMPUTE_CAPABILITY
+    def usable(self) -> bool:
+        return (
+            self.status in {"gpu", "cpu"}
+            and bool(self.worker_python)
+            and bool(self.ocr_device)
         )
-        if not compatible:
-            return None
-        return max(
-            compatible,
-            key=lambda device: (device.capability, -device.logical_index),
-        )
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "schema_version": self.schema_version,
+            "status": self.status,
+            "distribution": self.distribution,
+            "version": self.version,
+            "paddleocr_version": self.paddleocr_version,
+            "ocr_device": self.ocr_device,
+            "cuda_flavor": self.cuda_flavor,
+            "worker_python": self.worker_python,
+            "venv_dir": self.venv_dir,
+            "changed": self.changed,
+            "reason": self.reason,
+            "gpu_failure": self.gpu_failure,
+        }
 
 
 @dataclass(frozen=True)
@@ -278,11 +312,18 @@ class PaddleRuntimeSelection:
         return payload
 
 
+def _xdg_path(
+    env_var: str,
+    default_parts: tuple[str, ...],
+    environ: Mapping[str, str] | None = None,
+) -> Path:
+    env = os.environ if environ is None else environ
+    configured = env.get(env_var)
+    return Path(configured).expanduser() if configured else Path.home().joinpath(*default_parts)
+
+
 def state_file_path(environ: Mapping[str, str] | None = None) -> Path:
-    environ = os.environ if environ is None else environ
-    state_home = environ.get("XDG_STATE_HOME")
-    root = Path(state_home).expanduser() if state_home else Path.home() / ".local" / "state"
-    return root / "keyframe" / "paddle-runtime.json"
+    return _xdg_path("XDG_STATE_HOME", (".local", "state"), environ) / "keyframe" / "paddle-runtime.json"
 
 
 def python_abi_tag() -> str:
@@ -293,17 +334,52 @@ def uv_cache_dir(
     flavor: str,
     environ: Mapping[str, str] | None = None,
 ) -> Path:
-    environ = os.environ if environ is None else environ
-    cache_home = environ.get("XDG_CACHE_HOME")
-    root = Path(cache_home).expanduser() if cache_home else Path.home() / ".cache"
-    return root / "keyframe" / "uv" / flavor
+    return _xdg_path("XDG_CACHE_HOME", (".cache",), environ) / "keyframe" / "uv" / flavor
+
+
+def paddle_uv_cache_dir(
+    flavor: str,
+    environ: Mapping[str, str] | None = None,
+) -> Path:
+    return _xdg_path("XDG_CACHE_HOME", (".cache",), environ) / "keyframe" / "uv" / f"paddle-{flavor}"
+
+
+def paddleocr_uv_cache_dir(environ: Mapping[str, str] | None = None) -> Path:
+    return _xdg_path("XDG_CACHE_HOME", (".cache",), environ) / "keyframe" / "uv" / "paddleocr"
 
 
 def paddle_data_dir(environ: Mapping[str, str] | None = None) -> Path:
-    environ = os.environ if environ is None else environ
-    data_home = environ.get("XDG_DATA_HOME")
-    root = Path(data_home).expanduser() if data_home else Path.home() / ".local" / "share"
-    return root / "keyframe" / "paddle"
+    return _xdg_path("XDG_DATA_HOME", (".local", "share"), environ) / "keyframe" / "paddle"
+
+
+def paddle_venv_root(environ: Mapping[str, str] | None = None) -> Path:
+    return _xdg_path("XDG_DATA_HOME", (".local", "share"), environ) / "keyframe" / "paddle-venv"
+
+
+def paddle_venv_dir(
+    flavor: str,
+    *,
+    python_abi: str | None = None,
+    environ: Mapping[str, str] | None = None,
+) -> Path:
+    abi = python_abi or python_abi_tag()
+    return (
+        paddle_venv_root(environ)
+        / abi
+        / f"{PADDLE_VERSION}-ocr{PADDLEOCR_VERSION}-{flavor}"
+    )
+
+
+def paddle_venv_lock_path(environ: Mapping[str, str] | None = None) -> Path:
+    return _xdg_path("XDG_STATE_HOME", (".local", "state"), environ) / "keyframe" / "paddle-venv.lock"
+
+
+def gpu_failure_marker_path(environ: Mapping[str, str] | None = None) -> Path:
+    return (
+        _xdg_path("XDG_STATE_HOME", (".local", "state"), environ)
+        / "keyframe"
+        / "paddle-gpu-failure.json"
+    )
 
 
 def _filter_non_managed_paths(
@@ -374,30 +450,6 @@ def _distributions_in_dir(target_dir: Path) -> dict[str, str]:
     return _paddle_distributions_in_paths([str(target_dir)])
 
 
-def _parse_version(value: Any) -> tuple[int, int] | None:
-    match = re.search(r"(?<!\d)(\d+)\.(\d+)", str(value or ""))
-    if match is None:
-        return None
-    return int(match.group(1)), int(match.group(2))
-
-
-def _parse_capability(value: Any) -> tuple[int, int] | None:
-    parsed = _parse_version(value)
-    if parsed is None or parsed[0] < 1 or parsed[1] < 0:
-        return None
-    return parsed
-
-
-def cuda_flavor_for_version(version: tuple[int, int] | str | None) -> str | None:
-    parsed = _parse_version(version) if not isinstance(version, tuple) else version
-    if parsed is None:
-        return None
-    for minimum, flavor in CUDA_FLAVORS:
-        if parsed >= minimum:
-            return flavor
-    return None
-
-
 _FINGERPRINT_KEYS = (
     "distribution_version",
     "python_executable",
@@ -459,89 +511,6 @@ def _parse_runtime_fingerprint(raw: Any) -> dict[str, str] | None:
             return None
         parsed[key] = value
     return parsed
-
-
-def visible_cuda_tokens(
-    environ: Mapping[str, str] | None = None,
-) -> tuple[str, ...] | None:
-    env = os.environ if environ is None else environ
-    if "CUDA_VISIBLE_DEVICES" not in env:
-        return None
-    raw = env.get("CUDA_VISIBLE_DEVICES", "")
-    tokens = tuple(token.strip() for token in raw.split(",") if token.strip())
-    if not tokens or tokens == ("-1",):
-        return ()
-    return tokens
-
-
-def match_visible_device(
-    token: str,
-    rows: Sequence[Any],
-    *,
-    index_getter: Callable[[Any], str] = lambda row: row[0],
-    uuid_getter: Callable[[Any], str | None] = lambda row: row[1],
-) -> Any | None:
-    if token.startswith("-"):
-        return None
-    if token.isdigit():
-        return next((row for row in rows if index_getter(row) == token), None)
-    token_lower = token.lower()
-    matches = tuple(
-        row
-        for row in rows
-        if (uuid := uuid_getter(row))
-        and (uuid.lower() == token_lower or uuid.lower().startswith(token_lower))
-    )
-    return matches[0] if len(matches) == 1 else None
-
-
-def parse_nvidia_smi_devices(
-    output: str,
-    *,
-    environ: Mapping[str, str] | None = None,
-) -> tuple[NvidiaDevice, ...]:
-    """Parse queried devices and apply CUDA visibility/remapping semantics."""
-
-    rows: list[tuple[str, str, str, tuple[int, int], str | None]] = []
-    for raw_row in csv.reader(output.splitlines()):
-        if len(raw_row) not in (4, 5):
-            continue
-        physical_index = raw_row[0].strip()
-        uuid = raw_row[1].strip()
-        name = raw_row[2].strip()
-        raw_capability = raw_row[3].strip()
-        driver_version = raw_row[4].strip() if len(raw_row) == 5 else None
-        if driver_version == "":
-            driver_version = None
-        capability = _parse_capability(raw_capability)
-        if not physical_index.isdigit() or not uuid or not name or capability is None:
-            continue
-        rows.append((physical_index, uuid, name, capability, driver_version))
-
-    tokens = visible_cuda_tokens(os.environ if environ is None else environ)
-    if tokens is None:
-        visible_rows = rows
-    else:
-        visible_rows = []
-        for token in tokens:
-            matched = match_visible_device(token, rows)
-            if matched is not None and matched not in visible_rows:
-                visible_rows.append(matched)
-    return tuple(
-        NvidiaDevice(
-            logical_index=logical_index,
-            physical_id=row[0],
-            name=row[2],
-            capability=row[3],
-            uuid=row[1],
-            driver_version=row[4],
-        )
-        for logical_index, row in enumerate(visible_rows)
-    )
-
-
-def _default_runner(command: Sequence[str], **kwargs: Any) -> subprocess.CompletedProcess:
-    return subprocess.run(command, **kwargs)
 
 
 def _run_streaming_to_stderr(
@@ -622,204 +591,6 @@ def _run_streaming_to_stderr(
     )
 
 
-_TORCH_PROBE_SCRIPT = r"""
-import json
-payload = {"cuda_available": False, "cuda_version": None, "hip": None, "devices": []}
-try:
-    import torch
-    payload["hip"] = getattr(torch.version, "hip", None)
-    payload["cuda_version"] = getattr(torch.version, "cuda", None)
-    payload["cuda_available"] = bool(torch.cuda.is_available())
-    if payload["cuda_available"]:
-        for index in range(torch.cuda.device_count()):
-            payload["devices"].append({
-                "logical_index": index,
-                "name": torch.cuda.get_device_name(index),
-                "capability": list(torch.cuda.get_device_capability(index)),
-            })
-except Exception as exc:
-    payload["error"] = f"{type(exc).__name__}: {exc}"
-print(json.dumps(payload))
-"""
-
-
-def _run_probe(
-    runner: Callable[..., subprocess.CompletedProcess],
-    command: Sequence[str],
-    *,
-    timeout: float,
-) -> subprocess.CompletedProcess | None:
-    try:
-        return runner(
-            tuple(command),
-            check=False,
-            capture_output=True,
-            text=True,
-            timeout=timeout,
-        )
-    except (OSError, subprocess.SubprocessError, TimeoutError):
-        return None
-
-
-def query_nvidia_smi_devices(
-    *,
-    runner: Callable[..., subprocess.CompletedProcess] = _default_runner,
-    environ: Mapping[str, str] | None = None,
-    timeout: float = 5.0,
-) -> tuple[NvidiaDevice, ...]:
-    env = os.environ if environ is None else environ
-    if visible_cuda_tokens(env) == ():
-        return ()
-    query = _run_probe(
-        runner,
-        (
-            "nvidia-smi",
-            "--query-gpu=index,uuid,name,compute_cap,driver_version",
-            "--format=csv,noheader,nounits",
-        ),
-        timeout=timeout,
-    )
-    if query is None or query.returncode != 0:
-        return ()
-    return parse_nvidia_smi_devices(query.stdout, environ=env)
-
-
-def probe_nvidia(
-    *,
-    runner: Callable[..., subprocess.CompletedProcess] = _default_runner,
-    environ: Mapping[str, str] | None = None,
-    python_executable: str = sys.executable,
-    timeout: float = 5.0,
-) -> NvidiaProbe:
-    """Probe NVIDIA visibility without importing Torch or Paddle in this process."""
-
-    environ = os.environ if environ is None else environ
-    if visible_cuda_tokens(environ) == ():
-        return NvidiaProbe(reason="CUDA_VISIBLE_DEVICES hides all NVIDIA devices")
-
-    smi_devices = query_nvidia_smi_devices(
-        runner=runner,
-        environ=environ,
-        timeout=timeout,
-    )
-    smi_driver = next(
-        (device.driver_version for device in smi_devices if device.driver_version),
-        None,
-    )
-
-    torch_result = _run_probe(
-        runner,
-        (python_executable, "-c", _TORCH_PROBE_SCRIPT),
-        timeout=timeout,
-    )
-    torch_payload: Mapping[str, Any] = {}
-    if torch_result is not None and torch_result.returncode == 0:
-        try:
-            loaded = json.loads(torch_result.stdout)
-            if isinstance(loaded, Mapping):
-                torch_payload = loaded
-        except (TypeError, json.JSONDecodeError):
-            pass
-    if torch_payload.get("hip"):
-        return NvidiaProbe(
-            reason="Torch reports a ROCm runtime; Paddle GPU selection supports NVIDIA CUDA only",
-            rocm=True,
-        )
-
-    smi_by_logical = {device.logical_index: device for device in smi_devices}
-    torch_devices: list[NvidiaDevice] = []
-    if torch_payload.get("cuda_available"):
-        raw_devices = torch_payload.get("devices")
-        if isinstance(raw_devices, list):
-            for item in raw_devices:
-                if not isinstance(item, Mapping):
-                    continue
-                index = item.get("logical_index")
-                raw_capability = item.get("capability")
-                if (
-                    type(index) is not int
-                    or not isinstance(raw_capability, (list, tuple))
-                    or len(raw_capability) != 2
-                    or not all(type(part) is int for part in raw_capability)
-                ):
-                    continue
-                name = str(item.get("name") or f"NVIDIA GPU {index}")
-                capability = (raw_capability[0], raw_capability[1])
-                smi_candidate = smi_by_logical.get(index)
-                smi_match = (
-                    smi_candidate
-                    if smi_candidate is not None
-                    and smi_candidate.name == name
-                    and smi_candidate.capability == capability
-                    else None
-                )
-                torch_devices.append(
-                    NvidiaDevice(
-                        logical_index=index,
-                        physical_id=(
-                            smi_match.physical_id if smi_match is not None else str(index)
-                        ),
-                        name=name,
-                        capability=capability,
-                        uuid=smi_match.uuid if smi_match is not None else None,
-                        driver_version=(
-                            smi_match.driver_version
-                            if smi_match is not None
-                            else smi_driver
-                        ),
-                    )
-                )
-
-    devices = tuple(torch_devices) if torch_devices else smi_devices
-    torch_cuda = _parse_version(torch_payload.get("cuda_version"))
-    smi_cuda: tuple[int, int] | None = None
-    if devices:
-        summary = _run_probe(runner, ("nvidia-smi",), timeout=timeout)
-        if summary is not None and summary.returncode == 0:
-            match = re.search(r"CUDA\s+Version\s*:\s*([0-9.]+)", summary.stdout)
-            if match is not None:
-                smi_cuda = _parse_version(match.group(1))
-    versions = tuple(version for version in (smi_cuda, torch_cuda) if version is not None)
-    cuda_version = min(versions) if versions else None
-    if not devices:
-        return NvidiaProbe(
-            cuda_version=cuda_version,
-            reason="NVIDIA probes found no visible CUDA device",
-        )
-    compatible = tuple(
-        device for device in devices if device.capability >= MINIMUM_COMPUTE_CAPABILITY
-    )
-    if not compatible:
-        capabilities = ", ".join(
-            f"{device.name}={device.capability[0]}.{device.capability[1]}"
-            for device in devices
-        )
-        return NvidiaProbe(
-            devices=devices,
-            cuda_version=cuda_version,
-            reason=(
-                "visible NVIDIA devices do not meet the minimum compute capability "
-                f"7.5 ({capabilities})"
-            ),
-        )
-    if cuda_flavor_for_version(cuda_version) is None:
-        rendered = (
-            f"{cuda_version[0]}.{cuda_version[1]}"
-            if cuda_version is not None
-            else "unknown"
-        )
-        return NvidiaProbe(
-            devices=devices,
-            cuda_version=cuda_version,
-            reason=f"CUDA {rendered} does not support an official pinned Paddle wheel",
-        )
-    return NvidiaProbe(
-        devices=devices,
-        cuda_version=cuda_version,
-        reason="compatible NVIDIA CUDA device detected",
-    )
-
-
 def _distribution_version(name: str) -> str | None:
     try:
         return importlib_metadata.version(name)
@@ -827,18 +598,352 @@ def _distribution_version(name: str) -> str | None:
         return None
 
 
+def _write_json_atomic(path: Path, payload: Mapping[str, Any], *, prefix: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    descriptor, temporary_name = tempfile.mkstemp(
+        prefix=prefix,
+        suffix=".tmp",
+        dir=path.parent,
+    )
+    temporary = Path(temporary_name)
+    try:
+        with os.fdopen(descriptor, "w", encoding="utf-8") as handle:
+            json.dump(payload, handle, indent=2, sort_keys=True)
+            handle.write("\n")
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(temporary, path)
+    finally:
+        temporary.unlink(missing_ok=True)
+
+
+def _worker_python_path(venv_dir: Path) -> Path:
+    return venv_dir / "bin" / "python"
+
+
+def _ready_marker_path(target_dir: Path) -> Path:
+    return target_dir / "ready.json"
+
+
+def _expected_ready_payload(
+    *,
+    flavor: str,
+    distribution: str,
+    python_abi: str,
+) -> dict[str, Any]:
+    return {
+        "schema_version": STATE_SCHEMA_VERSION,
+        "flavor": flavor,
+        "distribution": distribution,
+        "paddle_version": PADDLE_VERSION,
+        "paddleocr_version": PADDLEOCR_VERSION,
+        "python_abi": python_abi,
+        "verified": True,
+    }
+
+
+def _is_worker_python_executable(worker_python: Path) -> bool:
+    try:
+        return worker_python.is_file() and os.access(worker_python, os.X_OK)
+    except OSError:
+        return False
+
+
+def _is_venv_ready(
+    target_dir: Path,
+    *,
+    flavor: str,
+    distribution: str,
+    python_abi: str,
+) -> bool:
+    if not _is_worker_python_executable(_worker_python_path(target_dir)):
+        return False
+    try:
+        payload = json.loads(_ready_marker_path(target_dir).read_text(encoding="utf-8"))
+    except (OSError, UnicodeError, json.JSONDecodeError):
+        return False
+    if not isinstance(payload, Mapping):
+        return False
+    if payload.get("verified") is not True or type(payload.get("schema_version")) is not int:
+        return False
+    return dict(payload) == _expected_ready_payload(
+        flavor=flavor,
+        distribution=distribution,
+        python_abi=python_abi,
+    )
+
+
+def _venv_site_packages_dirs(venv_dir: Path) -> list[Path]:
+    candidates = sorted(
+        path
+        for pattern in ("lib/python*/site-packages", "lib64/python*/site-packages")
+        for path in venv_dir.glob(pattern)
+        if path.is_dir()
+    )
+    seen: set[Path] = set()
+    unique: list[Path] = []
+    for path in candidates:
+        try:
+            resolved = path.resolve()
+        except OSError:
+            continue
+        if resolved not in seen:
+            seen.add(resolved)
+            unique.append(path)
+    return unique
+
+
+def _venv_paddle_distributions(venv_dir: Path) -> dict[str, str]:
+    site_dirs = _venv_site_packages_dirs(venv_dir)
+    if not site_dirs:
+        return {}
+    return _paddle_distributions_in_paths([str(path) for path in site_dirs])
+
+
+def load_gpu_failure_marker(
+    environ: Mapping[str, str] | None = None,
+) -> dict[str, Any] | None:
+    path = gpu_failure_marker_path(environ)
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeError, json.JSONDecodeError):
+        return None
+    if (
+        not isinstance(payload, Mapping)
+        or type(payload.get("schema_version")) is not int
+        or payload.get("schema_version") != STATE_SCHEMA_VERSION
+    ):
+        return None
+    reason = payload.get("reason")
+    if not isinstance(reason, str) or not reason.strip():
+        return None
+    driver_version = payload.get("driver_version")
+    gpu_uuid = payload.get("gpu_uuid")
+    recorded_at = payload.get("recorded_at")
+    return {
+        "schema_version": STATE_SCHEMA_VERSION,
+        "reason": reason,
+        "driver_version": str(driver_version) if driver_version is not None else None,
+        "gpu_uuid": str(gpu_uuid) if gpu_uuid is not None else None,
+        "recorded_at": str(recorded_at) if recorded_at is not None else None,
+    }
+
+
+def record_gpu_worker_failure(
+    reason: str,
+    *,
+    driver_version: str | None = None,
+    gpu_uuid: str | None = None,
+    environ: Mapping[str, str] | None = None,
+) -> dict[str, Any]:
+    payload = {
+        "schema_version": STATE_SCHEMA_VERSION,
+        "reason": str(reason),
+        "driver_version": str(driver_version) if driver_version is not None else None,
+        "gpu_uuid": str(gpu_uuid) if gpu_uuid is not None else None,
+        "recorded_at": datetime.now(timezone.utc).isoformat(),
+    }
+    _write_json_atomic(
+        gpu_failure_marker_path(environ),
+        payload,
+        prefix="paddle-gpu-failure-",
+    )
+    return payload
+
+
+def clear_gpu_failure_marker(environ: Mapping[str, str] | None = None) -> bool:
+    path = gpu_failure_marker_path(environ)
+    try:
+        path.unlink()
+        return True
+    except FileNotFoundError:
+        return False
+
+
+def _atomic_promote_dir(staged_dir: Path, target_dir: Path) -> None:
+    if not os.path.lexists(target_dir):
+        os.replace(staged_dir, target_dir)
+        return
+
+    backup_dir = Path(
+        tempfile.mkdtemp(prefix=f"{target_dir.name}-backup-", dir=target_dir.parent)
+    )
+    backup_dir.rmdir()
+    os.replace(target_dir, backup_dir)
+    try:
+        os.replace(staged_dir, target_dir)
+    except BaseException:
+        if os.path.lexists(backup_dir) and not os.path.lexists(target_dir):
+            try:
+                os.replace(backup_dir, target_dir)
+            except OSError:
+                pass
+        raise
+    shutil.rmtree(backup_dir, ignore_errors=True)
+
+
+def _uv_env(
+    environ: Mapping[str, str],
+    *,
+    download_timeout: float | None = None,
+) -> dict[str, str]:
+    env = {
+        key: value
+        for key, value in environ.items()
+        if key != "VIRTUAL_ENV"
+        and (not key.startswith("UV_") or key in _UV_PASSTHROUGH_ENV_VARS)
+    }
+    if not str(env.get("UV_HTTP_TIMEOUT", "")).strip():
+        if download_timeout is None:
+            timeout_seconds = DEFAULT_UV_HTTP_TIMEOUT_SECONDS
+        else:
+            timeout_seconds = max(
+                1,
+                min(
+                    DEFAULT_UV_HTTP_TIMEOUT_SECONDS,
+                    int(math.ceil(download_timeout)),
+                ),
+            )
+        env["UV_HTTP_TIMEOUT"] = str(timeout_seconds)
+    if not str(env.get("UV_HTTP_RETRIES", "")).strip():
+        env["UV_HTTP_RETRIES"] = str(DEFAULT_UV_HTTP_RETRIES)
+    return env
+
+
+def _find_uv(python_executable: str, environ: Mapping[str, str]) -> str:
+    if os.path.dirname(python_executable):
+        sibling = Path(python_executable).parent / "uv"
+        if sibling.is_file() and os.access(sibling, os.X_OK):
+            return str(sibling)
+    try:
+        import uv as uv_pkg
+
+        found_uv = uv_pkg.find_uv_bin()
+    except (ImportError, FileNotFoundError, OSError, AttributeError):
+        found_uv = None
+    if found_uv:
+        uv_path = Path(found_uv)
+        if uv_path.is_file() and os.access(uv_path, os.X_OK):
+            return str(uv_path)
+    path_env = environ.get("PATH")
+    if path_env:
+        which_uv = shutil.which("uv", path=path_env)
+        if which_uv:
+            return which_uv
+    raise _PaddleUvUnavailableError(
+        "uv is unavailable for Paddle runtime setup "
+        "(not found next to Python interpreter, via uv package, or on PATH); "
+        "reinstall keyframe or install uv onto PATH and retry"
+    )
+
+
+def _run_subprocess(
+    runner: Callable[..., subprocess.CompletedProcess],
+    command: Sequence[str],
+    *,
+    timeout: float | None = None,
+    stream_output: bool = False,
+    timeout_action: str | None = None,
+    env: Mapping[str, str] | None = None,
+    model_acquisition_exit_code: int | None = None,
+) -> subprocess.CompletedProcess:
+    try:
+        if stream_output and runner is _default_runner:
+            result = _run_streaming_to_stderr(
+                command,
+                timeout=timeout,
+                env=env,
+            )
+        else:
+            run_kwargs: dict[str, Any] = {
+                "check": False,
+                "text": True,
+                "timeout": timeout,
+                "capture_output": True,
+            }
+            if env is not None:
+                run_kwargs["env"] = dict(env)
+            result = runner(tuple(command), **run_kwargs)
+    except (subprocess.TimeoutExpired, TimeoutError) as exc:
+        seconds = getattr(exc, "timeout", None)
+        if seconds is None:
+            seconds = timeout
+        limit = f" after {seconds:g}s" if isinstance(seconds, (int, float)) else ""
+        if timeout_action is not None:
+            raise _PaddleCommandTimeoutError(
+                f"timed out {timeout_action}{limit}; retry with {_TIMEOUT_RETRY_HINT}"
+            ) from exc
+        raise PaddleSetupError(
+            f"command timed out{limit}: {type(exc).__name__}: {exc}"
+        ) from exc
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise PaddleSetupError(f"command failed: {type(exc).__name__}: {exc}") from exc
+    if result.returncode != 0:
+        cleaned_stderr = _ANSI_ESCAPE_RE.sub("", result.stderr or "").strip()
+        cleaned_stdout = _ANSI_ESCAPE_RE.sub("", result.stdout or "").strip()
+        detail = cleaned_stderr or cleaned_stdout or "no command output"
+        if (
+            model_acquisition_exit_code is not None
+            and result.returncode == model_acquisition_exit_code
+        ):
+            raise _PaddleModelAcquisitionError(detail)
+        if (
+            stream_output
+            and timeout_action is not None
+            and "timed out" in cleaned_stderr.lower()
+        ):
+            raise _PaddleCommandTimeoutError(
+                f"timed out {timeout_action}: {detail}; "
+                f"retry with UV_HTTP_TIMEOUT=<seconds> or {_TIMEOUT_RETRY_HINT}"
+            )
+        raise PaddleSetupError(f"command exited {result.returncode}: {detail}")
+    return result
+
+
+def _verify_worker_with_client(
+    worker_python: Path,
+    device: str,
+    timeout: float | None,
+) -> dict[str, Any] | None:
+    from keyframe.paddle_ocr_client import (
+        PaddleOCRClient,
+        PaddleOCRCudaOOMError,
+        PaddleOCRRuntimeError,
+    )
+
+    client = PaddleOCRClient(
+        worker_python=worker_python,
+        device=device,
+        timeout=timeout,
+        allow_fallback=False,
+    )
+    try:
+        client.verify()
+        return client.hello_info
+    except PaddleOCRCudaOOMError as exc:
+        raise _PaddleWorkerCudaOOMError(str(exc)) from exc
+    except PaddleOCRRuntimeError as exc:
+        if exc.code == "model_acquisition_failed":
+            if client.hello_info is not None:
+                raise _PaddleModelAcquisitionError(str(exc)) from exc
+            raise PaddleSetupError(f"worker verification failed on {device}: {exc}") from exc
+        raise
+    finally:
+        client.close()
+
+
 def _load_state(path: Path) -> PaddleRuntimeSelection | None:
     try:
         payload = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, UnicodeError, json.JSONDecodeError):
         return None
-    if not isinstance(payload, Mapping) or payload.get("schema_version") != STATE_SCHEMA_VERSION:
+    if not isinstance(payload, Mapping) or payload.get("schema_version") != _LEGACY_STATE_SCHEMA_VERSION:
         return None
     status = payload.get("status")
     if status not in {"gpu", "cpu", "not-applicable", "error"}:
         return None
     return PaddleRuntimeSelection(
-        schema_version=STATE_SCHEMA_VERSION,
+        schema_version=_LEGACY_STATE_SCHEMA_VERSION,
         status=status,
         distribution=(
             str(payload["distribution"])
@@ -1291,27 +1396,10 @@ class PaddleRuntimeManager:
         return None
 
     def _uv_env(self) -> dict[str, str]:
-        env = {
-            key: value
-            for key, value in self._current_environ().items()
-            if key != "VIRTUAL_ENV"
-            and (not key.startswith("UV_") or key in _UV_PASSTHROUGH_ENV_VARS)
-        }
-        if not str(env.get("UV_HTTP_TIMEOUT", "")).strip():
-            if self.download_timeout is None:
-                timeout_seconds = DEFAULT_UV_HTTP_TIMEOUT_SECONDS
-            else:
-                timeout_seconds = max(
-                    1,
-                    min(
-                        DEFAULT_UV_HTTP_TIMEOUT_SECONDS,
-                        int(math.ceil(self.download_timeout)),
-                    ),
-                )
-            env["UV_HTTP_TIMEOUT"] = str(timeout_seconds)
-        if not str(env.get("UV_HTTP_RETRIES", "")).strip():
-            env["UV_HTTP_RETRIES"] = str(DEFAULT_UV_HTTP_RETRIES)
-        return env
+        return _uv_env(
+            self._current_environ(),
+            download_timeout=self.download_timeout,
+        )
 
     def _run(
         self,
@@ -1323,83 +1411,18 @@ class PaddleRuntimeManager:
         env: Mapping[str, str] | None = None,
         model_acquisition_exit_code: int | None = None,
     ) -> subprocess.CompletedProcess:
-        try:
-            if stream_output and self.runner is _default_runner:
-                result = _run_streaming_to_stderr(
-                    command,
-                    timeout=timeout,
-                    env=env,
-                )
-            else:
-                run_kwargs: dict[str, Any] = {
-                    "check": False,
-                    "text": True,
-                    "timeout": timeout,
-                    "capture_output": True,
-                }
-                if env is not None:
-                    run_kwargs["env"] = dict(env)
-                result = self.runner(tuple(command), **run_kwargs)
-        except (subprocess.TimeoutExpired, TimeoutError) as exc:
-            seconds = getattr(exc, "timeout", None)
-            if seconds is None:
-                seconds = timeout
-            limit = f" after {seconds:g}s" if isinstance(seconds, (int, float)) else ""
-            if timeout_action is not None:
-                raise _PaddleCommandTimeoutError(
-                    f"timed out {timeout_action}{limit}; retry with {_TIMEOUT_RETRY_HINT}"
-                ) from exc
-            raise PaddleSetupError(
-                f"command timed out{limit}: {type(exc).__name__}: {exc}"
-            ) from exc
-        except (OSError, subprocess.SubprocessError) as exc:
-            raise PaddleSetupError(f"command failed: {type(exc).__name__}: {exc}") from exc
-        if result.returncode != 0:
-            cleaned_stderr = _ANSI_ESCAPE_RE.sub("", result.stderr or "").strip()
-            cleaned_stdout = _ANSI_ESCAPE_RE.sub("", result.stdout or "").strip()
-            detail = cleaned_stderr or cleaned_stdout or "no command output"
-            if (
-                model_acquisition_exit_code is not None
-                and result.returncode == model_acquisition_exit_code
-            ):
-                raise _PaddleModelAcquisitionError(detail)
-            if (
-                stream_output
-                and timeout_action is not None
-                and "timed out" in cleaned_stderr.lower()
-            ):
-                raise _PaddleCommandTimeoutError(
-                    f"timed out {timeout_action}: {detail}; "
-                    f"retry with UV_HTTP_TIMEOUT=<seconds> or {_TIMEOUT_RETRY_HINT}"
-                )
-            raise PaddleSetupError(f"command exited {result.returncode}: {detail}")
-        return result
+        return _run_subprocess(
+            self.runner,
+            command,
+            timeout=timeout,
+            stream_output=stream_output,
+            timeout_action=timeout_action,
+            env=env,
+            model_acquisition_exit_code=model_acquisition_exit_code,
+        )
 
     def _resolve_uv_executable(self) -> str:
-        if os.path.dirname(self.python_executable):
-            sibling = Path(self.python_executable).parent / "uv"
-            if sibling.is_file() and os.access(sibling, os.X_OK):
-                return str(sibling)
-        try:
-            import uv as uv_pkg
-
-            found_uv = uv_pkg.find_uv_bin()
-        except (ImportError, FileNotFoundError, OSError, AttributeError):
-            found_uv = None
-        if found_uv:
-            uv_path = Path(found_uv)
-            if uv_path.is_file() and os.access(uv_path, os.X_OK):
-                return str(uv_path)
-        path_env = self._current_environ().get("PATH")
-        if path_env:
-            which_uv = shutil.which("uv", path=path_env)
-            if which_uv:
-                return which_uv
-        raise PaddleSetupError(
-            "uv is unavailable for Paddle runtime setup "
-            "(not found next to Python interpreter, via uv package, or on PATH); "
-            "reinstall keyframe or install uv onto PATH and retry"
-        )
+        return _find_uv(self.python_executable, self._current_environ())
 
     def _ensure_uv(self) -> str:
         if self._uv_executable is not None:
@@ -1408,7 +1431,7 @@ class PaddleRuntimeManager:
         try:
             self._run((uv_bin, "--version"), timeout=30.0, env=self._uv_env())
         except PaddleSetupError as exc:
-            raise PaddleSetupError(
+            raise _PaddleUvUnavailableError(
                 f"uv is unavailable for Paddle runtime setup ({uv_bin} --version failed: {exc}); "
                 "reinstall keyframe or install uv onto PATH and retry"
             ) from exc
@@ -1623,7 +1646,7 @@ class PaddleRuntimeManager:
             else None
         )
         result = PaddleRuntimeSelection(
-            schema_version=STATE_SCHEMA_VERSION,
+            schema_version=_LEGACY_STATE_SCHEMA_VERSION,
             status="error",
             distribution=None,
             version=None,
@@ -1748,7 +1771,7 @@ class PaddleRuntimeManager:
         self.progress("Paddle CPU runtime is ready.")
         return self._persist(
             PaddleRuntimeSelection(
-                schema_version=STATE_SCHEMA_VERSION,
+                schema_version=_LEGACY_STATE_SCHEMA_VERSION,
                 status="cpu",
                 distribution="paddlepaddle",
                 version=PADDLE_VERSION,
@@ -1839,7 +1862,7 @@ class PaddleRuntimeManager:
         self.progress(f"Paddle GPU runtime is ready on {ocr_device} ({flavor}).")
         return self._persist(
             PaddleRuntimeSelection(
-                schema_version=STATE_SCHEMA_VERSION,
+                schema_version=_LEGACY_STATE_SCHEMA_VERSION,
                 status="gpu",
                 distribution="paddlepaddle-gpu",
                 version=PADDLE_VERSION,
@@ -1866,7 +1889,7 @@ class PaddleRuntimeManager:
     ) -> PaddleRuntimeSelection:
         if (self.system, self.machine) == ("Darwin", "arm64"):
             return PaddleRuntimeSelection(
-                schema_version=STATE_SCHEMA_VERSION,
+                schema_version=_LEGACY_STATE_SCHEMA_VERSION,
                 status="not-applicable",
                 distribution=None,
                 version=None,
@@ -1877,7 +1900,7 @@ class PaddleRuntimeManager:
             )
         if (self.system, self.machine) != ("Linux", "x86_64"):
             result = PaddleRuntimeSelection(
-                schema_version=STATE_SCHEMA_VERSION,
+                schema_version=_LEGACY_STATE_SCHEMA_VERSION,
                 status="error",
                 distribution=None,
                 version=None,
@@ -1973,7 +1996,7 @@ def record_gpu_runtime_failure(
         return selection
     path = state_path or selection.state_path or state_file_path()
     fallback = PaddleRuntimeSelection(
-        schema_version=STATE_SCHEMA_VERSION,
+        schema_version=_LEGACY_STATE_SCHEMA_VERSION,
         status="cpu",
         distribution=selection.distribution,
         version=selection.version,
@@ -1989,3 +2012,798 @@ def record_gpu_runtime_failure(
     with _InterprocessLock(path.with_name("paddle-runtime.lock")):
         _write_state(path, fallback)
     return fallback
+
+
+class PaddleVenvManager:
+    """Provision, verify, and reuse isolated Linux PaddleOCR worker virtualenvs."""
+
+    def __init__(
+        self,
+        *,
+        python_abi: str | None = None,
+        system: str | None = None,
+        machine: str | None = None,
+        runner: Callable[..., subprocess.CompletedProcess] = _default_runner,
+        gpu_probe: Callable[[], NvidiaProbe] | None = None,
+        verifier: Callable[[Path, str, float | None], Any] | None = None,
+        progress: Callable[[str], None] | None = None,
+        python_executable: str = sys.executable,
+        environ: Mapping[str, str] | None = None,
+        download_timeout: float | None = None,
+    ) -> None:
+        self.python_abi = python_abi or python_abi_tag()
+        self.system = system or platform.system()
+        self.machine = (machine or platform.machine()).lower()
+        self.runner = runner
+        self._environ = environ
+        self.gpu_probe = gpu_probe or (
+            lambda: probe_nvidia(
+                runner=runner,
+                environ=self._current_environ(),
+            )
+        )
+        self._verifier = verifier or _verify_worker_with_client
+        self.progress = progress or (lambda _message: None)
+        self.python_executable = python_executable
+        self._uv_executable: str | None = None
+        self.download_timeout, self._timeout_disabled = _resolve_download_timeout(
+            download_timeout,
+            self._current_environ(),
+        )
+
+    def _current_environ(self) -> Mapping[str, str]:
+        return os.environ if self._environ is None else self._environ
+
+    def _venv_dir(self, flavor: str) -> Path:
+        return paddle_venv_dir(
+            flavor,
+            python_abi=self.python_abi,
+            environ=self._current_environ(),
+        )
+
+    def _uv_env(self) -> dict[str, str]:
+        return _uv_env(
+            self._current_environ(),
+            download_timeout=self.download_timeout,
+        )
+
+    def _verify_timeout(self) -> float | None:
+        if self._timeout_disabled:
+            return None
+        if self.download_timeout is not None:
+            return self.download_timeout
+        return DEFAULT_VERIFY_TIMEOUT
+
+    def _lock_timeout(self) -> float | None:
+        if self.download_timeout is None:
+            return None
+        return max(DEFAULT_LOCK_TIMEOUT, self.download_timeout)
+
+    def _unsupported_selection(self) -> PaddleWorkerSelection:
+        return PaddleWorkerSelection(
+            status="unsupported",
+            distribution=None,
+            version=None,
+            paddleocr_version=None,
+            ocr_device=None,
+            cuda_flavor=None,
+            worker_python=None,
+            venv_dir=None,
+            changed=False,
+            reason=(
+                "isolated PaddleOCR worker supports Linux x86-64 only "
+                f"(detected {self.system} {self.machine})"
+            ),
+        )
+
+    def _error_result(
+        self,
+        reason: str,
+        *,
+        changed: bool = False,
+        gpu_failure: str | None = None,
+    ) -> PaddleWorkerSelection:
+        return PaddleWorkerSelection(
+            status="error",
+            distribution=None,
+            version=None,
+            paddleocr_version=None,
+            ocr_device=None,
+            cuda_flavor=None,
+            worker_python=None,
+            venv_dir=None,
+            changed=changed,
+            reason=reason,
+            gpu_failure=gpu_failure,
+        )
+
+    def _run(
+        self,
+        command: Sequence[str],
+        *,
+        timeout: float | None = None,
+        stream_output: bool = False,
+        timeout_action: str | None = None,
+        env: Mapping[str, str] | None = None,
+    ) -> subprocess.CompletedProcess:
+        return _run_subprocess(
+            self.runner,
+            command,
+            timeout=timeout,
+            stream_output=stream_output,
+            timeout_action=timeout_action,
+            env=env,
+        )
+
+    def _ensure_uv(self) -> str:
+        if self._uv_executable is not None:
+            return self._uv_executable
+        uv_bin = _find_uv(self.python_executable, self._current_environ())
+        try:
+            self._run((uv_bin, "--version"), timeout=30.0, env=self._uv_env())
+        except PaddleSetupError as exc:
+            raise _PaddleUvUnavailableError(
+                f"uv is unavailable for Paddle runtime setup ({uv_bin} --version failed: {exc}); "
+                "reinstall keyframe or install uv onto PATH and retry"
+            ) from exc
+        self._uv_executable = uv_bin
+        return uv_bin
+
+    def _run_cached_uv_pip_step(
+        self,
+        *,
+        label: str,
+        cache_dir: Path,
+        build_command: Callable[[bool], tuple[str, ...]],
+        progress_label: str,
+    ) -> None:
+        had_cache = cache_dir.is_dir() and any(cache_dir.iterdir())
+        cache_dir.mkdir(parents=True, exist_ok=True)
+        if had_cache:
+            self.progress(f"Trying cached {label} install from {cache_dir}...")
+            try:
+                self._run(
+                    build_command(True),
+                    timeout=self.download_timeout,
+                    stream_output=False,
+                    timeout_action=f"installing {label} from cache",
+                    env=self._uv_env(),
+                )
+                return
+            except _PaddleCommandTimeoutError:
+                raise
+            except PaddleSetupError as exc:
+                self.progress(
+                    f"Cached {label} install unavailable ({exc}); fetching online..."
+                )
+        self.progress(progress_label)
+        try:
+            self._run(
+                build_command(False),
+                timeout=self.download_timeout,
+                stream_output=True,
+                timeout_action=f"downloading/installing {label}",
+                env=self._uv_env(),
+            )
+            return
+        except _PaddleCommandTimeoutError:
+            raise
+        except PaddleSetupError as exc:
+            if not had_cache:
+                raise
+            self.progress(
+                f"Warning: {label} install failed with existing uv cache ({exc}); "
+                f"clearing {cache_dir} and retrying..."
+            )
+            shutil.rmtree(cache_dir, ignore_errors=True)
+            cache_dir.mkdir(parents=True, exist_ok=True)
+            self._run(
+                build_command(False),
+                timeout=self.download_timeout,
+                stream_output=True,
+                timeout_action=f"downloading/installing {label}",
+                env=self._uv_env(),
+            )
+
+    def _verify_worker(self, worker_python: Path, device: str) -> None:
+        from keyframe.paddle_ocr_client import PaddleOCRCudaOOMError, PaddleOCRRuntimeError
+
+        self.progress(f"Verifying PaddleOCR worker on {device}...")
+        timeout = self._verify_timeout()
+        try:
+            self._verifier(worker_python, device, timeout)
+        except (_PaddleModelAcquisitionError, _PaddleWorkerCudaOOMError, _PaddleCommandTimeoutError):
+            raise
+        except PaddleOCRCudaOOMError as exc:
+            raise _PaddleWorkerCudaOOMError(str(exc)) from exc
+        except PaddleOCRRuntimeError as exc:
+            if exc.code == "model_acquisition_failed" and exc.phase != "init":
+                raise _PaddleModelAcquisitionError(str(exc)) from exc
+            if exc.code == "cuda_oom":
+                raise _PaddleWorkerCudaOOMError(str(exc)) from exc
+            if "timed out" in str(exc).lower():
+                raise _PaddleCommandTimeoutError(
+                    f"timed out verifying PaddleOCR worker ({device}): {exc}; "
+                    f"retry with {_TIMEOUT_RETRY_HINT}"
+                ) from exc
+            raise PaddleSetupError(f"worker verification failed on {device}: {exc}") from exc
+        except (TimeoutError, subprocess.TimeoutExpired) as exc:
+            raise _PaddleCommandTimeoutError(
+                f"timed out verifying PaddleOCR worker ({device}): {exc}; "
+                f"retry with {_TIMEOUT_RETRY_HINT}"
+            ) from exc
+        except PaddleSetupError:
+            raise
+        except Exception as exc:
+            raise PaddleSetupError(
+                f"worker verification failed on {device}: {type(exc).__name__}: {exc}"
+            ) from exc
+
+    def _provision_target(
+        self,
+        *,
+        flavor: str,
+        distribution: str,
+        ocr_device: str,
+        target_dir: Path,
+    ) -> Path:
+        uv_bin = self._ensure_uv()
+        env = self._current_environ()
+        target_dir.parent.mkdir(parents=True, exist_ok=True)
+        staged_dir = Path(
+            tempfile.mkdtemp(prefix=f"{target_dir.name}-staging-", dir=target_dir.parent)
+        )
+        staged_python = _worker_python_path(staged_dir)
+
+        constraints_fd, constraints_name = tempfile.mkstemp(
+            prefix=f"{target_dir.name}-constraints-",
+            suffix=".txt",
+            dir=target_dir.parent,
+        )
+        constraints_file = Path(constraints_name)
+        try:
+            with os.fdopen(constraints_fd, "w", encoding="utf-8") as handle:
+                handle.write(f"{distribution}=={PADDLE_VERSION}\n")
+                handle.write(f"{_PADDLE_CONSTRAINTS_NUMPY}\n")
+
+            self.progress(f"Creating isolated PaddleOCR worker venv ({flavor})...")
+            self._run(
+                (
+                    uv_bin,
+                    "venv",
+                    "--no-config",
+                    "--no-python-downloads",
+                    "--relocatable",
+                    "--python",
+                    self.python_executable,
+                    str(staged_dir),
+                ),
+                timeout=self.download_timeout,
+                timeout_action=f"creating PaddleOCR worker venv ({flavor})",
+                env=self._uv_env(),
+            )
+
+            paddle_cache_dir = paddle_uv_cache_dir(flavor, env)
+            self._run_cached_uv_pip_step(
+                label=f"{distribution}=={PADDLE_VERSION} ({flavor})",
+                cache_dir=paddle_cache_dir,
+                build_command=lambda offline: (
+                    uv_bin,
+                    "pip",
+                    "install",
+                    "--no-config",
+                    "--no-python-downloads",
+                    *(("--offline",) if offline else ()),
+                    "--python",
+                    str(staged_python),
+                    "--cache-dir",
+                    str(paddle_cache_dir),
+                    "--default-index",
+                    PADDLE_INDEXES[flavor],
+                    "--constraint",
+                    str(constraints_file),
+                    "--only-binary",
+                    ":all:",
+                    f"{distribution}=={PADDLE_VERSION}",
+                ),
+                progress_label=f"Installing {distribution}=={PADDLE_VERSION} ({flavor})...",
+            )
+
+            paddleocr_cache_dir = paddleocr_uv_cache_dir(env)
+            self._run_cached_uv_pip_step(
+                label=f"paddleocr=={PADDLEOCR_VERSION}",
+                cache_dir=paddleocr_cache_dir,
+                build_command=lambda offline: (
+                    uv_bin,
+                    "pip",
+                    "install",
+                    "--no-config",
+                    "--no-python-downloads",
+                    *(("--offline",) if offline else ()),
+                    "--python",
+                    str(staged_python),
+                    "--cache-dir",
+                    str(paddleocr_cache_dir),
+                    "--constraint",
+                    str(constraints_file),
+                    "--only-binary",
+                    ":all:",
+                    f"paddleocr=={PADDLEOCR_VERSION}",
+                    f"{distribution}=={PADDLE_VERSION}",
+                ),
+                progress_label=f"Installing paddleocr=={PADDLEOCR_VERSION}...",
+            )
+
+            self._run(
+                (
+                    uv_bin,
+                    "pip",
+                    "check",
+                    "--no-config",
+                    "--no-python-downloads",
+                    "--python",
+                    str(staged_python),
+                ),
+                timeout=self.download_timeout,
+                timeout_action=f"checking PaddleOCR worker dependencies ({flavor})",
+                env=self._uv_env(),
+            )
+
+            installed = _venv_paddle_distributions(staged_dir)
+            expected = {distribution: PADDLE_VERSION}
+            if installed != expected:
+                raise PaddleSetupError(
+                    "Paddle worker venv did not leave exactly the selected distribution: "
+                    f"expected {expected}, found {installed}"
+                )
+
+            try:
+                self._verify_worker(staged_python, ocr_device)
+            except _PaddleModelAcquisitionError:
+                _atomic_promote_dir(staged_dir, target_dir)
+                raise
+
+            _atomic_promote_dir(staged_dir, target_dir)
+            _write_json_atomic(
+                _ready_marker_path(target_dir),
+                _expected_ready_payload(
+                    flavor=flavor,
+                    distribution=distribution,
+                    python_abi=self.python_abi,
+                ),
+                prefix="ready-",
+            )
+            return target_dir
+        finally:
+            constraints_file.unlink(missing_ok=True)
+            if staged_dir.exists():
+                shutil.rmtree(staged_dir, ignore_errors=True)
+
+    def _try_unverified_target(
+        self,
+        *,
+        flavor: str,
+        distribution: str,
+        ocr_device: str,
+        target_dir: Path,
+    ) -> bool:
+        worker_python = _worker_python_path(target_dir)
+        if not (
+            target_dir.is_dir()
+            and _is_worker_python_executable(worker_python)
+            and _venv_paddle_distributions(target_dir) == {distribution: PADDLE_VERSION}
+        ):
+            return False
+        self._verify_worker(worker_python, ocr_device)
+        _write_json_atomic(
+            _ready_marker_path(target_dir),
+            _expected_ready_payload(
+                flavor=flavor,
+                distribution=distribution,
+                python_abi=self.python_abi,
+            ),
+            prefix="ready-",
+        )
+        return True
+
+    def _ensure_cpu_locked(
+        self,
+        *,
+        reason: str,
+        force: bool,
+        gpu_failure: str | None,
+    ) -> PaddleWorkerSelection:
+        target_dir = self._venv_dir("cpu")
+        worker_python = _worker_python_path(target_dir)
+        if not force and _is_venv_ready(
+            target_dir,
+            flavor="cpu",
+            distribution="paddlepaddle",
+            python_abi=self.python_abi,
+        ):
+            self.progress("Using verified PaddleOCR CPU worker venv.")
+            return PaddleWorkerSelection(
+                status="cpu",
+                distribution="paddlepaddle",
+                version=PADDLE_VERSION,
+                paddleocr_version=PADDLEOCR_VERSION,
+                ocr_device="cpu",
+                cuda_flavor=None,
+                worker_python=str(worker_python),
+                venv_dir=str(target_dir),
+                changed=False,
+                reason=reason,
+                gpu_failure=gpu_failure,
+            )
+
+        if not force:
+            try:
+                if self._try_unverified_target(
+                    flavor="cpu",
+                    distribution="paddlepaddle",
+                    ocr_device="cpu",
+                    target_dir=target_dir,
+                ):
+                    self.progress("PaddleOCR CPU worker venv is ready.")
+                    return PaddleWorkerSelection(
+                        status="cpu",
+                        distribution="paddlepaddle",
+                        version=PADDLE_VERSION,
+                        paddleocr_version=PADDLEOCR_VERSION,
+                        ocr_device="cpu",
+                        cuda_flavor=None,
+                        worker_python=str(worker_python),
+                        venv_dir=str(target_dir),
+                        changed=True,
+                        reason=reason,
+                        gpu_failure=gpu_failure,
+                    )
+            except _PaddleModelAcquisitionError as exc:
+                err = self._error_result(
+                    f"OCR model acquisition failed: {exc}",
+                    changed=False,
+                    gpu_failure=gpu_failure,
+                )
+                raise PaddleSetupError(err.reason, err) from exc
+            except PaddleSetupError:
+                pass
+
+        try:
+            self._provision_target(
+                flavor="cpu",
+                distribution="paddlepaddle",
+                ocr_device="cpu",
+                target_dir=target_dir,
+            )
+        except _PaddleModelAcquisitionError as exc:
+            err = self._error_result(
+                f"OCR model acquisition failed: {exc}",
+                changed=True,
+                gpu_failure=gpu_failure,
+            )
+            raise PaddleSetupError(err.reason, err) from exc
+        except PaddleSetupError as exc:
+            err = self._error_result(
+                f"no usable Paddle worker venv: {exc}",
+                changed=False,
+                gpu_failure=gpu_failure,
+            )
+            raise PaddleSetupError(err.reason, err) from exc
+
+        self.progress("PaddleOCR CPU worker venv is ready.")
+        return PaddleWorkerSelection(
+            status="cpu",
+            distribution="paddlepaddle",
+            version=PADDLE_VERSION,
+            paddleocr_version=PADDLEOCR_VERSION,
+            ocr_device="cpu",
+            cuda_flavor=None,
+            worker_python=str(worker_python),
+            venv_dir=str(target_dir),
+            changed=True,
+            reason=reason,
+            gpu_failure=gpu_failure,
+        )
+
+    def _ensure_gpu_locked(
+        self,
+        *,
+        device: NvidiaDevice,
+        flavor: str,
+        force: bool,
+    ) -> PaddleWorkerSelection:
+        ocr_device = f"gpu:{device.logical_index}"
+        target_dir = self._venv_dir(flavor)
+        worker_python = _worker_python_path(target_dir)
+        gpu_reason = (
+            f"selected {device.name} (compute capability "
+            f"{device.capability[0]}.{device.capability[1]}) with {flavor}"
+        )
+
+        if not force and _is_venv_ready(
+            target_dir,
+            flavor=flavor,
+            distribution="paddlepaddle-gpu",
+            python_abi=self.python_abi,
+        ):
+            self.progress(
+                f"Using verified PaddleOCR GPU worker venv on {ocr_device} ({flavor})."
+            )
+            return PaddleWorkerSelection(
+                status="gpu",
+                distribution="paddlepaddle-gpu",
+                version=PADDLE_VERSION,
+                paddleocr_version=PADDLEOCR_VERSION,
+                ocr_device=ocr_device,
+                cuda_flavor=flavor,
+                worker_python=str(worker_python),
+                venv_dir=str(target_dir),
+                changed=False,
+                reason=gpu_reason,
+            )
+
+        fallback_exc: PaddleSetupError | None = None
+        fallback_is_oom = False
+        reused_unverified = False
+
+        if not force:
+            try:
+                reused_unverified = self._try_unverified_target(
+                    flavor=flavor,
+                    distribution="paddlepaddle-gpu",
+                    ocr_device=ocr_device,
+                    target_dir=target_dir,
+                )
+            except _PaddleModelAcquisitionError as exc:
+                err = self._error_result(
+                    f"OCR model acquisition failed: {exc}",
+                    changed=False,
+                    gpu_failure=None,
+                )
+                raise PaddleSetupError(err.reason, err) from exc
+            except _PaddleWorkerCudaOOMError as exc:
+                fallback_exc = exc
+                fallback_is_oom = True
+            except PaddleSetupError as exc:
+                fallback_exc = exc
+
+        if reused_unverified:
+            self.progress(
+                f"PaddleOCR GPU worker venv is ready on {ocr_device} ({flavor})."
+            )
+            return PaddleWorkerSelection(
+                status="gpu",
+                distribution="paddlepaddle-gpu",
+                version=PADDLE_VERSION,
+                paddleocr_version=PADDLEOCR_VERSION,
+                ocr_device=ocr_device,
+                cuda_flavor=flavor,
+                worker_python=str(worker_python),
+                venv_dir=str(target_dir),
+                changed=True,
+                reason=gpu_reason,
+            )
+
+        if fallback_exc is None:
+            try:
+                self._provision_target(
+                    flavor=flavor,
+                    distribution="paddlepaddle-gpu",
+                    ocr_device=ocr_device,
+                    target_dir=target_dir,
+                )
+            except _PaddleUvUnavailableError as exc:
+                err = self._error_result(
+                    f"no usable Paddle worker venv: {exc}",
+                    changed=False,
+                    gpu_failure=None,
+                )
+                raise PaddleSetupError(err.reason, err) from exc
+            except _PaddleModelAcquisitionError as exc:
+                err = self._error_result(
+                    f"OCR model acquisition failed: {exc}",
+                    changed=True,
+                    gpu_failure=None,
+                )
+                raise PaddleSetupError(err.reason, err) from exc
+            except _PaddleWorkerCudaOOMError as exc:
+                fallback_exc = exc
+                fallback_is_oom = True
+            except PaddleSetupError as exc:
+                fallback_exc = exc
+            else:
+                self.progress(
+                    f"PaddleOCR GPU worker venv is ready on {ocr_device} ({flavor})."
+                )
+                return PaddleWorkerSelection(
+                    status="gpu",
+                    distribution="paddlepaddle-gpu",
+                    version=PADDLE_VERSION,
+                    paddleocr_version=PADDLEOCR_VERSION,
+                    ocr_device=ocr_device,
+                    cuda_flavor=flavor,
+                    worker_python=str(worker_python),
+                    venv_dir=str(target_dir),
+                    changed=True,
+                    reason=gpu_reason,
+                )
+
+        if fallback_is_oom:
+            failure = f"GPU verification hit CUDA out of memory: {fallback_exc}"
+            cpu_reason = "GPU verification hit CUDA out of memory; using verified CPU PaddleOCR worker"
+            self.progress(f"Warning: {failure}; falling back to CPU.")
+            return self._ensure_cpu_locked(
+                reason=cpu_reason,
+                force=False,
+                gpu_failure=None,
+            )
+
+        if isinstance(fallback_exc, _PaddleCommandTimeoutError):
+            failure = f"GPU setup timed out: {fallback_exc}"
+            cpu_reason = (
+                "GPU setup timed out; using verified CPU PaddleOCR worker. "
+                f"Retry with {_TIMEOUT_RETRY_HINT}"
+            )
+        else:
+            failure = f"GPU setup failed: {fallback_exc}"
+            cpu_reason = "GPU setup failed; using verified CPU PaddleOCR worker"
+
+        self.progress(f"Warning: {failure}; falling back to CPU.")
+        cpu_selection = self._ensure_cpu_locked(
+            reason=cpu_reason,
+            force=False,
+            gpu_failure=failure,
+        )
+        record_gpu_worker_failure(
+            failure,
+            driver_version=device.driver_version,
+            gpu_uuid=device.uuid,
+            environ=self._current_environ(),
+        )
+        return cpu_selection
+
+    def _handle_legacy_paddle_dir(self, *, force: bool, report_legacy: bool) -> None:
+        if not report_legacy:
+            return
+        legacy_dir = paddle_data_dir(self._current_environ())
+        if not legacy_dir.exists():
+            return
+        if force:
+            self.progress(f"Removing obsolete legacy Paddle directory: {legacy_dir}")
+            shutil.rmtree(legacy_dir)
+        else:
+            self.progress(
+                f"Notice: obsolete legacy Paddle directory found at {legacy_dir}; "
+                "run `keyframe setup-paddle --force` to remove it."
+            )
+
+    def ensure_cpu(self, *, force: bool = False) -> PaddleWorkerSelection:
+        if (self.system, self.machine) != ("Linux", "x86_64"):
+            return self._unsupported_selection()
+        self._uv_executable = None
+        lock_path = paddle_venv_lock_path(self._current_environ())
+        try:
+            with _InterprocessLock(lock_path, timeout=self._lock_timeout()):
+                return self._ensure_cpu_locked(
+                    reason="CPU PaddleOCR worker selected",
+                    force=force,
+                    gpu_failure=None,
+                )
+        except OSError as exc:
+            err = self._error_result(
+                f"Paddle worker venv filesystem operation failed: {exc}",
+                changed=False,
+            )
+            raise PaddleSetupError(err.reason, err) from exc
+
+    def reprovision_if_broken(
+        self,
+        selection: PaddleWorkerSelection,
+        *,
+        force: bool = False,
+    ) -> PaddleWorkerSelection:
+        if selection.status not in {"gpu", "cpu"}:
+            return selection
+        flavor = selection.cuda_flavor if selection.status == "gpu" else "cpu"
+        venv_dir = Path(selection.venv_dir) if selection.venv_dir else None
+        if (
+            not force
+            and venv_dir is not None
+            and flavor is not None
+            and selection.distribution is not None
+            and _is_venv_ready(
+                venv_dir,
+                flavor=flavor,
+                distribution=selection.distribution,
+                python_abi=self.python_abi,
+            )
+        ):
+            return replace(selection, changed=False)
+        if selection.status == "cpu":
+            reprovisioned = self.ensure_cpu(force=True)
+            if selection.gpu_failure and reprovisioned.gpu_failure is None:
+                return replace(reprovisioned, gpu_failure=selection.gpu_failure)
+            return reprovisioned
+        return self.ensure(force=True)
+
+    def ensure(
+        self,
+        *,
+        force: bool = False,
+        report_legacy: bool = False,
+    ) -> PaddleWorkerSelection:
+        if (self.system, self.machine) != ("Linux", "x86_64"):
+            return self._unsupported_selection()
+
+        self._uv_executable = None
+        env = self._current_environ()
+        lock_path = paddle_venv_lock_path(env)
+        try:
+            with _InterprocessLock(lock_path, timeout=self._lock_timeout()):
+                if force:
+                    clear_gpu_failure_marker(env)
+                probe = self.gpu_probe()
+                device = probe.selected_device
+                flavor = cuda_flavor_for_version(probe.cuda_version)
+                if probe.rocm or device is None or flavor is None:
+                    selection = self._ensure_cpu_locked(
+                        reason=probe.reason,
+                        force=force,
+                        gpu_failure=None,
+                    )
+                else:
+                    marker = None if force else load_gpu_failure_marker(env)
+                    if marker is not None:
+                        marker_hw = (marker.get("driver_version"), marker.get("gpu_uuid"))
+                        live_hw = (device.driver_version, device.uuid)
+                        if marker_hw == live_hw:
+                            selection = self._ensure_cpu_locked(
+                                reason=(
+                                    "a recorded GPU failure suppresses automatic retry; "
+                                    "use keyframe setup-paddle --force"
+                                ),
+                                force=False,
+                                gpu_failure=marker["reason"],
+                            )
+                        else:
+                            clear_gpu_failure_marker(env)
+                            selection = self._ensure_gpu_locked(
+                                device=device,
+                                flavor=flavor,
+                                force=force,
+                            )
+                    else:
+                        selection = self._ensure_gpu_locked(
+                            device=device,
+                            flavor=flavor,
+                            force=force,
+                        )
+                self._handle_legacy_paddle_dir(
+                    force=force,
+                    report_legacy=report_legacy,
+                )
+                return selection
+        except OSError as exc:
+            err = self._error_result(
+                f"Paddle worker venv filesystem operation failed: {exc}",
+                changed=False,
+            )
+            raise PaddleSetupError(err.reason, err) from exc
+
+
+def ensure_paddle_worker(
+    *,
+    force: bool = False,
+    report_legacy: bool = False,
+    progress: Callable[[str], None] | None = None,
+    environ: Mapping[str, str] | None = None,
+    download_timeout: float | None = None,
+) -> PaddleWorkerSelection:
+    return PaddleVenvManager(
+        progress=progress,
+        environ=environ,
+        download_timeout=download_timeout,
+    ).ensure(
+        force=force,
+        report_legacy=report_legacy,
+    )
