@@ -1,32 +1,132 @@
 import io
 import json
 import os
+import shlex
+import shutil
 import subprocess
+import sys
 from pathlib import Path
 from types import SimpleNamespace
 
 from keyframe import cli
-from keyframe.cli import delegated_result
+from keyframe.cli import delegated_result, install_skills
+
+
+def _isolated_bin(tmp_path: Path) -> Path:
+    fake_bin = tmp_path / "bin"
+    fake_bin.mkdir()
+    for tool in ("dirname", "cat"):
+        resolved = shutil.which(tool)
+        assert resolved is not None, f"expected {tool} on host PATH"
+        (fake_bin / tool).symlink_to(resolved)
+    return fake_bin
 
 
 def test_delegated_result_accepts_tools_target_without_files(tmp_path):
     result = delegated_result("plan", "tools", install_root=str(tmp_path / "stage"))
 
     assert result["targets"] == {"tools": {"files": []}}
+    assert install_skills("tools", install_root=str(tmp_path / "stage")) == [
+        "Tools target is managed by mise-en-place"
+    ]
+
+
+def test_install_skill_script_accepts_python_314(tmp_path):
+    fake_bin = _isolated_bin(tmp_path)
+    for name in ("python3.11", "python3.12", "python3.13"):
+        path = fake_bin / name
+        path.write_text("#!/bin/bash\nexit 1\n", encoding="utf-8")
+        path.chmod(0o755)
+
+    real_python = shlex.quote(sys.executable)
+    fake_py3 = fake_bin / "python3"
+    fake_py3.write_text(
+        "#!/bin/bash\n"
+        'if [[ "${1:-}" == "-" ]]; then\n'
+        f"  exec {real_python} -c 'import sys; sys.version_info = (3, 14, 0, \"final\", 0); exec(sys.stdin.read())'\n"
+        "fi\n"
+        f'exec {real_python} "$@"\n',
+        encoding="utf-8",
+    )
+    fake_py3.chmod(0o755)
+
+    install_root = tmp_path / "stage"
+    env = {
+        **os.environ,
+        "PATH": str(fake_bin),
+    }
+    env.pop("PYTHON", None)
+
+    result = subprocess.run(
+        ["/bin/bash", "install-skill.sh", "--plan", "--target", "all", "--json", "--install-root", str(install_root)],
+        cwd=Path(__file__).resolve().parents[1],
+        env=env,
+        text=True,
+        capture_output=True,
+        check=False,
+    )
+
+    assert result.returncode == 0, result.stderr
+    payload = json.loads(result.stdout)
+    assert payload["kind"] == "delegated"
+    assert payload["operation"] == "plan"
+
+
+def test_install_skill_script_falls_back_to_uv_when_python_unavailable(tmp_path):
+    fake_bin = _isolated_bin(tmp_path)
+    for name in ("python3", "python3.11", "python3.12", "python3.13"):
+        path = fake_bin / name
+        path.write_text("#!/bin/bash\nexit 1\n", encoding="utf-8")
+        path.chmod(0o755)
+
+    fake_uv = fake_bin / "uv"
+    fake_uv.write_text("#!/bin/bash\nprintf '%s\\n' \"$@\"\n", encoding="utf-8")
+    fake_uv.chmod(0o755)
+
+    repo_root = Path(__file__).resolve().parents[1]
+    install_root = tmp_path / "stage"
+    env = {
+        **os.environ,
+        "PATH": str(fake_bin),
+    }
+    env.pop("PYTHON", None)
+
+    result = subprocess.run(
+        ["/bin/bash", "install-skill.sh", "--plan", "--install-root", str(install_root)],
+        cwd=repo_root,
+        env=env,
+        text=True,
+        capture_output=True,
+        check=False,
+    )
+
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.splitlines() == [
+        "run",
+        "--no-project",
+        "--python",
+        "3.12",
+        "--python-preference",
+        "only-managed",
+        str(repo_root / "keyframe" / "cli.py"),
+        "install-skills",
+        "--plan",
+        "--install-root",
+        str(install_root),
+    ]
 
 
 def test_install_skill_script_rejects_unsupported_python_without_writing_targets(tmp_path):
-    fake_bin = tmp_path / "bin"
-    fake_bin.mkdir()
+    fake_bin = _isolated_bin(tmp_path)
     for name in ("python3", "python3.11", "python3.12", "python3.13"):
         path = fake_bin / name
-        path.write_text("#!/usr/bin/env bash\nexit 1\n", encoding="utf-8")
+        path.write_text("#!/bin/bash\nexit 1\n", encoding="utf-8")
         path.chmod(0o755)
 
     install_root = tmp_path / "stage"
     env = {
         **os.environ,
-        "PATH": f"{fake_bin}:/usr/bin:/bin",
+        "PATH": str(fake_bin),
     }
     env.pop("PYTHON", None)
 
@@ -40,7 +140,7 @@ def test_install_skill_script_rejects_unsupported_python_without_writing_targets
     )
 
     assert result.returncode == 1
-    assert "requires Python >=3.11,<3.14" in result.stderr
+    assert "requires Python >=3.11 (or uv on PATH)" in result.stderr
     assert not (install_root / ".claude").exists()
     assert not (install_root / ".codex").exists()
 

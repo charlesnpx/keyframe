@@ -112,7 +112,7 @@ def install_skills(target: str = "all", *, json_mode: bool = False, install_root
         print(json.dumps(result, indent=2))
         return []
     if target == "tools":
-        return ["Tools target is managed by mise-en-place via pipx"]
+        return ["Tools target is managed by mise-en-place"]
     installed = []
     for target_name, info in result["targets"].items():
         for f in info["files"]:
