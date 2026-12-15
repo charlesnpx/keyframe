@@ -46,6 +46,8 @@ TRANSCRIPTION_BACKENDS = ("auto", "mlx", "faster-whisper", "whisper")
 DIARIZATION_DEVICES = ("auto", "cpu", "mps", "cuda")
 FASTER_WHISPER_BATCH_SIZES = (16, 8, 4)
 FASTER_WHISPER_BATCH_CHUNK_LENGTH_S = 15
+FASTER_WHISPER_BATCH_MAX_SILENCE_GAP_S = 1.0
+FASTER_WHISPER_BATCH_MIN_SILENCE_MS = 300
 MLX_MINIMUM_MACOS_MAJOR = 14
 MLX_MINIMUM_DARWIN_MAJOR = 23
 DIARIZATION_SOURCE_IGNORED_FIELDS = frozenset({"label", "segment"})
@@ -1416,6 +1418,55 @@ def _load_faster_whisper_classes() -> tuple[Callable[..., Any], Callable[..., An
     return whisper_model, batched_pipeline
 
 
+def _build_faster_whisper_clip_timestamps(
+    audio: Any,
+    *,
+    sample_rate: int = 16000,
+    max_chunk_duration_s: float = FASTER_WHISPER_BATCH_CHUNK_LENGTH_S,
+    max_silence_gap_s: float = FASTER_WHISPER_BATCH_MAX_SILENCE_GAP_S,
+) -> list[dict[str, float]]:
+    if getattr(audio, "size", 0) == 0:
+        return []
+    from faster_whisper.vad import VadOptions, get_speech_timestamps
+
+    speech_chunks = get_speech_timestamps(
+        audio,
+        VadOptions(
+            max_speech_duration_s=max_chunk_duration_s,
+            min_silence_duration_ms=FASTER_WHISPER_BATCH_MIN_SILENCE_MS,
+        ),
+        sampling_rate=sample_rate,
+    )
+    total_samples = len(audio)
+    max_samples = max(1, int(max_chunk_duration_s * sample_rate))
+    clips: list[dict[str, float]] = []
+    for chunk in speech_chunks:
+        start_sample = max(0, int(chunk["start"]))
+        end_sample = min(total_samples, int(chunk["end"]))
+        if end_sample <= start_sample:
+            continue
+        cursor = start_sample
+        while cursor < end_sample:
+            slice_end = (
+                min(end_sample, cursor + max_samples)
+                if (end_sample - cursor) > 30 * sample_rate
+                else end_sample
+            )
+            start_s = cursor / sample_rate
+            end_s = slice_end / sample_rate
+            if int(end_s * sample_rate) > int(start_s * sample_rate):
+                if (
+                    clips
+                    and start_s - clips[-1]["end"] <= max_silence_gap_s
+                    and end_s - clips[-1]["start"] <= max_chunk_duration_s
+                ):
+                    clips[-1]["end"] = end_s
+                else:
+                    clips.append({"start": start_s, "end": end_s})
+            cursor = slice_end
+    return clips
+
+
 def _materialize_faster_whisper_result(
     transcribe_result: Any,
     *,
@@ -1442,10 +1493,14 @@ def _materialize_faster_whisper_result(
         if batched:
             start_sec = _finite_seconds(start)
             end_sec = _finite_seconds(end)
-            if not str(text).strip():
-                continue
-            if start_sec is not None and end_sec is not None:
-                if start_sec == end_sec:
+            valid_timestamps = (
+                start_sec is not None
+                and end_sec is not None
+                and start_sec >= 0
+                and end_sec >= start_sec
+            )
+            if valid_timestamps:
+                if not str(text).strip() or start_sec == end_sec:
                     continue
                 if raw_segments:
                     prev_start = _finite_seconds(raw_segments[-1]["start"])
@@ -1539,6 +1594,17 @@ def _extract_with_faster_whisper(
         effective_batch_size = 1
 
         if batched_pipeline_cls is not None:
+            clip_timestamps = _build_faster_whisper_clip_timestamps(audio)
+            if not clip_timestamps:
+                return TranscriptionResult(
+                    (),
+                    "unknown",
+                    {
+                        "device": "cuda",
+                        "compute_type": "float16",
+                        "batch_size": FASTER_WHISPER_BATCH_SIZES[0],
+                    },
+                )
             pipeline = batched_pipeline_cls(model)
             for batch_size in FASTER_WHISPER_BATCH_SIZES:
                 transcribe_result = None
@@ -1548,7 +1614,8 @@ def _extract_with_faster_whisper(
                         audio,
                         batch_size=batch_size,
                         beam_size=5,
-                        vad_filter=True,
+                        vad_filter=False,
+                        clip_timestamps=clip_timestamps,
                         chunk_length=FASTER_WHISPER_BATCH_CHUNK_LENGTH_S,
                         without_timestamps=True,
                         word_timestamps=False,

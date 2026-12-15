@@ -855,6 +855,12 @@ def test_faster_whisper_uses_fp16_accuracy_parameters_and_checkpoint_schema_pari
         "_load_audio_for_faster_whisper",
         lambda path: (decode_calls.append(path), decoded_audio)[1],
     )
+    expected_clips = [{"start": 0.0, "end": 3.5}]
+    monkeypatch.setattr(
+        transcript,
+        "_build_faster_whisper_clip_timestamps",
+        lambda _audio: expected_clips,
+    )
 
     video = tmp_path / "recording.mp4"
     result = transcript._extract_with_transcription_backend(
@@ -878,7 +884,8 @@ def test_faster_whisper_uses_fp16_accuracy_parameters_and_checkpoint_schema_pari
     assert received_kwargs == {
         "batch_size": 16,
         "beam_size": 5,
-        "vad_filter": True,
+        "vad_filter": False,
+        "clip_timestamps": expected_clips,
         "chunk_length": 15,
         "without_timestamps": True,
         "word_timestamps": False,
@@ -1046,6 +1053,11 @@ def test_faster_whisper_failures_are_typed_and_auto_fallback_eligible(
                 "_load_audio_for_faster_whisper",
                 lambda _path: np.zeros(16, dtype=np.float32),
             )
+            monkeypatch.setattr(
+                transcript,
+                "_build_faster_whisper_clip_timestamps",
+                lambda _audio: [{"start": 0.0, "end": 5.0}],
+            )
 
     with pytest.raises(
         transcript.FasterWhisperBackendError,
@@ -1092,6 +1104,11 @@ def test_faster_whisper_cancellation_is_not_auto_fallback_eligible(
         "_load_audio_for_faster_whisper",
         lambda _path: np.zeros(16, dtype=np.float32),
     )
+    monkeypatch.setattr(
+        transcript,
+        "_build_faster_whisper_clip_timestamps",
+        lambda _audio: [{"start": 0.0, "end": 1.0}],
+    )
 
     with pytest.raises(transcript.TranscriptionCancelled) as raised:
         transcript._extract_with_faster_whisper(
@@ -1115,6 +1132,12 @@ def test_faster_whisper_batched_oom_backs_off_to_smaller_batch_and_unbatched(
         transcript,
         "_load_audio_for_faster_whisper",
         lambda _path: audio_samples,
+    )
+    vad_calls = []
+    monkeypatch.setattr(
+        transcript,
+        "_build_faster_whisper_clip_timestamps",
+        lambda _audio: (vad_calls.append(1), [{"start": 0.0, "end": 2.0}])[1],
     )
 
     # 1. Mid-stream CUDA OOM at batch_size=16 steps down to batch_size=8.
@@ -1150,6 +1173,7 @@ def test_faster_whisper_batched_oom_backs_off_to_smaller_batch_and_unbatched(
     )
     res_8 = transcript._extract_with_faster_whisper(tmp_path / "a.mp4", "medium", LINUX)
     assert attempted_batches == [16, 8]
+    assert len(vad_calls) == 1
     assert res_8.metadata["batch_size"] == 8
     assert res_8.segments == (transcript.TranscriptSegment(0.0, 2.0, "recovered at 8"),)
 
@@ -1261,12 +1285,59 @@ def test_faster_whisper_batched_materialization_sanitizes_zero_duration_and_over
         "_load_audio_for_faster_whisper",
         lambda _path: np.zeros(16, dtype=np.float32),
     )
+    monkeypatch.setattr(
+        transcript,
+        "_build_faster_whisper_clip_timestamps",
+        lambda _audio: [{"start": 20.0, "end": 32.0}],
+    )
 
     result = transcript._extract_with_faster_whisper(tmp_path / "e.mp4", "medium", LINUX)
     assert result.segments == (
         transcript.TranscriptSegment(20.0, 30.0, "chunk zero"),
         transcript.TranscriptSegment(30.0, 31.5, "chunk one"),
     )
+
+    # Malformed empty or negative zero-duration rows must still fail validation.
+    for bad_row in (
+        SimpleNamespace(start=float("nan"), end=1.0, text=""),
+        SimpleNamespace(start=2.0, end=1.0, text="   "),
+        SimpleNamespace(start=-1.0, end=-1.0, text="bad"),
+    ):
+        class FakeBadRowPipeline:
+            def __init__(self, _model):
+                pass
+
+            def transcribe(self, _audio, **_kwargs):
+                return iter([bad_row]), SimpleNamespace(language="en")
+
+        monkeypatch.setattr(
+            transcript,
+            "_load_faster_whisper_classes",
+            lambda: (FakeWhisperModel, FakeBadRowPipeline),
+        )
+        with pytest.raises(transcript.FasterWhisperBackendError) as bad_exc:
+            transcript._extract_with_faster_whisper(tmp_path / "bad.mp4", "medium", LINUX)
+        assert isinstance(bad_exc.value.__cause__, ValueError)
+        assert "invalid timestamps" in str(bad_exc.value.__cause__)
+
+    # Empty VAD clips return empty transcript without calling pipeline.transcribe.
+    monkeypatch.setattr(
+        transcript,
+        "_build_faster_whisper_clip_timestamps",
+        lambda _audio: [],
+    )
+    class FakeNoCallPipeline:
+        def __init__(self, _model):
+            pytest.fail("pipeline must not be constructed when VAD finds no speech")
+
+    monkeypatch.setattr(
+        transcript,
+        "_load_faster_whisper_classes",
+        lambda: (FakeWhisperModel, FakeNoCallPipeline),
+    )
+    silent = transcript._extract_with_faster_whisper(tmp_path / "silent.mp4", "medium", LINUX)
+    assert silent.segments == ()
+    assert silent.language == "unknown"
 
     # _load_faster_whisper_classes degrades gracefully when BatchedInferencePipeline is missing.
     monkeypatch.undo()
@@ -1275,3 +1346,25 @@ def test_faster_whisper_batched_materialization_sanitizes_zero_duration_and_over
     wm, bp = transcript._load_faster_whisper_classes()
     assert wm is FakeWhisperModel
     assert bp is None
+
+
+def test_build_faster_whisper_clip_timestamps_preserves_long_silences(monkeypatch):
+    import numpy as np
+
+    audio = np.zeros(50 * 16000, dtype=np.float32)
+    fake_vad = SimpleNamespace(
+        VadOptions=lambda **kw: SimpleNamespace(**kw),
+        get_speech_timestamps=lambda _a, _opts, sampling_rate=16000: [
+            {"start": 0, "end": 5 * sampling_rate},
+            {"start": int(5.6 * sampling_rate), "end": 10 * sampling_rate},
+            {"start": 40 * sampling_rate, "end": 45 * sampling_rate},
+        ],
+    )
+    monkeypatch.setitem(sys.modules, "faster_whisper.vad", fake_vad)
+
+    clips = transcript._build_faster_whisper_clip_timestamps(audio)
+    assert clips == [
+        {"start": 0.0, "end": 10.0},
+        {"start": 40.0, "end": 45.0},
+    ]
+    assert transcript._build_faster_whisper_clip_timestamps(np.zeros(0, dtype=np.float32)) == []
