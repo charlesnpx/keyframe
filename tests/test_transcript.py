@@ -1,8 +1,9 @@
 import json
+import math
 import sys
 import warnings
 from dataclasses import FrozenInstanceError
-from types import ModuleType, SimpleNamespace
+from types import MethodType, ModuleType, SimpleNamespace
 
 import pytest
 
@@ -464,6 +465,11 @@ def test_detect_speakers_reports_monotonic_progress_and_closes_bar(monkeypatch, 
             transcript.MPSDiarizationInferenceError,
         ),
         (
+            "gate",
+            RuntimeError("MPS kernel failed"),
+            transcript.MPSDiarizationInferenceError,
+        ),
+        (
             "infer",
             RuntimeError("MPS backend connection lost"),
             transcript.MPSDiarizationInferenceError,
@@ -554,13 +560,29 @@ def test_detect_speakers_classifies_only_mps_compute_failures(
         def __init__(self, *_args, **_kwargs):
             if phase == "init":
                 raise failure
+            if phase == "gate":
+                self.model = SimpleNamespace(
+                    get_segmentations=lambda _file: (_ for _ in ()).throw(failure)
+                )
 
         def __call__(self, *_args, **_kwargs):
+            if phase == "gate":
+                pytest.fail("full pipeline should not run after MPS compute failure in gate")
             raise failure
 
     fake_whisperx = ModuleType("whisperx")
     fake_whisperx.__path__ = []
-    fake_whisperx.load_audio = lambda _path: "audio"
+    if phase == "gate":
+        import numpy as np
+
+        fake_whisperx.load_audio = lambda _path: np.zeros(16000 * 5, dtype=np.float32)
+        monkeypatch.setitem(
+            sys.modules,
+            "torch",
+            SimpleNamespace(from_numpy=np.asarray, vstack=np.vstack),
+        )
+    else:
+        fake_whisperx.load_audio = lambda _path: "audio"
     monkeypatch.setitem(sys.modules, "whisperx", fake_whisperx)
     monkeypatch.setitem(
         sys.modules,
@@ -586,6 +608,364 @@ def test_detect_speakers_classifies_only_mps_compute_failures(
     with pytest.raises(expected_type) as raised:
         transcript._detect_speakers(_video(tmp_path), "hf_test", device="mps")
     assert type(raised.value) is expected_type
+
+
+def _fake_inner_pipeline(data, embed_fn, *, seen_files=None, cropped_chunks=None):
+    import numpy as np
+
+    class FakeWindow(SimpleNamespace):
+        def __getitem__(self, idx):
+            return (idx * self.step, idx * self.step + self.duration)
+
+    def embedding(waveforms, masks=None):
+        return embed_fn(waveforms, masks)
+
+    embedding.min_num_samples = 16000
+    embedding.sample_rate = 16000
+
+    def crop(_file, window, mode="pad"):
+        if cropped_chunks is not None:
+            cropped_chunks.append(window)
+        return (
+            np.full((1, 16000 * 10), 100.0 + float(window[0]), dtype=np.float32),
+            16000,
+        )
+
+    class FakeInnerPipeline:
+        def __init__(self):
+            self._embedding = embedding
+            self._audio = SimpleNamespace(crop=crop)
+            self.embedding_batch_size = 2
+
+        def get_segmentations(self, audio_file):
+            if seen_files is not None:
+                seen_files.append(audio_file)
+            return SimpleNamespace(
+                data=data,
+                sliding_window=FakeWindow(duration=10.0, step=5.0),
+            )
+
+        def get_embeddings(
+            self,
+            file,
+            binary_segmentations,
+            exclude_overlap=False,
+            hook=None,
+        ):
+            pytest.fail("stock get_embeddings should be replaced")
+
+    return FakeInnerPipeline()
+
+
+def _stub_diarization_gate(monkeypatch, *, inner, audio, full_call):
+    import numpy as np
+
+    class FakeDiarizationPipeline:
+        def __init__(self, *_args, **_kwargs):
+            self.model = inner
+
+        def __call__(self, call_audio, progress_callback=None):
+            return full_call(call_audio, progress_callback)
+
+    fake_whisperx = ModuleType("whisperx")
+    fake_whisperx.__path__ = []
+    fake_whisperx.load_audio = lambda _path: audio
+    monkeypatch.setitem(sys.modules, "whisperx", fake_whisperx)
+    monkeypatch.setitem(
+        sys.modules,
+        "whisperx.diarize",
+        SimpleNamespace(DiarizationPipeline=FakeDiarizationPipeline),
+    )
+    monkeypatch.setitem(
+        sys.modules,
+        "torch",
+        SimpleNamespace(from_numpy=np.asarray, vstack=np.vstack),
+    )
+    monkeypatch.setitem(
+        sys.modules,
+        "tqdm",
+        SimpleNamespace(
+            tqdm=lambda **_kwargs: SimpleNamespace(
+                update=lambda _amount: None,
+                close=lambda: None,
+            )
+        ),
+    )
+    monkeypatch.setattr(
+        transcript,
+        "_select_whisperx_device",
+        lambda _requested: ("cpu", "int8"),
+    )
+
+
+def test_single_speaker_min_pair_thresholds_and_insufficient_rows():
+    assert transcript._single_speaker_min_pair([[1.0, 0.0]]) is None
+    assert (
+        transcript._single_speaker_min_pair(
+            [[1.0, 0.0], [1.0, 0.0], [float("nan"), 0.0]]
+        )
+        is None
+    )
+
+    above = transcript._single_speaker_min_pair(
+        [[2.0, 0.0], [0.6, 2.0 * math.sqrt(1.0 - 0.30**2)]]
+    )
+    assert above == pytest.approx(0.30, abs=1e-6)
+    assert above > transcript.SINGLE_SPEAKER_MIN_SIMILARITY
+
+    boundary = transcript._single_speaker_min_pair(
+        [[1.0, 0.0], [0.25, math.sqrt(1.0 - 0.25**2)]]
+    )
+    assert boundary == pytest.approx(0.25, abs=1e-6)
+    assert not (boundary > transcript.SINGLE_SPEAKER_MIN_SIMILARITY)
+
+    mixed = transcript._single_speaker_min_pair([[1.0, 0.0], [1.0, 0.0], [0.0, 1.0]])
+    assert mixed == pytest.approx(0.0, abs=1e-6)
+    assert not (mixed > transcript.SINGLE_SPEAKER_MIN_SIMILARITY)
+
+
+def test_detect_speakers_single_speaker_gate_skips_full_pipeline(
+    monkeypatch,
+    tmp_path,
+    capsys,
+):
+    import numpy as np
+
+    video = _video(tmp_path)
+    seen_files = []
+    data = np.zeros((5, 20, 2), dtype=np.float32)
+    data[:, :, 0] = 1.0
+
+    inner = _fake_inner_pipeline(
+        data,
+        lambda waveforms, _masks: np.tile(
+            np.array([[1.0, 0.0, 0.0, 0.0]], dtype=np.float32),
+            (len(waveforms), 1),
+        ),
+        seen_files=seen_files,
+    )
+    _stub_diarization_gate(
+        monkeypatch,
+        inner=inner,
+        audio=np.zeros(16000 * 30, dtype=np.float32),
+        full_call=lambda *_args: pytest.fail("full diarization pipeline should not be called"),
+    )
+
+    rows = transcript._detect_speakers(video, "hf_test")
+
+    assert len(seen_files) == 1
+    assert seen_files[0]["sample_rate"] == 16000
+    assert seen_files[0]["waveform"].shape == (1, 16000 * 30)
+    assert rows == (transcript.DiarizationRow(0.0, 30.0, "SPEAKER_00"),)
+    assert "Single speaker detected" in capsys.readouterr().out
+
+
+def test_detect_speakers_multi_speaker_gate_runs_full_pipeline(
+    monkeypatch,
+    tmp_path,
+):
+    import numpy as np
+
+    video = _video(tmp_path)
+    full_calls = []
+    data = np.zeros((5, 20, 2), dtype=np.float32)
+    data[:, :, 0] = 1.0
+    data[1, :6, 1] = 1.0
+    expected_second_mask = data[1, :, 1].copy()
+
+    def embed_multi(_waveforms, masks):
+        return np.asarray(
+            [
+                [0.0, 1.0, 0.0, 0.0]
+                if np.array_equal(mask, expected_second_mask)
+                else [1.0, 0.0, 0.0, 0.0]
+                for mask in masks
+            ],
+            dtype=np.float32,
+        )
+
+    inner = _fake_inner_pipeline(data, embed_multi)
+    seen_get_embeddings = []
+
+    def full_call(audio, progress_callback):
+        seen_get_embeddings.append(inner.get_embeddings.__func__)
+        full_calls.append(len(audio))
+        if progress_callback is not None:
+            progress_callback(100)
+        return [
+            {"start": 0.0, "end": 12.0, "speaker": "SPEAKER_00"},
+            {"start": 12.0, "end": 30.0, "speaker": "SPEAKER_01"},
+        ]
+
+    _stub_diarization_gate(
+        monkeypatch,
+        inner=inner,
+        audio=np.zeros(16000 * 30, dtype=np.float32),
+        full_call=full_call,
+    )
+
+    rows = transcript._detect_speakers(video, "hf_test")
+
+    assert seen_get_embeddings == [transcript._active_slot_get_embeddings]
+    assert type(inner).get_embeddings is not transcript._active_slot_get_embeddings
+    assert full_calls == [16000 * 30]
+    assert rows == (
+        transcript.DiarizationRow(0.0, 12.0, "SPEAKER_00"),
+        transcript.DiarizationRow(12.0, 30.0, "SPEAKER_01"),
+    )
+
+
+@pytest.mark.parametrize("mode", ["no_speech", "gate_error"])
+def test_detect_speakers_gate_fails_open_to_full_pipeline(
+    monkeypatch,
+    tmp_path,
+    capsys,
+    mode,
+):
+    import numpy as np
+
+    video = _video(tmp_path)
+    full_calls = []
+
+    if mode == "no_speech":
+        inner = _fake_inner_pipeline(
+            np.zeros((3, 20, 2), dtype=np.float32),
+            lambda *_args, **_kwargs: pytest.fail("embedding should not run without speech"),
+        )
+    else:
+        class GateErrorInner:
+            def get_segmentations(self, _file):
+                raise RuntimeError("unexpected pyannote layout")
+
+            def get_embeddings(
+                self,
+                file,
+                binary_segmentations,
+                exclude_overlap=False,
+                hook=None,
+            ):
+                return None
+
+        inner = GateErrorInner()
+
+    def full_call(_audio, progress_callback):
+        full_calls.append(True)
+        if progress_callback is not None:
+            progress_callback(100)
+        return [{"start": 0.0, "end": 5.0, "speaker": "SPEAKER_00"}]
+
+    _stub_diarization_gate(
+        monkeypatch,
+        inner=inner,
+        audio=np.zeros(16000 * 5, dtype=np.float32),
+        full_call=full_call,
+    )
+
+    rows = transcript._detect_speakers(video, "hf_test")
+
+    assert full_calls == [True]
+    assert rows == (transcript.DiarizationRow(0.0, 5.0, "SPEAKER_00"),)
+    err = capsys.readouterr().err
+    if mode == "gate_error":
+        assert "get_embeddings" not in inner.__dict__
+        assert (
+            "Warning: single-speaker pre-check failed (unexpected pyannote layout); "
+            "running full speaker clustering."
+        ) in err
+    else:
+        assert err == ""
+
+
+def test_active_slot_embeddings_wrapper_embeds_only_active_slots(monkeypatch):
+    import numpy as np
+
+    monkeypatch.setitem(
+        sys.modules,
+        "torch",
+        SimpleNamespace(from_numpy=np.asarray, vstack=np.vstack),
+    )
+
+    embed_calls = []
+
+    def fake_embed(waveforms, masks=None):
+        embed_calls.append((len(waveforms), masks.copy()))
+        return np.asarray(
+            [
+                [float(waveform[0, 0]), float(mask.sum())]
+                for waveform, mask in zip(waveforms, masks)
+            ],
+            dtype=np.float32,
+        )
+
+    data = np.zeros((3, 10, 3), dtype=np.float32)
+    data[0, :, 0] = 1.0
+    data[0, 3, 1] = np.nan
+    data[2, :, 0] = 1.0
+    data[2, :2, 1] = 1.0
+
+    cropped_chunks = []
+    inner = _fake_inner_pipeline(data, fake_embed, cropped_chunks=cropped_chunks)
+    assert transcript._can_wrap_get_embeddings(inner) is True
+    inner.get_embeddings = MethodType(transcript._active_slot_get_embeddings, inner)
+
+    segs = inner.get_segmentations({"uri": "test"})
+    hook_events = []
+    embeddings = inner.get_embeddings(
+        {"uri": "test"},
+        segs,
+        exclude_overlap=True,
+        hook=lambda name, _artifact, total=None, completed=None: hook_events.append(
+            (name, total, completed)
+        ),
+    )
+
+    assert embeddings.shape == (3, 3, 2)
+    assert [batch_len for batch_len, _ in embed_calls] == [2, 1]
+    assert cropped_chunks == [(0.0, 10.0), (10.0, 20.0)]
+    assert hook_events == [
+        ("embeddings", 2, 0),
+        ("embeddings", 2, 1),
+        ("embeddings", 2, 2),
+    ]
+
+    for chunk_idx, slot_idx in [(0, 1), (0, 2), (1, 0), (1, 1), (1, 2), (2, 2)]:
+        assert np.all(embeddings[chunk_idx, slot_idx] == 1.0)
+
+    assert np.allclose(embeddings[0, 0], [100.0, 9.0])
+    assert np.allclose(embeddings[2, 0], [110.0, 8.0])
+    assert np.allclose(embeddings[2, 1], [110.0, 2.0])
+
+
+def test_detect_speakers_leaves_mismatched_get_embeddings_untouched(
+    monkeypatch,
+    tmp_path,
+):
+    import numpy as np
+
+    class MismatchedInner:
+        def get_segmentations(self, _file):
+            raise RuntimeError("skip gate")
+
+        def get_embeddings(self, file, binary_segmentations):
+            return None
+
+    inner = MismatchedInner()
+    seen_methods = []
+
+    def full_call(_audio, _progress_callback):
+        seen_methods.append(inner.get_embeddings.__func__)
+        return [{"start": 0.0, "end": 5.0, "speaker": "SPEAKER_00"}]
+
+    _stub_diarization_gate(
+        monkeypatch,
+        inner=inner,
+        audio=np.zeros(16000 * 5, dtype=np.float32),
+        full_call=full_call,
+    )
+
+    transcript._detect_speakers(_video(tmp_path), "hf_test")
+
+    assert seen_methods == [MismatchedInner.get_embeddings]
 
 
 def test_expected_pyannote_warnings_are_condensed_once_per_fingerprint(

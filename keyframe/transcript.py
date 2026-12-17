@@ -21,7 +21,9 @@ from __future__ import annotations
 import argparse
 import gc
 import importlib.util
+import inspect
 import io
+import itertools
 import json
 import math
 import os
@@ -35,13 +37,17 @@ from collections.abc import Iterable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
-from types import MappingProxyType
+from types import MappingProxyType, MethodType
 from typing import Any, Callable
 
 from keyframe.artifacts import atomic_write_json, atomic_write_text, reject_path_aliases
 
 
 PYANNOTE_MODEL = "pyannote/speaker-diarization-community-1"
+DIARIZATION_SAMPLE_RATE = 16000
+SINGLE_SPEAKER_MIN_SIMILARITY = 0.25
+_SINGLE_SPEAKER_MIN_ACTIVE_SECONDS = 0.5
+_SINGLE_SPEAKER_MAX_EXTRA_CHUNKS = 3
 TRANSCRIPTION_BACKENDS = ("auto", "mlx", "faster-whisper", "whisper")
 DIARIZATION_DEVICES = ("auto", "cpu", "mps", "cuda")
 FASTER_WHISPER_BATCH_SIZES = (16, 8, 4)
@@ -1761,6 +1767,200 @@ def _extract_with_transcription_backend(
     return _extract_with_whisper(video, model_name)
 
 
+def _single_speaker_min_pair(embeddings: Any) -> float | None:
+    import numpy as np
+
+    embs = np.asarray(embeddings, dtype=np.float32)
+    if len(embs) < 2 or not np.isfinite(embs).all():
+        return None
+    norms = np.linalg.norm(embs, axis=1, keepdims=True)
+    normalized = embs / np.maximum(norms, 1e-8)
+    sim = normalized @ normalized.T
+    return float(sim[np.triu_indices(len(normalized), k=1)].min())
+
+
+def _single_speaker_gate_min_pair(
+    inner: Any,
+    audio: Any,
+) -> float | None:
+    import numpy as np
+    import torch
+
+    samples = np.ascontiguousarray(audio, dtype=np.float32)
+    if samples.size == 0:
+        return None
+    audio_file = {
+        "waveform": torch.from_numpy(samples[None, :]),
+        "sample_rate": DIARIZATION_SAMPLE_RATE,
+    }
+
+    seg = inner.get_segmentations(audio_file)
+    data = np.nan_to_num(seg.data, nan=0.0)
+    num_chunks, num_frames, num_local = data.shape
+    sw = seg.sliding_window
+    frame_dur = sw.duration / num_frames
+    active_s = data.sum(axis=1) * frame_dur
+
+    stride = max(1, round(sw.duration / sw.step))
+    chunk_set = set(range(0, num_chunks, stride))
+    chunk_set.add(num_chunks - 1)
+    if num_local >= 2:
+        second_s = np.sort(active_s, axis=1)[:, -2]
+        for chunk_idx in np.argsort(-second_s)[:_SINGLE_SPEAKER_MAX_EXTRA_CHUNKS]:
+            if second_s[chunk_idx] >= _SINGLE_SPEAKER_MIN_ACTIVE_SECONDS:
+                chunk_set.add(int(chunk_idx))
+
+    min_num_frames = math.ceil(
+        num_frames
+        * inner._embedding.min_num_samples
+        / (sw.duration * inner._embedding.sample_rate)
+    )
+    clean_data = data * (1.0 * (data.sum(axis=2, keepdims=True) < 2))
+
+    waveforms = []
+    masks = []
+    for chunk_idx in sorted(chunk_set):
+        slots = [
+            slot
+            for slot in range(num_local)
+            if active_s[chunk_idx, slot] >= _SINGLE_SPEAKER_MIN_ACTIVE_SECONDS
+        ]
+        if not slots:
+            continue
+        waveform, _ = inner._audio.crop(audio_file, sw[chunk_idx], mode="pad")
+        for slot in slots:
+            mask = data[chunk_idx, :, slot].astype(np.float32)
+            clean_mask = clean_data[chunk_idx, :, slot].astype(np.float32)
+            chosen_mask = clean_mask if clean_mask.sum() > min_num_frames else mask
+            waveforms.append(waveform[None])
+            masks.append(torch.from_numpy(chosen_mask)[None])
+
+    if not waveforms:
+        return None
+
+    batch_size = max(1, int(inner.embedding_batch_size))
+    parts = []
+    for start in range(0, len(waveforms), batch_size):
+        parts.append(
+            inner._embedding(
+                torch.vstack(waveforms[start : start + batch_size]),
+                masks=torch.vstack(masks[start : start + batch_size]),
+            )
+        )
+    return _single_speaker_min_pair(np.vstack(parts))
+
+
+def _can_wrap_get_embeddings(inner: Any) -> bool:
+    method = getattr(type(inner), "get_embeddings", None)
+    if method is None:
+        return False
+    try:
+        return (
+            list(inspect.signature(method).parameters)
+            == list(inspect.signature(_active_slot_get_embeddings).parameters)
+        )
+    except (TypeError, ValueError):
+        return False
+
+
+def _active_slot_get_embeddings(
+    self: Any,
+    file: Any,
+    binary_segmentations: Any,
+    exclude_overlap: bool = False,
+    hook: Callable[..., Any] | None = None,
+) -> Any:
+    import numpy as np
+    import torch
+
+    duration = binary_segmentations.sliding_window.duration
+    num_chunks, num_frames, num_speakers = binary_segmentations.data.shape
+
+    masks_data = np.nan_to_num(binary_segmentations.data, nan=0.0).astype(np.float32)
+    if exclude_overlap:
+        min_num_samples = self._embedding.min_num_samples
+        num_samples = duration * self._embedding.sample_rate
+        min_num_frames = math.ceil(num_frames * min_num_samples / num_samples)
+
+        clean_frames = 1.0 * (
+            np.sum(binary_segmentations.data, axis=2, keepdims=True) < 2
+        )
+        clean_masks_data = np.nan_to_num(
+            binary_segmentations.data * clean_frames,
+            nan=0.0,
+        ).astype(np.float32)
+    else:
+        min_num_frames = -1
+        clean_masks_data = masks_data
+
+    active = np.any(masks_data != 0.0, axis=1)
+    active_count = int(active.sum())
+    batch_size = self.embedding_batch_size
+    batch_count = math.ceil(active_count / batch_size)
+
+    if hook is not None:
+        hook("embeddings", None, total=batch_count, completed=0)
+
+    def iter_active_waveform_and_mask():
+        for chunk_idx in range(num_chunks):
+            active_slots = np.flatnonzero(active[chunk_idx])
+            if active_slots.size == 0:
+                continue
+
+            chunk = binary_segmentations.sliding_window[chunk_idx]
+            waveform, _ = self._audio.crop(
+                file,
+                chunk,
+                mode="pad",
+            )
+            masks = masks_data[chunk_idx]
+            clean_masks = clean_masks_data[chunk_idx]
+
+            for slot_idx in active_slots:
+                mask = masks[:, slot_idx]
+                clean_mask = clean_masks[:, slot_idx]
+
+                if np.sum(clean_mask) > min_num_frames:
+                    used_mask = clean_mask
+                else:
+                    used_mask = mask
+
+                yield (
+                    chunk_idx,
+                    int(slot_idx),
+                    waveform[None],
+                    torch.from_numpy(used_mask)[None],
+                )
+
+    embeddings: Any = None
+    items = iter_active_waveform_and_mask()
+
+    for i in range(1, batch_count + 1):
+        batch = list(itertools.islice(items, batch_size))
+        chunk_indices, slot_indices, waveforms, masks = zip(*batch)
+
+        waveform_batch = torch.vstack(waveforms)
+        mask_batch = torch.vstack(masks)
+
+        embedding_batch = self._embedding(
+            waveform_batch,
+            masks=mask_batch,
+        )
+
+        if embeddings is None:
+            embeddings = np.ones(
+                (num_chunks, num_speakers, embedding_batch.shape[1]),
+                dtype=embedding_batch.dtype,
+            )
+
+        embeddings[list(chunk_indices), list(slot_indices)] = embedding_batch
+
+        if hook is not None:
+            hook("embeddings", embedding_batch, total=batch_count, completed=i)
+
+    return embeddings
+
+
 def _detect_speakers(
     video: Path,
     hf_token: str,
@@ -1793,6 +1993,29 @@ def _detect_speakers(
                     "pyannote model initialization failed on MPS"
                 ) from exc
             raise
+
+        inner = getattr(diarize_model, "model", None)
+        if inner is not None:
+            try:
+                min_pair = _single_speaker_gate_min_pair(inner, audio)
+            except Exception as exc:
+                if device == "mps" and _is_mps_compute_failure(exc):
+                    raise MPSDiarizationInferenceError(
+                        "pyannote inference failed on MPS"
+                    ) from exc
+                print(
+                    f"Warning: single-speaker pre-check failed ({exc}); running full speaker clustering.",
+                    file=sys.stderr,
+                )
+            else:
+                if min_pair is not None and min_pair > SINGLE_SPEAKER_MIN_SIMILARITY:
+                    duration_seconds = len(audio) / DIARIZATION_SAMPLE_RATE
+                    print("Single speaker detected; skipping full speaker clustering")
+                    return (DiarizationRow(0.0, duration_seconds, "SPEAKER_00"),)
+
+                if _can_wrap_get_embeddings(inner):
+                    inner.get_embeddings = MethodType(_active_slot_get_embeddings, inner)
+
         progress = tqdm(
             total=100,
             desc="Detecting speakers",
