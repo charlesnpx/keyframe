@@ -21,7 +21,9 @@ from __future__ import annotations
 import argparse
 import gc
 import importlib.util
+import inspect
 import io
+import itertools
 import json
 import math
 import os
@@ -35,7 +37,7 @@ from collections.abc import Iterable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
-from types import MappingProxyType
+from types import MappingProxyType, MethodType
 from typing import Any, Callable
 
 from keyframe.artifacts import atomic_write_json, atomic_write_text, reject_path_aliases
@@ -1848,6 +1850,126 @@ def _single_speaker_gate_min_pair(
     return _single_speaker_min_pair(np.vstack(parts))
 
 
+_EXPECTED_GET_EMBEDDINGS_PARAMS = [
+    "self",
+    "file",
+    "binary_segmentations",
+    "exclude_overlap",
+    "hook",
+]
+
+
+def _can_wrap_get_embeddings(inner: Any) -> bool:
+    method = getattr(type(inner), "get_embeddings", None)
+    if method is None:
+        return False
+    try:
+        return (
+            list(inspect.signature(method).parameters)
+            == _EXPECTED_GET_EMBEDDINGS_PARAMS
+        )
+    except (TypeError, ValueError):
+        return False
+
+
+def _active_slot_get_embeddings(
+    self: Any,
+    file: Any,
+    binary_segmentations: Any,
+    exclude_overlap: bool = False,
+    hook: Callable[..., Any] | None = None,
+) -> Any:
+    import numpy as np
+    import torch
+
+    duration = binary_segmentations.sliding_window.duration
+    num_chunks, num_frames, num_speakers = binary_segmentations.data.shape
+
+    masks_data = np.nan_to_num(binary_segmentations.data, nan=0.0).astype(np.float32)
+    if exclude_overlap:
+        min_num_samples = self._embedding.min_num_samples
+        num_samples = duration * self._embedding.sample_rate
+        min_num_frames = math.ceil(num_frames * min_num_samples / num_samples)
+
+        clean_frames = 1.0 * (
+            np.sum(binary_segmentations.data, axis=2, keepdims=True) < 2
+        )
+        clean_masks_data = np.nan_to_num(
+            binary_segmentations.data * clean_frames,
+            nan=0.0,
+        ).astype(np.float32)
+    else:
+        min_num_frames = -1
+        clean_masks_data = masks_data
+
+    active = np.any(masks_data != 0.0, axis=1)
+    active_count = int(active.sum())
+    batch_size = self.embedding_batch_size
+    batch_count = math.ceil(active_count / batch_size)
+
+    if hook is not None:
+        hook("embeddings", None, total=batch_count, completed=0)
+
+    def iter_active_waveform_and_mask():
+        for chunk_idx in range(num_chunks):
+            active_slots = np.flatnonzero(active[chunk_idx])
+            if active_slots.size == 0:
+                continue
+
+            chunk = binary_segmentations.sliding_window[chunk_idx]
+            waveform, _ = self._audio.crop(
+                file,
+                chunk,
+                mode="pad",
+            )
+            masks = masks_data[chunk_idx]
+            clean_masks = clean_masks_data[chunk_idx]
+
+            for slot_idx in active_slots:
+                mask = masks[:, slot_idx]
+                clean_mask = clean_masks[:, slot_idx]
+
+                if np.sum(clean_mask) > min_num_frames:
+                    used_mask = clean_mask
+                else:
+                    used_mask = mask
+
+                yield (
+                    chunk_idx,
+                    int(slot_idx),
+                    waveform[None],
+                    torch.from_numpy(used_mask)[None],
+                )
+
+    embeddings: Any = None
+    items = iter_active_waveform_and_mask()
+
+    for i in range(1, batch_count + 1):
+        batch = list(itertools.islice(items, batch_size))
+        chunk_indices, slot_indices, waveforms, masks = zip(*batch)
+
+        waveform_batch = torch.vstack(waveforms)
+        mask_batch = torch.vstack(masks)
+
+        embedding_batch = self._embedding(
+            waveform_batch,
+            masks=mask_batch,
+        )
+
+        if embeddings is None:
+            embeddings = np.ones(
+                (num_chunks, num_speakers, embedding_batch.shape[1]),
+                dtype=embedding_batch.dtype,
+            )
+
+        embeddings[list(chunk_indices), list(slot_indices)] = embedding_batch
+
+        if hook is not None:
+            hook("embeddings", embedding_batch, total=batch_count, completed=i)
+
+    return embeddings
+
+
 def _detect_speakers(
     video: Path,
     hf_token: str,
@@ -1899,6 +2021,9 @@ def _detect_speakers(
                 duration_seconds = len(audio) / DIARIZATION_SAMPLE_RATE
                 print("Single speaker detected; skipping full speaker clustering")
                 return (DiarizationRow(0.0, duration_seconds, "SPEAKER_00"),)
+
+            if _can_wrap_get_embeddings(inner):
+                inner.get_embeddings = MethodType(_active_slot_get_embeddings, inner)
 
         progress = tqdm(
             total=100,
