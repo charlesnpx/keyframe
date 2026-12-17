@@ -1850,15 +1850,6 @@ def _single_speaker_gate_min_pair(
     return _single_speaker_min_pair(np.vstack(parts))
 
 
-_EXPECTED_GET_EMBEDDINGS_PARAMS = [
-    "self",
-    "file",
-    "binary_segmentations",
-    "exclude_overlap",
-    "hook",
-]
-
-
 def _can_wrap_get_embeddings(inner: Any) -> bool:
     method = getattr(type(inner), "get_embeddings", None)
     if method is None:
@@ -1866,7 +1857,7 @@ def _can_wrap_get_embeddings(inner: Any) -> bool:
     try:
         return (
             list(inspect.signature(method).parameters)
-            == _EXPECTED_GET_EMBEDDINGS_PARAMS
+            == list(inspect.signature(_active_slot_get_embeddings).parameters)
         )
     except (TypeError, ValueError):
         return False
@@ -2016,14 +2007,14 @@ def _detect_speakers(
                     f"Warning: single-speaker pre-check failed ({exc}); running full speaker clustering.",
                     file=sys.stderr,
                 )
-                min_pair = None
-            if min_pair is not None and min_pair > SINGLE_SPEAKER_MIN_SIMILARITY:
-                duration_seconds = len(audio) / DIARIZATION_SAMPLE_RATE
-                print("Single speaker detected; skipping full speaker clustering")
-                return (DiarizationRow(0.0, duration_seconds, "SPEAKER_00"),)
+            else:
+                if min_pair is not None and min_pair > SINGLE_SPEAKER_MIN_SIMILARITY:
+                    duration_seconds = len(audio) / DIARIZATION_SAMPLE_RATE
+                    print("Single speaker detected; skipping full speaker clustering")
+                    return (DiarizationRow(0.0, duration_seconds, "SPEAKER_00"),)
 
-            if _can_wrap_get_embeddings(inner):
-                inner.get_embeddings = MethodType(_active_slot_get_embeddings, inner)
+                if _can_wrap_get_embeddings(inner):
+                    inner.get_embeddings = MethodType(_active_slot_get_embeddings, inner)
 
         progress = tqdm(
             total=100,

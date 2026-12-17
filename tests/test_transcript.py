@@ -833,11 +833,20 @@ def test_detect_speakers_gate_fails_open_to_full_pipeline(
             lambda *_args, **_kwargs: pytest.fail("embedding should not run without speech"),
         )
     else:
-        inner = SimpleNamespace(
-            get_segmentations=lambda _file: (_ for _ in ()).throw(
-                RuntimeError("unexpected pyannote layout")
-            )
-        )
+        class GateErrorInner:
+            def get_segmentations(self, _file):
+                raise RuntimeError("unexpected pyannote layout")
+
+            def get_embeddings(
+                self,
+                file,
+                binary_segmentations,
+                exclude_overlap=False,
+                hook=None,
+            ):
+                return None
+
+        inner = GateErrorInner()
 
     def full_call(_audio, progress_callback):
         full_calls.append(True)
@@ -858,6 +867,7 @@ def test_detect_speakers_gate_fails_open_to_full_pipeline(
     assert rows == (transcript.DiarizationRow(0.0, 5.0, "SPEAKER_00"),)
     err = capsys.readouterr().err
     if mode == "gate_error":
+        assert "get_embeddings" not in inner.__dict__
         assert (
             "Warning: single-speaker pre-check failed (unexpected pyannote layout); "
             "running full speaker clustering."
