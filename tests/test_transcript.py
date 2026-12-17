@@ -847,6 +847,140 @@ def test_detect_speakers_gate_fails_open_to_full_pipeline(
         assert err == ""
 
 
+def test_active_slot_embeddings_wrapper_embeds_only_active_slots(monkeypatch):
+    import numpy as np
+
+    monkeypatch.setitem(
+        sys.modules,
+        "torch",
+        SimpleNamespace(from_numpy=np.asarray, vstack=np.vstack),
+    )
+
+    class FakeWindow(SimpleNamespace):
+        def __getitem__(self, idx):
+            return (idx * self.step, idx * self.step + self.duration)
+
+    embed_calls = []
+    next_id = 1
+
+    def fake_embed(waveforms, masks=None):
+        nonlocal next_id
+        embed_calls.append((len(waveforms), masks.copy()))
+        rows = []
+        for mask in masks:
+            rows.append([float(next_id), float(mask.sum())])
+            next_id += 1
+        return np.asarray(rows, dtype=np.float32)
+
+    fake_embed.min_num_samples = 16000
+    fake_embed.sample_rate = 16000
+
+    cropped_chunks = []
+
+    class FakeInner:
+        def __init__(self):
+            self._embedding = fake_embed
+            self._audio = SimpleNamespace(
+                crop=lambda _file, chunk, mode="pad": (
+                    cropped_chunks.append(chunk)
+                    or np.zeros((1, 16000 * 10), dtype=np.float32),
+                    16000,
+                )
+            )
+            self.embedding_batch_size = 2
+            self.clustering = SimpleNamespace(
+                constrained_argmax=lambda scores: scores
+            )
+
+        def get_embeddings(self, *_args, **_kwargs):
+            pytest.fail("stock get_embeddings should be replaced")
+
+    inner = FakeInner()
+    assert transcript._install_active_slot_embeddings(inner) is True
+
+    data = np.zeros((3, 10, 3), dtype=np.float32)
+    data[0, :, 0] = 1.0
+    data[0, 3, 1] = np.nan
+    data[2, :, 0] = 1.0
+    data[2, :2, 1] = 1.0
+    segs = SimpleNamespace(
+        data=data,
+        sliding_window=FakeWindow(duration=10.0, step=5.0),
+    )
+
+    hook_events = []
+    embeddings = inner.get_embeddings(
+        {"uri": "test"},
+        segs,
+        exclude_overlap=True,
+        hook=lambda name, _artifact, total=None, completed=None: hook_events.append(
+            (name, total, completed)
+        ),
+    )
+
+    assert embeddings.shape == (3, 3, 2)
+    assert [batch_len for batch_len, _ in embed_calls] == [2, 1]
+    assert len(cropped_chunks) == 2
+    assert hook_events == [
+        ("embeddings", 2, 0),
+        ("embeddings", 2, 1),
+        ("embeddings", 2, 2),
+    ]
+
+    for chunk_idx, slot_idx in [(0, 1), (0, 2), (1, 0), (1, 1), (1, 2), (2, 2)]:
+        assert np.all(np.isnan(embeddings[chunk_idx, slot_idx]))
+
+    assert np.allclose(embeddings[0, 0], [1.0, 9.0])
+    assert np.allclose(embeddings[2, 0], [2.0, 8.0])
+    assert np.allclose(embeddings[2, 1], [3.0, 2.0])
+
+
+def test_constrained_argmax_tie_fix_keeps_active_slot_assigned():
+    import numpy as np
+    from scipy.optimize import linear_sum_assignment
+
+    class FakeClustering:
+        def constrained_argmax(self, soft_clusters):
+            soft_clusters = np.nan_to_num(
+                soft_clusters,
+                nan=np.nanmin(soft_clusters),
+            )
+            num_chunks, num_speakers, _num_clusters = soft_clusters.shape
+            hard_clusters = -2 * np.ones((num_chunks, num_speakers), dtype=np.int8)
+            for c, cost in enumerate(soft_clusters):
+                speakers, clusters = linear_sum_assignment(cost, maximize=True)
+                for s, k in zip(speakers, clusters):
+                    hard_clusters[c, s] = k
+            return hard_clusters
+
+    soft_clusters = np.array(
+        [
+            [
+                [np.nan, np.nan],
+                [0.9, 0.2],
+                [0.1, 0.1],
+            ]
+        ],
+        dtype=np.float64,
+    )
+
+    clustering = FakeClustering()
+    unwrapped = FakeClustering()
+    assert clustering.constrained_argmax(soft_clusters).tolist() == [[1, 0, -2]]
+
+    inner = SimpleNamespace(
+        get_embeddings=lambda *_args, **_kwargs: None,
+        _embedding=lambda *_args, **_kwargs: None,
+        _audio=SimpleNamespace(crop=lambda *_args, **_kwargs: None),
+        embedding_batch_size=4,
+        clustering=clustering,
+    )
+    assert transcript._install_active_slot_embeddings(inner) is True
+
+    assert clustering.constrained_argmax(soft_clusters).tolist() == [[-2, 0, 1]]
+    assert unwrapped.constrained_argmax(soft_clusters).tolist() == [[1, 0, -2]]
+
+
 def test_expected_pyannote_warnings_are_condensed_once_per_fingerprint(
     monkeypatch,
     capsys,
