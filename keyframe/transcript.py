@@ -42,6 +42,10 @@ from keyframe.artifacts import atomic_write_json, atomic_write_text, reject_path
 
 
 PYANNOTE_MODEL = "pyannote/speaker-diarization-community-1"
+DIARIZATION_SAMPLE_RATE = 16000
+SINGLE_SPEAKER_MIN_SIMILARITY = 0.25
+_SINGLE_SPEAKER_MIN_ACTIVE_SECONDS = 0.5
+_SINGLE_SPEAKER_MAX_EXTRA_CHUNKS = 3
 TRANSCRIPTION_BACKENDS = ("auto", "mlx", "faster-whisper", "whisper")
 DIARIZATION_DEVICES = ("auto", "cpu", "mps", "cuda")
 FASTER_WHISPER_BATCH_SIZES = (16, 8, 4)
@@ -1761,6 +1765,113 @@ def _extract_with_transcription_backend(
     return _extract_with_whisper(video, model_name)
 
 
+def _single_speaker_min_pair(embeddings: Any) -> float | None:
+    import numpy as np
+
+    embs = np.asarray(embeddings, dtype=np.float32)
+    if embs.ndim != 2 or embs.shape[0] < 2 or embs.shape[1] == 0:
+        return None
+    embs = embs[np.isfinite(embs).all(axis=1)]
+    if len(embs) < 2:
+        return None
+    norms = np.linalg.norm(embs, axis=1, keepdims=True)
+    normalized = embs / np.maximum(norms, 1e-8)
+    sim = normalized @ normalized.T
+    min_pair = float(sim[np.triu_indices(len(normalized), k=1)].min())
+    return min_pair if math.isfinite(min_pair) else None
+
+
+def _build_diarization_audio_file(audio: Any) -> tuple[dict[str, Any], float]:
+    import numpy as np
+    import torch
+
+    samples = np.ascontiguousarray(audio, dtype=np.float32)
+    if samples.ndim != 1 or samples.size == 0:
+        raise ValueError("diarization audio must be a non-empty 1D waveform")
+    duration_seconds = float(samples.size) / DIARIZATION_SAMPLE_RATE
+    return (
+        {
+            "waveform": torch.from_numpy(samples[None, :]),
+            "sample_rate": DIARIZATION_SAMPLE_RATE,
+        },
+        duration_seconds,
+    )
+
+
+def _single_speaker_gate_min_pair(
+    inner: Any,
+    audio_file: dict[str, Any],
+) -> float | None:
+    import numpy as np
+    import torch
+
+    seg = inner.get_segmentations(audio_file)
+    data = np.nan_to_num(seg.data, nan=0.0)
+    if data.ndim != 3:
+        return None
+    num_chunks, num_frames, num_local = data.shape
+    sw = seg.sliding_window
+    if (
+        num_chunks <= 0
+        or num_frames <= 0
+        or num_local <= 0
+        or sw.duration <= 0
+        or sw.step <= 0
+    ):
+        return None
+
+    frame_dur = sw.duration / num_frames
+    active_s = data.sum(axis=1) * frame_dur
+
+    stride = max(1, round(sw.duration / sw.step))
+    chunk_set = set(range(0, num_chunks, stride))
+    chunk_set.add(num_chunks - 1)
+    if num_local >= 2:
+        second_s = np.sort(active_s, axis=1)[:, -2]
+        for chunk_idx in np.argsort(-second_s)[:_SINGLE_SPEAKER_MAX_EXTRA_CHUNKS]:
+            if second_s[chunk_idx] >= _SINGLE_SPEAKER_MIN_ACTIVE_SECONDS:
+                chunk_set.add(int(chunk_idx))
+
+    min_num_frames = math.ceil(
+        num_frames
+        * inner._embedding.min_num_samples
+        / (sw.duration * inner._embedding.sample_rate)
+    )
+    clean_data = data * (1.0 * (data.sum(axis=2, keepdims=True) < 2))
+
+    waveforms = []
+    masks = []
+    for chunk_idx in sorted(chunk_set):
+        slots = [
+            slot
+            for slot in range(num_local)
+            if active_s[chunk_idx, slot] >= _SINGLE_SPEAKER_MIN_ACTIVE_SECONDS
+        ]
+        if not slots:
+            continue
+        waveform, _ = inner._audio.crop(audio_file, sw[chunk_idx], mode="pad")
+        for slot in slots:
+            mask = data[chunk_idx, :, slot].astype(np.float32)
+            clean_mask = clean_data[chunk_idx, :, slot].astype(np.float32)
+            chosen_mask = clean_mask if clean_mask.sum() > min_num_frames else mask
+            waveforms.append(waveform[None])
+            masks.append(torch.from_numpy(chosen_mask)[None])
+
+    if not waveforms:
+        return None
+
+    batch_size = max(1, int(inner.embedding_batch_size))
+    parts = []
+    for start in range(0, len(waveforms), batch_size):
+        parts.append(
+            inner._embedding(
+                torch.vstack(waveforms[start : start + batch_size]),
+                masks=torch.vstack(masks[start : start + batch_size]),
+            )
+        )
+    return _single_speaker_min_pair(np.vstack(parts))
+
+
 def _detect_speakers(
     video: Path,
     hf_token: str,
@@ -1793,6 +1904,29 @@ def _detect_speakers(
                     "pyannote model initialization failed on MPS"
                 ) from exc
             raise
+
+        inner = getattr(diarize_model, "model", None)
+        if inner is not None:
+            duration_seconds = 0.0
+            try:
+                audio_file, duration_seconds = _build_diarization_audio_file(audio)
+                min_pair = _single_speaker_gate_min_pair(inner, audio_file)
+            except TranscriptionCancelled:
+                raise
+            except Exception as exc:
+                if device == "mps" and _is_mps_compute_failure(exc):
+                    raise MPSDiarizationInferenceError(
+                        "pyannote inference failed on MPS"
+                    ) from exc
+                min_pair = None
+            if (
+                min_pair is not None
+                and min_pair > SINGLE_SPEAKER_MIN_SIMILARITY
+                and duration_seconds > 0.0
+            ):
+                print("Single speaker detected; skipping full speaker clustering")
+                return (DiarizationRow(0.0, duration_seconds, "SPEAKER_00"),)
+
         progress = tqdm(
             total=100,
             desc="Detecting speakers",

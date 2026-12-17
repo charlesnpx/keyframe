@@ -254,7 +254,9 @@ and materially changed the tested transcript.
 
 When `HF_TOKEN` is set, pyannote detects speakers with
 `pyannote/speaker-diarization-community-1`, and Keyframe assigns a dominant
-speaker label to each Whisper segment based on diarization overlap. Speaker
+speaker label to each Whisper segment based on diarization overlap. When a
+lightweight pre-check confirms a single speaker, Keyframe skips full speaker
+clustering and labels the recording as `SPEAKER_00`. Speaker
 detection shows stage-prefixed progress after model loading and audio decoding.
 On Darwin ARM64, automatic speaker detection prefers Torch MPS; elsewhere it
 prefers CUDA when available and then CPU. Explicit unavailable MPS or CUDA
