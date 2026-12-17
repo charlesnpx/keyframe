@@ -3,7 +3,7 @@ import math
 import sys
 import warnings
 from dataclasses import FrozenInstanceError
-from types import ModuleType, SimpleNamespace
+from types import MethodType, ModuleType, SimpleNamespace
 
 import pytest
 
@@ -610,7 +610,7 @@ def test_detect_speakers_classifies_only_mps_compute_failures(
     assert type(raised.value) is expected_type
 
 
-def _fake_inner_pipeline(data, embed_fn, *, seen_files=None):
+def _fake_inner_pipeline(data, embed_fn, *, seen_files=None, cropped_chunks=None):
     import numpy as np
 
     class FakeWindow(SimpleNamespace):
@@ -623,25 +623,38 @@ def _fake_inner_pipeline(data, embed_fn, *, seen_files=None):
     embedding.min_num_samples = 16000
     embedding.sample_rate = 16000
 
-    def get_segmentations(audio_file):
-        if seen_files is not None:
-            seen_files.append(audio_file)
-        return SimpleNamespace(
-            data=data,
-            sliding_window=FakeWindow(duration=10.0, step=5.0),
+    def crop(_file, window, mode="pad"):
+        if cropped_chunks is not None:
+            cropped_chunks.append(window)
+        return (
+            np.full((1, 16000 * 10), 100.0 + float(window[0]), dtype=np.float32),
+            16000,
         )
 
-    return SimpleNamespace(
-        get_segmentations=get_segmentations,
-        _embedding=embedding,
-        _audio=SimpleNamespace(
-            crop=lambda _file, _window, mode="pad": (
-                np.zeros((1, 16000 * 10), dtype=np.float32),
-                16000,
+    class FakeInnerPipeline:
+        def __init__(self):
+            self._embedding = embedding
+            self._audio = SimpleNamespace(crop=crop)
+            self.embedding_batch_size = 2
+
+        def get_segmentations(self, audio_file):
+            if seen_files is not None:
+                seen_files.append(audio_file)
+            return SimpleNamespace(
+                data=data,
+                sliding_window=FakeWindow(duration=10.0, step=5.0),
             )
-        ),
-        embedding_batch_size=2,
-    )
+
+        def get_embeddings(
+            self,
+            file,
+            binary_segmentations,
+            exclude_overlap=False,
+            hook=None,
+        ):
+            pytest.fail("stock get_embeddings should be replaced")
+
+    return FakeInnerPipeline()
 
 
 def _stub_diarization_gate(monkeypatch, *, inner, audio, full_call):
@@ -771,7 +784,11 @@ def test_detect_speakers_multi_speaker_gate_runs_full_pipeline(
             dtype=np.float32,
         )
 
+    inner = _fake_inner_pipeline(data, embed_multi)
+    seen_get_embeddings = []
+
     def full_call(audio, progress_callback):
+        seen_get_embeddings.append(inner.get_embeddings.__func__)
         full_calls.append(len(audio))
         if progress_callback is not None:
             progress_callback(100)
@@ -782,13 +799,15 @@ def test_detect_speakers_multi_speaker_gate_runs_full_pipeline(
 
     _stub_diarization_gate(
         monkeypatch,
-        inner=_fake_inner_pipeline(data, embed_multi),
+        inner=inner,
         audio=np.zeros(16000 * 30, dtype=np.float32),
         full_call=full_call,
     )
 
     rows = transcript._detect_speakers(video, "hf_test")
 
+    assert seen_get_embeddings == [transcript._active_slot_get_embeddings]
+    assert type(inner).get_embeddings is not transcript._active_slot_get_embeddings
     assert full_calls == [16000 * 30]
     assert rows == (
         transcript.DiarizationRow(0.0, 12.0, "SPEAKER_00"),
@@ -856,58 +875,30 @@ def test_active_slot_embeddings_wrapper_embeds_only_active_slots(monkeypatch):
         SimpleNamespace(from_numpy=np.asarray, vstack=np.vstack),
     )
 
-    class FakeWindow(SimpleNamespace):
-        def __getitem__(self, idx):
-            return (idx * self.step, idx * self.step + self.duration)
-
     embed_calls = []
-    next_id = 1
 
     def fake_embed(waveforms, masks=None):
-        nonlocal next_id
         embed_calls.append((len(waveforms), masks.copy()))
-        rows = []
-        for mask in masks:
-            rows.append([float(next_id), float(mask.sum())])
-            next_id += 1
-        return np.asarray(rows, dtype=np.float32)
-
-    fake_embed.min_num_samples = 16000
-    fake_embed.sample_rate = 16000
-
-    cropped_chunks = []
-
-    class FakeInner:
-        def __init__(self):
-            self._embedding = fake_embed
-            self._audio = SimpleNamespace(
-                crop=lambda _file, chunk, mode="pad": (
-                    cropped_chunks.append(chunk)
-                    or np.zeros((1, 16000 * 10), dtype=np.float32),
-                    16000,
-                )
-            )
-            self.embedding_batch_size = 2
-            self.clustering = SimpleNamespace(
-                constrained_argmax=lambda scores: scores
-            )
-
-        def get_embeddings(self, *_args, **_kwargs):
-            pytest.fail("stock get_embeddings should be replaced")
-
-    inner = FakeInner()
-    assert transcript._install_active_slot_embeddings(inner) is True
+        return np.asarray(
+            [
+                [float(waveform[0, 0]), float(mask.sum())]
+                for waveform, mask in zip(waveforms, masks)
+            ],
+            dtype=np.float32,
+        )
 
     data = np.zeros((3, 10, 3), dtype=np.float32)
     data[0, :, 0] = 1.0
     data[0, 3, 1] = np.nan
     data[2, :, 0] = 1.0
     data[2, :2, 1] = 1.0
-    segs = SimpleNamespace(
-        data=data,
-        sliding_window=FakeWindow(duration=10.0, step=5.0),
-    )
 
+    cropped_chunks = []
+    inner = _fake_inner_pipeline(data, fake_embed, cropped_chunks=cropped_chunks)
+    assert transcript._can_wrap_get_embeddings(inner) is True
+    inner.get_embeddings = MethodType(transcript._active_slot_get_embeddings, inner)
+
+    segs = inner.get_segmentations({"uri": "test"})
     hook_events = []
     embeddings = inner.get_embeddings(
         {"uri": "test"},
@@ -920,7 +911,7 @@ def test_active_slot_embeddings_wrapper_embeds_only_active_slots(monkeypatch):
 
     assert embeddings.shape == (3, 3, 2)
     assert [batch_len for batch_len, _ in embed_calls] == [2, 1]
-    assert len(cropped_chunks) == 2
+    assert cropped_chunks == [(0.0, 10.0), (10.0, 20.0)]
     assert hook_events == [
         ("embeddings", 2, 0),
         ("embeddings", 2, 1),
@@ -928,57 +919,43 @@ def test_active_slot_embeddings_wrapper_embeds_only_active_slots(monkeypatch):
     ]
 
     for chunk_idx, slot_idx in [(0, 1), (0, 2), (1, 0), (1, 1), (1, 2), (2, 2)]:
-        assert np.all(np.isnan(embeddings[chunk_idx, slot_idx]))
+        assert np.all(embeddings[chunk_idx, slot_idx] == 1.0)
 
-    assert np.allclose(embeddings[0, 0], [1.0, 9.0])
-    assert np.allclose(embeddings[2, 0], [2.0, 8.0])
-    assert np.allclose(embeddings[2, 1], [3.0, 2.0])
+    assert np.allclose(embeddings[0, 0], [100.0, 9.0])
+    assert np.allclose(embeddings[2, 0], [110.0, 8.0])
+    assert np.allclose(embeddings[2, 1], [110.0, 2.0])
 
 
-def test_constrained_argmax_tie_fix_keeps_active_slot_assigned():
+def test_detect_speakers_leaves_mismatched_get_embeddings_untouched(
+    monkeypatch,
+    tmp_path,
+):
     import numpy as np
-    from scipy.optimize import linear_sum_assignment
 
-    class FakeClustering:
-        def constrained_argmax(self, soft_clusters):
-            soft_clusters = np.nan_to_num(
-                soft_clusters,
-                nan=np.nanmin(soft_clusters),
-            )
-            num_chunks, num_speakers, _num_clusters = soft_clusters.shape
-            hard_clusters = -2 * np.ones((num_chunks, num_speakers), dtype=np.int8)
-            for c, cost in enumerate(soft_clusters):
-                speakers, clusters = linear_sum_assignment(cost, maximize=True)
-                for s, k in zip(speakers, clusters):
-                    hard_clusters[c, s] = k
-            return hard_clusters
+    class MismatchedInner:
+        def get_segmentations(self, _file):
+            raise RuntimeError("skip gate")
 
-    soft_clusters = np.array(
-        [
-            [
-                [np.nan, np.nan],
-                [0.9, 0.2],
-                [0.1, 0.1],
-            ]
-        ],
-        dtype=np.float64,
+        def get_embeddings(self, file, binary_segmentations):
+            return None
+
+    inner = MismatchedInner()
+    seen_methods = []
+
+    def full_call(_audio, _progress_callback):
+        seen_methods.append(inner.get_embeddings.__func__)
+        return [{"start": 0.0, "end": 5.0, "speaker": "SPEAKER_00"}]
+
+    _stub_diarization_gate(
+        monkeypatch,
+        inner=inner,
+        audio=np.zeros(16000 * 5, dtype=np.float32),
+        full_call=full_call,
     )
 
-    clustering = FakeClustering()
-    unwrapped = FakeClustering()
-    assert clustering.constrained_argmax(soft_clusters).tolist() == [[1, 0, -2]]
+    transcript._detect_speakers(_video(tmp_path), "hf_test")
 
-    inner = SimpleNamespace(
-        get_embeddings=lambda *_args, **_kwargs: None,
-        _embedding=lambda *_args, **_kwargs: None,
-        _audio=SimpleNamespace(crop=lambda *_args, **_kwargs: None),
-        embedding_batch_size=4,
-        clustering=clustering,
-    )
-    assert transcript._install_active_slot_embeddings(inner) is True
-
-    assert clustering.constrained_argmax(soft_clusters).tolist() == [[-2, 0, 1]]
-    assert unwrapped.constrained_argmax(soft_clusters).tolist() == [[1, 0, -2]]
+    assert seen_methods == [MismatchedInner.get_embeddings]
 
 
 def test_expected_pyannote_warnings_are_condensed_once_per_fingerprint(

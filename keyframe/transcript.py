@@ -21,6 +21,7 @@ from __future__ import annotations
 import argparse
 import gc
 import importlib.util
+import inspect
 import io
 import itertools
 import json
@@ -1849,6 +1850,28 @@ def _single_speaker_gate_min_pair(
     return _single_speaker_min_pair(np.vstack(parts))
 
 
+_EXPECTED_GET_EMBEDDINGS_PARAMS = [
+    "self",
+    "file",
+    "binary_segmentations",
+    "exclude_overlap",
+    "hook",
+]
+
+
+def _can_wrap_get_embeddings(inner: Any) -> bool:
+    method = getattr(type(inner), "get_embeddings", None)
+    if method is None:
+        return False
+    try:
+        return (
+            list(inspect.signature(method).parameters)
+            == _EXPECTED_GET_EMBEDDINGS_PARAMS
+        )
+    except (TypeError, ValueError):
+        return False
+
+
 def _active_slot_get_embeddings(
     self: Any,
     file: Any,
@@ -1862,6 +1885,7 @@ def _active_slot_get_embeddings(
     duration = binary_segmentations.sliding_window.duration
     num_chunks, num_frames, num_speakers = binary_segmentations.data.shape
 
+    masks_data = np.nan_to_num(binary_segmentations.data, nan=0.0).astype(np.float32)
     if exclude_overlap:
         min_num_samples = self._embedding.min_num_samples
         num_samples = duration * self._embedding.sample_rate
@@ -1870,24 +1894,21 @@ def _active_slot_get_embeddings(
         clean_frames = 1.0 * (
             np.sum(binary_segmentations.data, axis=2, keepdims=True) < 2
         )
-        clean_data = binary_segmentations.data * clean_frames
+        clean_masks_data = np.nan_to_num(
+            binary_segmentations.data * clean_frames,
+            nan=0.0,
+        ).astype(np.float32)
     else:
         min_num_frames = -1
-        clean_data = binary_segmentations.data
+        clean_masks_data = masks_data
 
-    masks_data = np.nan_to_num(binary_segmentations.data, nan=0.0).astype(np.float32)
-    clean_masks_data = np.nan_to_num(clean_data, nan=0.0).astype(np.float32)
     active = np.any(masks_data != 0.0, axis=1)
     active_count = int(active.sum())
-    batch_size = max(1, int(self.embedding_batch_size))
+    batch_size = self.embedding_batch_size
     batch_count = math.ceil(active_count / batch_size)
 
     if hook is not None:
         hook("embeddings", None, total=batch_count, completed=0)
-
-    if active_count == 0:
-        dim = int(getattr(self._embedding, "dimension", 0))
-        return np.full((num_chunks, num_speakers, dim), np.nan, dtype=np.float32)
 
     def iter_active_waveform_and_mask():
         for chunk_idx in range(num_chunks):
@@ -1930,24 +1951,15 @@ def _active_slot_get_embeddings(
         waveform_batch = torch.vstack(waveforms)
         mask_batch = torch.vstack(masks)
 
-        embedding_batch = np.asarray(
-            self._embedding(
-                waveform_batch,
-                masks=mask_batch,
-            )
+        embedding_batch = self._embedding(
+            waveform_batch,
+            masks=mask_batch,
         )
 
         if embeddings is None:
-            dim = embedding_batch.shape[1]
-            dtype = (
-                embedding_batch.dtype
-                if np.issubdtype(embedding_batch.dtype, np.floating)
-                else np.float32
-            )
-            embeddings = np.full(
-                (num_chunks, num_speakers, dim),
-                np.nan,
-                dtype=dtype,
+            embeddings = np.ones(
+                (num_chunks, num_speakers, embedding_batch.shape[1]),
+                dtype=embedding_batch.dtype,
             )
 
         embeddings[list(chunk_indices), list(slot_indices)] = embedding_batch
@@ -1956,45 +1968,6 @@ def _active_slot_get_embeddings(
             hook("embeddings", embedding_batch, total=batch_count, completed=i)
 
     return embeddings
-
-
-def _wrap_constrained_argmax(
-    original: Callable[..., Any],
-) -> Callable[..., Any]:
-    def constrained_argmax(self: Any, soft_clusters: Any) -> Any:
-        import numpy as np
-
-        scores = np.asarray(soft_clusters)
-        if np.isnan(scores).any():
-            finite = scores[np.isfinite(scores)]
-            fill = float(finite.min()) - 1.0 if finite.size else -1.0
-            scores = np.nan_to_num(scores, nan=fill)
-        return original(scores)
-
-    return constrained_argmax
-
-
-def _install_active_slot_embeddings(inner: Any) -> bool:
-    audio = getattr(inner, "_audio", None)
-    clustering = getattr(inner, "clustering", None)
-    batch_size = getattr(inner, "embedding_batch_size", None)
-    if (
-        not callable(getattr(inner, "get_embeddings", None))
-        or not callable(getattr(inner, "_embedding", None))
-        or not callable(getattr(audio, "crop", None))
-        or isinstance(batch_size, bool)
-        or not isinstance(batch_size, int)
-        or batch_size < 1
-        or not callable(getattr(clustering, "constrained_argmax", None))
-    ):
-        return False
-
-    inner.get_embeddings = MethodType(_active_slot_get_embeddings, inner)
-    clustering.constrained_argmax = MethodType(
-        _wrap_constrained_argmax(clustering.constrained_argmax),
-        clustering,
-    )
-    return True
 
 
 def _detect_speakers(
@@ -2049,7 +2022,8 @@ def _detect_speakers(
                 print("Single speaker detected; skipping full speaker clustering")
                 return (DiarizationRow(0.0, duration_seconds, "SPEAKER_00"),)
 
-            _install_active_slot_embeddings(inner)
+            if _can_wrap_get_embeddings(inner):
+                inner.get_embeddings = MethodType(_active_slot_get_embeddings, inner)
 
         progress = tqdm(
             total=100,
