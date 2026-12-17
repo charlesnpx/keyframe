@@ -1769,57 +1769,33 @@ def _single_speaker_min_pair(embeddings: Any) -> float | None:
     import numpy as np
 
     embs = np.asarray(embeddings, dtype=np.float32)
-    if embs.ndim != 2 or embs.shape[0] < 2 or embs.shape[1] == 0:
-        return None
-    embs = embs[np.isfinite(embs).all(axis=1)]
-    if len(embs) < 2:
+    if len(embs) < 2 or not np.isfinite(embs).all():
         return None
     norms = np.linalg.norm(embs, axis=1, keepdims=True)
     normalized = embs / np.maximum(norms, 1e-8)
     sim = normalized @ normalized.T
-    min_pair = float(sim[np.triu_indices(len(normalized), k=1)].min())
-    return min_pair if math.isfinite(min_pair) else None
-
-
-def _build_diarization_audio_file(audio: Any) -> tuple[dict[str, Any], float]:
-    import numpy as np
-    import torch
-
-    samples = np.ascontiguousarray(audio, dtype=np.float32)
-    if samples.ndim != 1 or samples.size == 0:
-        raise ValueError("diarization audio must be a non-empty 1D waveform")
-    duration_seconds = float(samples.size) / DIARIZATION_SAMPLE_RATE
-    return (
-        {
-            "waveform": torch.from_numpy(samples[None, :]),
-            "sample_rate": DIARIZATION_SAMPLE_RATE,
-        },
-        duration_seconds,
-    )
+    return float(sim[np.triu_indices(len(normalized), k=1)].min())
 
 
 def _single_speaker_gate_min_pair(
     inner: Any,
-    audio_file: dict[str, Any],
+    audio: Any,
 ) -> float | None:
     import numpy as np
     import torch
 
+    samples = np.ascontiguousarray(audio, dtype=np.float32)
+    if samples.size == 0:
+        return None
+    audio_file = {
+        "waveform": torch.from_numpy(samples[None, :]),
+        "sample_rate": DIARIZATION_SAMPLE_RATE,
+    }
+
     seg = inner.get_segmentations(audio_file)
     data = np.nan_to_num(seg.data, nan=0.0)
-    if data.ndim != 3:
-        return None
     num_chunks, num_frames, num_local = data.shape
     sw = seg.sliding_window
-    if (
-        num_chunks <= 0
-        or num_frames <= 0
-        or num_local <= 0
-        or sw.duration <= 0
-        or sw.step <= 0
-    ):
-        return None
-
     frame_dur = sw.duration / num_frames
     active_s = data.sum(axis=1) * frame_dur
 
@@ -1907,23 +1883,20 @@ def _detect_speakers(
 
         inner = getattr(diarize_model, "model", None)
         if inner is not None:
-            duration_seconds = 0.0
             try:
-                audio_file, duration_seconds = _build_diarization_audio_file(audio)
-                min_pair = _single_speaker_gate_min_pair(inner, audio_file)
-            except TranscriptionCancelled:
-                raise
+                min_pair = _single_speaker_gate_min_pair(inner, audio)
             except Exception as exc:
                 if device == "mps" and _is_mps_compute_failure(exc):
                     raise MPSDiarizationInferenceError(
                         "pyannote inference failed on MPS"
                     ) from exc
+                print(
+                    f"Warning: single-speaker pre-check failed ({exc}); running full speaker clustering.",
+                    file=sys.stderr,
+                )
                 min_pair = None
-            if (
-                min_pair is not None
-                and min_pair > SINGLE_SPEAKER_MIN_SIMILARITY
-                and duration_seconds > 0.0
-            ):
+            if min_pair is not None and min_pair > SINGLE_SPEAKER_MIN_SIMILARITY:
+                duration_seconds = len(audio) / DIARIZATION_SAMPLE_RATE
                 print("Single speaker detected; skipping full speaker clustering")
                 return (DiarizationRow(0.0, duration_seconds, "SPEAKER_00"),)
 
