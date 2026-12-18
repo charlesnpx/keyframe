@@ -40,7 +40,7 @@ def _stub_clean_install_metadata(
     machine="x86_64",
     supports_mlx=False,
 ):
-    dist_versions = {"keyframe": "0.8.1"} if versions is None else dict(versions)
+    dist_versions = {"keyframe": "0.9.0"} if versions is None else dict(versions)
     monkeypatch.setattr(
         validate_install.importlib_metadata,
         "requires",
@@ -123,7 +123,7 @@ def test_validate_install_rejects_paddle_requirements_in_metadata(
 def test_validate_install_rejects_paddle_distribution_in_main_venv(monkeypatch, dist_name):
     _stub_clean_install_metadata(
         monkeypatch,
-        versions={"keyframe": "0.8.1", dist_name: "3.3.1"},
+        versions={"keyframe": "0.9.0", dist_name: "3.3.1"},
     )
 
     with pytest.raises(
@@ -189,7 +189,7 @@ def test_validate_install_enforces_uv_platform_gate(monkeypatch):
     _stub_clean_install_metadata(
         monkeypatch,
         versions={
-            "keyframe": "0.8.1",
+            "keyframe": "0.9.0",
             "mlx": "0.32.0",
             "mlx-whisper": "0.4.3",
             "uv": "0.8.14",
@@ -208,7 +208,7 @@ def test_validate_install_darwin_arm64_clean_install_skips_paddle_setup(monkeypa
     _stub_clean_install_metadata(
         monkeypatch,
         versions={
-            "keyframe": "0.8.1",
+            "keyframe": "0.9.0",
             "mlx": "0.32.0",
             "mlx-whisper": "0.4.3",
         },
@@ -246,7 +246,7 @@ def test_validate_install_linux_setup_paddle_verifies_isolated_worker_and_post_i
     worker_py.chmod(0o755)
 
     linux_versions = {
-        "keyframe": "0.8.1",
+        "keyframe": "0.9.0",
         "uv": "0.8.14",
     }
     _stub_clean_install_metadata(

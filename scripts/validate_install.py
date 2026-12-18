@@ -15,7 +15,7 @@ from pathlib import Path
 from typing import Any
 
 
-EXPECTED_KEYFRAME_VERSION = "0.8.1"
+EXPECTED_KEYFRAME_VERSION = "0.9.0"
 EXPECTED_MLX_VERSIONS = {
     "mlx": "0.32.0",
     "mlx-whisper": "0.4.3",
