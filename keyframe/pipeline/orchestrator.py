@@ -694,22 +694,36 @@ class RescueEvidenceStage:
 
             ocr_device = str(getattr(self.preloader, "ocr_device", "cpu") or "cpu")
             demand = frame_phase_demand("frames.rescue_ocr", device=ocr_device)
+
+            def _run_scheduled(lease: Any) -> None:
+                try:
+                    self._run_once(
+                        proposal,
+                        sampling,
+                        ctx,
+                        features=features,
+                        coscheduled=bool(getattr(lease, "coscheduled_at_launch", False)),
+                    )
+                finally:
+                    release_ocr = getattr(self.preloader, "release_ocr_engine", None)
+                    if callable(release_ocr):
+                        release_ocr()
+
             self.gpu_scheduler.run_phase(
                 demand,
-                lambda lease: self._run_once(
-                    proposal,
-                    sampling,
-                    ctx,
-                    features=features,
-                    coscheduled=bool(getattr(lease, "coscheduled_at_launch", False)),
-                ),
+                _run_scheduled,
                 cleanup_on_oom=lambda: (
                     self.preloader.shutdown(),
                     gc.collect(),
                 ),
             )
             return
-        self._run_once(proposal, sampling, ctx, features=features)
+        try:
+            self._run_once(proposal, sampling, ctx, features=features)
+        finally:
+            release_ocr = getattr(self.preloader, "release_ocr_engine", None)
+            if callable(release_ocr):
+                release_ocr()
 
     def _run_once(
         self,
@@ -1377,7 +1391,7 @@ def extract_keyframes(
             device=device,
             need_florence=True,
             need_ocr=True,
-            ocr_device=cfg.ocr_device or "cpu",
+            ocr_device=cfg.ocr_device,
             paddle_runtime=cfg.paddle_runtime,
         )
     t0 = time.time()

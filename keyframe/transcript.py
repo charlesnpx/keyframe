@@ -960,7 +960,7 @@ def probe_cuda_available(
     timeout: float = 2.0,
 ) -> bool:
     """Return whether nvidia-smi reports a visible CUDA GPU without importing Torch."""
-    from keyframe.paddle_runtime import query_nvidia_smi_devices
+    from keyframe.gpu_probe import query_nvidia_smi_devices
 
     return bool(
         query_nvidia_smi_devices(

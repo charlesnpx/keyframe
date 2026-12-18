@@ -5,21 +5,15 @@ Extract key frames and timestamped, optionally speaker-labeled transcripts from 
 ## Install
 
 ```bash
-# via pipx with Python 3.12 (recommended)
-pipx install --python python3.12 git+ssh://git@github.com/charlesnpx/keyframe.git
+# via mise-en-place (recommended; uses uv tool with managed Python 3.12 and syncs skills)
+mise-en-place install keyframe
 
-# or HTTPS
-pipx install --python python3.12 git+https://github.com/charlesnpx/keyframe.git
+# or directly via uv tool with managed Python 3.12
+uv tool install --python 3.12 --python-preference only-managed git+ssh://git@github.com/charlesnpx/keyframe.git
+uv tool install --python 3.12 --python-preference only-managed git+https://github.com/charlesnpx/keyframe.git
+uv tool install --force --reinstall --python 3.12 --python-preference only-managed .
 
-# or from local checkout
-pipx install --python python3.12 --force .
-
-# or via uv tool with Python 3.12
-uv tool install --python 3.12 git+ssh://git@github.com/charlesnpx/keyframe.git
-uv tool install --python 3.12 git+https://github.com/charlesnpx/keyframe.git
-uv tool install --python 3.12 --force .
-
-# install Claude Code / Codex skills
+# install Claude Code / Codex skills (when installing directly without mise-en-place)
 keyframe install-skills
 keyframe install-skills --install --target all --json --install-root /tmp/keyframe-skill-stage
 ```
@@ -30,7 +24,8 @@ the staged absolute paths in JSON.
 
 ### Prerequisites
 
-- Python 3.11, 3.12, or 3.13. Python 3.12 is recommended; Python 3.14 is not supported.
+- `uv` (recommended; `uv tool install --python 3.12 --python-preference only-managed` fetches standalone Python 3.12 automatically, including on hosts whose default Python is 3.14+).
+- Keyframe's runtime environment supports Python 3.11, 3.12, or 3.13 (Python 3.12 is recommended; Python 3.14 is not supported for the Keyframe venv).
 - ffmpeg (required by Whisper for audio extraction)
   ```bash
   brew install ffmpeg
@@ -66,8 +61,7 @@ These download automatically on first use and are cached:
 - **Florence-2-base** (~450MB) — frame captioning
 - **Whisper medium** (~1.4GB) -- MLX-Whisper on supported Apple Silicon Macs, `faster-whisper` (`float16`, CUDA) on Linux CUDA when available, OpenAI Whisper elsewhere
 - **pyannote speaker diarization** — segment-level speaker labels when `HF_TOKEN` is configured
-- **Paddle 3.3.1 runtime** — one official CPU or NVIDIA wheel selected on the
-  first Linux frame extraction; PaddleOCR itself is installed with Keyframe
+- **Isolated Linux PaddleOCR worker** -- `paddlepaddle==3.3.1` (or `paddlepaddle-gpu==3.3.1`) plus `paddleocr==3.8.0` provisioned automatically into a dedicated `uv venv` on the first Linux frame extraction
 
 MLX dependencies and weights are gated to Apple Silicon running macOS 14 or
 newer. Linux, Windows, Intel Macs, and older macOS releases do not install MLX
@@ -76,42 +70,53 @@ exact pinned MLX revision from the local Hugging Face cache first. It permits a
 network download only when that exact snapshot is genuinely absent, so a warm
 run does not wait on online model resolution.
 
-On Linux x86-64, the first frame-capable run probes `nvidia-smi` and Torch in
-bounded child processes, respects `CUDA_VISIBLE_DEVICES`, and selects the
-highest compatible official Paddle wheel (`cu130`, `cu129`, `cu126`, or
-`cu118`). Keyframe bundles `uv` as a Linux x86-64 dependency so `pipx` and
-`uv tool` installs can set up the Paddle runtime without `pip` or `ensurepip`.
-Downloads are cached in a per-flavor `uv` cache under
-`$XDG_CACHE_HOME/keyframe/uv/<flavor>/` (default
-`~/.cache/keyframe/uv/<flavor>/`) for offline reuse, and installed into an
-isolated target directory under
-`$XDG_DATA_HOME/keyframe/paddle/<py-abi>/<version>-<flavor>/` (default
-`~/.local/share/keyframe/paddle/...`) appended after `site-packages` on
-`sys.path` so venv packages such as `torch` and `nvidia-nccl-cu12` are never
-mutated and the runtime survives `pipx reinstall`. Verification imports `torch`
-and `paddle` in the same process before accepting the runtime. If GPU setup
-fails, Keyframe removes the failed GPU target directory, falls back to verified
-`paddlepaddle==3.3.1` on CPU, and records the failure so ordinary runs do not
-repeatedly retry it. On Linux x86-64, `keyframe install-skills` also offers to
-run `keyframe setup-paddle` right away. Retry manually with:
+On Linux x86-64, Keyframe keeps `paddlepaddle`, `paddlepaddle-gpu`, and
+`paddleocr` completely out of its main environment. On the first frame-capable
+run, Keyframe probes `nvidia-smi`, respects `CUDA_VISIBLE_DEVICES`, and selects
+the highest compatible official Paddle wheel (`cu130`, `cu129`, `cu126`, or
+`cu118`, or `cpu` when no eligible NVIDIA GPU is visible). Keyframe bundles `uv`
+as a Linux x86-64 dependency so seedless and `uv tool` installs can provision
+the worker without `pip` or `ensurepip`.
+
+The worker is created as an isolated `uv venv` at
+`$XDG_DATA_HOME/keyframe/paddle-venv/<py-abi>/3.3.1-ocr3.8.0-<flavor>/`
+(default `~/.local/share/keyframe/paddle-venv/...`) containing
+`paddlepaddle==3.3.1` or `paddlepaddle-gpu==3.3.1` together with
+`paddleocr==3.8.0`. Downloads are cached under
+`$XDG_CACHE_HOME/keyframe/uv/paddle-<flavor>/` and
+`$XDG_CACHE_HOME/keyframe/uv/paddleocr/` for offline reuse. Before promoting a
+staged worker venv, Keyframe spawns the isolated OCR worker subprocess and runs
+a live smoke prediction; once verified, it writes a per-venv `ready.json`
+marker inside the worker directory.
+
+If GPU worker initialization or verification fails for a non-OOM reason,
+Keyframe falls back to CPU and writes a host GPU failure marker at
+`$XDG_STATE_HOME/keyframe/paddle-gpu-failure.json` (default
+`~/.local/state/keyframe/paddle-gpu-failure.json`) so subsequent runs do not
+repeatedly retry the failing GPU on the same driver and GPU UUID. The marker
+clears automatically when the NVIDIA driver or GPU changes, or when you run
+`keyframe setup-paddle --force`. On Linux x86-64, `keyframe install-skills`
+also offers to run `keyframe setup-paddle` right away. `keyframe setup-paddle`
+reports any obsolete legacy `$XDG_DATA_HOME/keyframe/paddle/` directory, and
+`--force` removes it. Run or retry setup manually with:
 
 ```bash
+keyframe setup-paddle
 keyframe setup-paddle --force
 keyframe setup-paddle --json
 keyframe setup-paddle --timeout 1800
 ```
 
-Paddle runtime download and install commands have no timeout by default and
-stream download progress visibly (routed to `stderr` so `--json` output stays
-valid). Set `KEYFRAME_PADDLE_TIMEOUT` (seconds; `0` disables the timeout) or
-pass `--timeout <seconds>` to override it.
-
-Selection state is written atomically to
-`$XDG_STATE_HOME/keyframe/paddle-runtime.json`, or
-`~/.local/state/keyframe/paddle-runtime.json` when `XDG_STATE_HOME` is unset.
-If neither wheel can be installed (for example, a fresh offline install), frame
-extraction stops with the repair command while transcript-only runs remain
-available. macOS continues to use Apple Vision and performs no Paddle setup.
+`keyframe setup-paddle [--force] [--json] [--timeout <seconds>]` streams
+download progress to `stderr` (so `--json` stdout stays valid). Paddle runtime
+download and install commands have no overall wall-clock timeout by default
+(with a 300s per-request `UV_HTTP_TIMEOUT` unless overridden), while worker
+verification defaults to 300 seconds. Set `KEYFRAME_PADDLE_TIMEOUT` or pass
+`--timeout <seconds>` to set an explicit timeout (`0` disables the timeout). If
+neither a GPU nor a CPU worker can be provisioned (for example, a fresh offline
+install), frame extraction stops with the repair command while
+`--transcript-only` remains available. macOS continues to use Apple Vision with
+no Paddle or `uv` setup.
 
 ## Usage
 
@@ -209,7 +214,7 @@ $keyframe ~/Downloads/meeting-recording.mp4
 | `keyframe extract <file>` | Same as above (explicit subcommand) |
 | `keyframe batch <file ...>` | Process multiple files with warm models and depth-1 prefetch |
 | `keyframe batch --from-stdin` | Read newline-delimited paths from stdin and emit JSON-lines status |
-| `keyframe setup-paddle [--force] [--json] [--timeout <seconds>]` | Report, install, or repair the Linux Paddle runtime |
+| `keyframe setup-paddle [--force] [--json] [--timeout <seconds>]` | Report, install, or repair the isolated Linux PaddleOCR worker venv |
 | `keyframe install-skills` | Install Claude Code and Codex skills |
 
 ## Flags
@@ -238,7 +243,7 @@ $keyframe ~/Downloads/meeting-recording.mp4
 
 1. **Pass 1 (streaming CLIP + dHash):** Sample frames at 0.5s intervals, compute compact dHash/metric metadata and CLIP vectors in bounded batches, allocate more clusters to visually novel scenes, and pick scored representatives. Source-resolution frames are released immediately.
 
-2. **Pass 2 (candidate cache + Florence-2 + OCR):** Re-decode only the finite candidate union into a private, lossless cache under the OS temporary directory (or `--frame-cache-dir`), verify it against the first-pass blake2b metadata, then caption and OCR in bounded batches before deterministic dedupe. Linux passes the selected `gpu:N` or `cpu` device explicitly to PaddleOCR. If GPU initialization or its first prediction fails and the same operation succeeds on CPU, that frame is retried once and the run continues on CPU.
+2. **Pass 2 (candidate cache + Florence-2 + OCR):** Re-decode only the finite candidate union into a private, lossless cache under the OS temporary directory (or `--frame-cache-dir`), verify it against the first-pass blake2b metadata, then caption and OCR in bounded batches before deterministic dedupe. On Linux x86-64, OCR runs in the isolated PaddleOCR worker subprocess on the selected `gpu:N` or `cpu` device and exits between stages to release VRAM; if GPU initialization or its first prediction fails and succeeds on CPU, that frame is retried once and the run continues on CPU. On macOS, Apple Vision handles OCR directly with no Paddle or `uv` setup.
 
 Scrolling a data table (visually different but semantically identical) gets collapsed, while a dropdown opening (visually similar but semantically distinct) gets preserved.
 

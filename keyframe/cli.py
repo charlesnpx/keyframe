@@ -112,7 +112,7 @@ def install_skills(target: str = "all", *, json_mode: bool = False, install_root
         print(json.dumps(result, indent=2))
         return []
     if target == "tools":
-        return ["Tools target is managed by mise-en-place via pipx"]
+        return ["Tools target is managed by mise-en-place"]
     installed = []
     for target_name, info in result["targets"].items():
         for f in info["files"]:
@@ -137,8 +137,8 @@ def _offer_paddle_setup() -> None:
             )
     else:
         print(
-            "Tip: run `keyframe setup-paddle` to prepare the Linux Paddle OCR "
-            "runtime before your first video job."
+            "Tip: run `keyframe setup-paddle` to prepare the isolated Linux "
+            "Paddle OCR worker before your first video job."
         )
 
 
@@ -236,7 +236,13 @@ def _run_transcript(video: Path, out_dir: Path, preflight, *, supervisor=None):
     )
 
 
-def _frame_config(args, *, device: str | None = None):
+def _frame_config(
+    args,
+    *,
+    device: str | None = None,
+    ocr_device: str | None = None,
+    paddle_runtime: Any | None = None,
+):
     from keyframe.pipeline import KeyframeExtractionConfig
 
     return KeyframeExtractionConfig(
@@ -244,8 +250,8 @@ def _frame_config(args, *, device: str | None = None):
         pass1_clusters=args.pass1_clusters,
         similarity_threshold=args.similarity_threshold,
         device=device,
-        ocr_device=getattr(args, "_ocr_device", None),
-        paddle_runtime=getattr(args, "_paddle_runtime", None),
+        ocr_device=ocr_device,
+        paddle_runtime=paddle_runtime,
         max_output_frames=getattr(args, "max_output_frames", None),
         max_clustering_memory_mb=getattr(args, "max_clustering_memory_mb", 2048),
         max_frame_cache_mb=getattr(args, "max_frame_cache_mb", 8192),
@@ -315,11 +321,12 @@ def _preflight_runtime(
                 frame_device = resolve_frame_device(transcript_preflight)
             else:
                 frame_device = resolve_frame_execution_device(runtime)
-            check_args = argparse.Namespace(**vars(args))
-            setattr(check_args, "_paddle_runtime", paddle_runtime)
-            setattr(check_args, "_ocr_device", ocr_device)
-            setattr(check_args, "_frame_device", frame_device)
-            _frame_config(check_args, device=frame_device)
+            _frame_config(
+                args,
+                device=frame_device,
+                ocr_device=ocr_device,
+                paddle_runtime=paddle_runtime,
+            )
         except (FramePreflightError, ValueError) as exc:
             print(f"Error: {exc}", file=err, flush=True)
             raise SystemExit(2) from None
@@ -366,6 +373,8 @@ def _run_frame_generation(
     session,
     *,
     frame_device: str | None = None,
+    ocr_device: str | None = None,
+    paddle_runtime: Any | None = None,
     predecoded=None,
     gpu_scheduler=None,
     preloader=None,
@@ -375,7 +384,6 @@ def _run_frame_generation(
 
     if session.staging is None:
         raise RuntimeError("frame generation session did not initialize staging paths")
-    frame_device = frame_device or getattr(args, "_frame_device", None)
     extract_kwargs = {
         "report_output_dir": out_dir / "frames",
     }
@@ -388,7 +396,12 @@ def _run_frame_generation(
     result = extract_keyframes(
         video,
         session.staging.frames,
-        _frame_config(args, device=frame_device),
+        _frame_config(
+            args,
+            device=frame_device,
+            ocr_device=ocr_device,
+            paddle_runtime=paddle_runtime,
+        ),
         **extract_kwargs,
     )
     return StagedFrameGeneration.from_extraction(session, result)
@@ -424,6 +437,8 @@ def _run_full_pipeline(
     preflight,
     supervisor,
     *,
+    paddle_runtime: Any | None = None,
+    ocr_device: str | None = None,
     predecoded=None,
     preloader=None,
 ):
@@ -453,19 +468,24 @@ def _run_full_pipeline(
     )
 
     will_decode = predecoded is None and not checkpoint_ready
+    effective_paddle_runtime = paddle_runtime
+    effective_ocr_device = ocr_device or (
+        getattr(paddle_runtime, "ocr_device", None)
+        if paddle_runtime is not None
+        else None
+    )
     active_preloader = preloader
     owns_preloader = False
     if active_preloader is None:
-        paddle_runtime = getattr(args, "_paddle_runtime", None)
-        if paddle_runtime is not None:
+        if effective_paddle_runtime is not None:
             from keyframe.frames import ModelPreloader
 
             active_preloader = ModelPreloader(
                 device=frame_device,
                 need_florence=True,
                 need_ocr=True,
-                ocr_device=getattr(args, "_ocr_device", None) or "cpu",
-                paddle_runtime=paddle_runtime,
+                ocr_device=effective_ocr_device or "cpu",
+                paddle_runtime=effective_paddle_runtime,
             )
             owns_preloader = True
 
@@ -487,7 +507,13 @@ def _run_full_pipeline(
 
     def frame_runner(decoded=None, *, gpu_scheduler=gpu_scheduler):
         effective_predecoded = decoded if decoded is not None else predecoded
-        frame_kwargs = {"frame_device": frame_device}
+        frame_kwargs: dict[str, Any] = {
+            "frame_device": frame_device,
+        }
+        if effective_ocr_device is not None:
+            frame_kwargs["ocr_device"] = effective_ocr_device
+        if effective_paddle_runtime is not None:
+            frame_kwargs["paddle_runtime"] = effective_paddle_runtime
         if effective_predecoded is not None:
             frame_kwargs["predecoded"] = effective_predecoded
         if gpu_scheduler is not None:
@@ -503,16 +529,15 @@ def _run_full_pipeline(
         )
 
     try:
-        if owns_preloader and active_preloader is not None:
-            active_preloader.verify_ocr_ready()
+        if active_preloader is not None:
+            verify_ocr = getattr(active_preloader, "verify_ocr_ready", None)
+            if callable(verify_ocr):
+                verify_ocr()
             live_ocr_device = getattr(active_preloader, "ocr_device", None)
             if isinstance(live_ocr_device, str) and live_ocr_device:
-                setattr(args, "_ocr_device", live_ocr_device)
-            live_paddle_runtime = getattr(active_preloader, "paddle_runtime", None)
-            if live_paddle_runtime is not None:
-                setattr(args, "_paddle_runtime", live_paddle_runtime)
+                effective_ocr_device = live_ocr_device
 
-        pipeline_kwargs = {
+        pipeline_kwargs: dict[str, Any] = {
             "supervisor": supervisor,
             "frame_device": frame_device,
             "frame_runner": frame_runner,
@@ -521,10 +546,8 @@ def _run_full_pipeline(
             ),
             "gpu_scheduler": gpu_scheduler,
         }
-        if owns_preloader and active_preloader is not None:
-            pipeline_kwargs["ocr_device"] = active_preloader.ocr_device
-        elif hasattr(args, "_ocr_device"):
-            pipeline_kwargs["ocr_device"] = getattr(args, "_ocr_device")
+        if effective_ocr_device is not None:
+            pipeline_kwargs["ocr_device"] = effective_ocr_device
         return run_supervised_full_pipeline(
             video,
             out_dir,
@@ -586,10 +609,6 @@ def cmd_extract(args):
         do_transcript=do_transcript,
     )
     transcript_preflight = preflight.transcript_preflight
-    if do_frames:
-        setattr(args, "_paddle_runtime", preflight.paddle_runtime)
-        setattr(args, "_ocr_device", preflight.ocr_device)
-        setattr(args, "_frame_device", preflight.frame_device)
 
     try:
         out_dir = _resolve_out_dir(video, args.output)
@@ -622,6 +641,8 @@ def cmd_extract(args):
                     args,
                     transcript_preflight,
                     session,
+                    paddle_runtime=preflight.paddle_runtime,
+                    ocr_device=preflight.ocr_device,
                 )
                 _print_frame_result(full_result.frames)
             elif do_frames:
@@ -635,6 +656,9 @@ def cmd_extract(args):
                     out_dir,
                     args,
                     session,
+                    frame_device=preflight.frame_device,
+                    ocr_device=preflight.ocr_device,
+                    paddle_runtime=preflight.paddle_runtime,
                 )
                 _print_frame_result(frame_generation.promote())
             elif do_transcript:
@@ -810,12 +834,12 @@ def _build_setup_paddle_parser() -> argparse.ArgumentParser:
 
 
 def cmd_setup_paddle(args) -> int:
-    """Report or repair the selected Linux Paddle runtime."""
+    """Report or repair the isolated Linux PaddleOCR worker virtualenv."""
 
     from keyframe.paddle_runtime import (
-        PaddleRuntimeManager,
-        PaddleRuntimeSelection,
         PaddleSetupError,
+        PaddleVenvManager,
+        PaddleWorkerSelection,
     )
 
     json_mode = bool(getattr(args, "json", False))
@@ -825,22 +849,17 @@ def cmd_setup_paddle(args) -> int:
         else (lambda message: print(f"Paddle setup: {message}", flush=True))
     )
     try:
-        result = PaddleRuntimeManager(
+        result = PaddleVenvManager(
             progress=progress,
             download_timeout=getattr(args, "timeout", None),
         ).ensure(
             force=bool(getattr(args, "force", False)),
-            verify_cached=True,
+            report_legacy=True,
         )
-        exit_code = 0
+        exit_code = 1 if result.status == "error" else 0
     except PaddleSetupError as exc:
-        result = exc.result or PaddleRuntimeSelection(
-            schema_version=1,
+        result = exc.result or PaddleWorkerSelection(
             status="error",
-            distribution=None,
-            version=None,
-            ocr_device=None,
-            cuda_flavor=None,
             reason=str(exc),
         )
         exit_code = 1
@@ -855,10 +874,14 @@ def cmd_setup_paddle(args) -> int:
         )
         print(f"Paddle runtime: {result.status}")
         print(f"  Distribution: {distribution}")
+        if result.paddleocr_version:
+            print(f"  PaddleOCR: {result.paddleocr_version}")
         print(f"  OCR device: {result.ocr_device or 'not applicable'}")
         print(f"  CUDA flavor: {result.cuda_flavor or 'none'}")
-        if result.runtime_dir:
-            print(f"  Runtime dir: {result.runtime_dir}")
+        if result.venv_dir:
+            print(f"  Venv dir: {result.venv_dir}")
+        if result.worker_python:
+            print(f"  Worker python: {result.worker_python}")
         print(f"  Changed: {'yes' if result.changed else 'no'}")
         print(f"  Reason: {result.reason}")
         if exit_code:

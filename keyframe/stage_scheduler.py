@@ -17,7 +17,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from keyframe.paddle_runtime import match_visible_device, visible_cuda_tokens
+from keyframe.gpu_probe import match_visible_device, visible_cuda_tokens
 
 
 LOGGER = logging.getLogger(__name__)
@@ -815,7 +815,7 @@ def is_cuda_oom_error(exc: BaseException) -> bool:
     while current is not None and id(current) not in visited:
         visited.add(id(current))
         class_names = {cls.__name__ for cls in type(current).__mro__}
-        if "OutOfMemoryError" in class_names:
+        if "OutOfMemoryError" in class_names or "PaddleOCRCudaOOMError" in class_names:
             return True
         message = str(current).lower()
         if (

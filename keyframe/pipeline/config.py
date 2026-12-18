@@ -3,7 +3,10 @@ from __future__ import annotations
 import math
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    from keyframe.paddle_runtime import PaddleWorkerSelection
 
 
 def _finite_float(
@@ -48,7 +51,7 @@ class KeyframeExtractionConfig:
     minimum_settled_dwell_seconds: float = 2.0
     device: str | None = None
     ocr_device: str | None = None
-    paddle_runtime: Any | None = None
+    paddle_runtime: PaddleWorkerSelection | None = None
     max_clustering_memory_mb: int = 2048
     max_frame_cache_mb: int = 8192
     frame_cache_dir: Path | None = None

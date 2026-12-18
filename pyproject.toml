@@ -27,14 +27,7 @@ dependencies = [
     "tqdm",
     "pyobjc-framework-Vision; sys_platform == 'darwin'",
     "pyobjc-framework-Quartz; sys_platform == 'darwin'",
-    "paddleocr; sys_platform == 'linux' and platform_machine == 'x86_64'",
     "uv>=0.8.14; sys_platform == 'linux' and platform_machine == 'x86_64'",
-]
-
-[project.optional-dependencies]
-paddle = [
-    "paddlepaddle==3.3.1; sys_platform == 'linux' and platform_machine == 'x86_64'",
-    "paddleocr; sys_platform == 'linux' and platform_machine == 'x86_64'",
 ]
 
 [project.scripts]

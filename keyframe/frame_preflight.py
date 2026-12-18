@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import importlib
+import os
 import platform
 from collections.abc import Callable
 from dataclasses import dataclass, field, replace
+from pathlib import Path
 from types import ModuleType
 from typing import Any
 
@@ -58,14 +60,13 @@ def preflight_frame_runtime(
     ):
         from keyframe.paddle_runtime import (
             PaddleSetupError,
-            ensure_paddle_runtime,
+            ensure_paddle_worker,
         )
 
         try:
-            setup = paddle_setup or ensure_paddle_runtime
+            setup = paddle_setup or ensure_paddle_worker
             selection = setup(
                 force=False,
-                verify_cached=False,
                 progress=lambda message: print(f"Paddle setup: {message}", flush=True),
             )
         except PaddleSetupError as exc:
@@ -73,18 +74,27 @@ def preflight_frame_runtime(
                 f"Linux Paddle runtime setup failed: {exc}. Repair with "
                 "`keyframe setup-paddle --force`; transcript-only operation remains available"
             ) from exc
+        worker_python = getattr(selection, "worker_python", None)
+        usable = getattr(selection, "usable", False)
+        worker_path = Path(worker_python) if worker_python else None
+        if (
+            not usable
+            or worker_path is None
+            or not worker_path.is_file()
+            or not os.access(worker_path, os.X_OK)
+        ):
+            detail = (
+                getattr(selection, "reason", None)
+                or f"worker_python={worker_python!r} is missing or not executable"
+            )
+            raise FramePreflightError(
+                f"Linux Paddle worker is unusable: {detail}. Repair with "
+                "`keyframe setup-paddle --force`; transcript-only operation remains available"
+            )
         runtime = replace(runtime, paddle_runtime=selection)
 
     try:
         importer("keyframe.frames")
-        if runtime.requires_paddle:
-            from keyframe.paddle_runtime import configure_paddle_process_env
-
-            configure_paddle_process_env()
-            paddleocr = importer("paddleocr")
-            constructor = getattr(paddleocr, "PaddleOCR")
-            if not callable(constructor):
-                raise TypeError("paddleocr.PaddleOCR is not callable")
     except Exception as exc:
         platform_name = "Linux" if runtime.requires_paddle else "Darwin ARM64"
         raise FramePreflightError(

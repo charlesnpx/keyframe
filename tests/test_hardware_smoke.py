@@ -69,16 +69,18 @@ def test_real_paddle_cuda_ocr_smoke():
 
     import numpy as np
 
-    from keyframe.frames import _load_ocr_engine
-    from keyframe.paddle_runtime import ensure_paddle_runtime
+    from keyframe.paddle_ocr_client import PaddleOCRClient
+    from keyframe.paddle_runtime import ensure_paddle_worker
 
-    selection = ensure_paddle_runtime(force=True)
-    if selection.status != "gpu":
+    selection = ensure_paddle_worker(force=True)
+    if selection.status != "gpu" or not selection.worker_python:
         pytest.fail(f"Paddle CUDA smoke selected {selection.status}: {selection.reason}")
 
-    engine = _load_ocr_engine(selection.ocr_device, selection)
     image = np.full((64, 256, 3), 255, dtype=np.uint8)
-    result = engine.predict(image)
-
-    assert engine.device.startswith("gpu:")
-    assert isinstance(result, list)
+    with PaddleOCRClient(
+        worker_python=selection.worker_python,
+        device=selection.ocr_device or "gpu:0",
+    ) as client:
+        result = client.predict(image)
+        assert client.device.startswith("gpu:")
+        assert isinstance(result, list)

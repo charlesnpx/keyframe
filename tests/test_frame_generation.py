@@ -294,7 +294,7 @@ def test_cli_frame_write_failure_discards_stage_and_preserves_public_generation(
         _stage(session, (_candidate(5, 0.5, "previous"),)).promote()
     previous = _tree_snapshot(output / "frames")
 
-    def fail_generation(_video, _output, _args, session):
+    def fail_generation(_video, _output, _args, session, **_kwargs):
         assert session.staging is not None
         staged = session.staging.frames
         staged.mkdir()
@@ -465,6 +465,7 @@ def test_full_cli_defers_publication_until_transcript_manifest_enrichment(
         call_args,
         _preflight,
         supervisor,
+        **_kwargs,
     ):
         generation = cli._run_frame_generation(
             video_path,
