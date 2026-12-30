@@ -15,7 +15,7 @@ import pytest
 from keyframe import batch, cli, frame_preflight, frames as frames_mod, media_preflight
 from keyframe.output_session import OutputDirectoryLock, RUN_DIRECTORY_PREFIX
 from keyframe.pipeline.config import KeyframeExtractionResult
-from keyframe.pipeline.contracts import CandidateRecord
+from keyframe.pipeline.contracts import Candidate, Occurrence, SampleTable
 from keyframe.stage_scheduler import GIB, GpuDeviceResources
 
 
@@ -41,43 +41,24 @@ def _video_only_probe() -> media_preflight.MediaProbeResult:
 def _write_staged_frame_result(output_dir: Path, label: str) -> KeyframeExtractionResult:
     output_dir = Path(output_dir)
     output_dir.mkdir(parents=True, exist_ok=True)
-    candidate = CandidateRecord(
-        sample_idx=0,
-        frame_idx=0,
-        timestamp=0.0,
-    ).with_evidence(caption=label, ocr_tokens=(label,))
-    filename = "frame_000000_0.00s.png"
-    Image.new("RGB", (8, 8), (20, 40, 60)).save(output_dir / filename)
-    (output_dir / "captions.json").write_text(
-        json.dumps([{"file": filename, "timestamp": 0.0, "caption": label}]),
-        encoding="utf-8",
+    candidate = Candidate(
+        0, 0, 0.0, "screen", (Occurrence(0.0, 0.0 + 1, 0.0, 0, "same_screen"),),
     )
-    (output_dir / "manifest.json").write_text(
-        json.dumps(
-            {
-                "schema_version": 1,
-                "frames": [
-                    {
-                        "filename": filename,
-                        "timestamp": 0.0,
-                        "caption": label,
-                        "transcript_window": "",
-                    }
-                ],
-                "metadata": {"generation": label},
-            }
-        ),
-        encoding="utf-8",
-    )
+    from keyframe.manifest import write_manifest
+    from keyframe.timeline import write_indexes, frame_name
+    filename = frame_name(1, candidate.timestamp)
+    Image.new("RGB", (8, 8), (20, 40, 60)).save(output_dir / filename, lossless=True)
+    info = {"generation": label, "source": "source.mp4", "duration": 4.0, "unsaved": []}
+    manifest = write_manifest([candidate], output_dir, info)
+    write_indexes(output_dir, Path("source.mp4"), 4.0, json.loads(manifest.read_text())["frames"])
     return KeyframeExtractionResult(
         final=(candidate,),
         output_dir=output_dir,
-        caption_log_path=output_dir / "captions.json",
-        manifest_path=output_dir / "manifest.json",
+        timeline_path=output_dir / "timeline.txt",
+        manifest_path=output_dir / "diagnostics/manifest.json",
         manifest_metadata={"generation": label},
         sampled_frame_count=4,
-        pre_rescue_candidate_count=1,
-        post_rescue_candidate_count=1,
+        candidate_count=1,
         final_frame_count=1,
     )
 
@@ -141,7 +122,7 @@ def test_batch_cli_rejects_missing_inputs_and_shares_extract_flags(capsys):
             "--frames-only",
             "--sample-interval",
             "1.25",
-            "--max-output-frames",
+            "--max-images",
             "12",
             "--whisper-model",
             "small",
@@ -157,7 +138,7 @@ def test_batch_cli_rejects_missing_inputs_and_shares_extract_flags(capsys):
     assert args.output == "/tmp/out"
     assert args.frames_only is True
     assert args.sample_interval == 1.25
-    assert args.max_output_frames == 12
+    assert args.max_images == 12
     assert args.whisper_model == "small"
     assert args.transcription_backend == "whisper"
     assert args.stage_concurrency == "serial"
@@ -237,7 +218,7 @@ def test_multi_video_batch_reuses_warm_preloader_and_runs_preflight_once(
 
     for stem in ("clip_one", "clip_two"):
         out_dir = out_parent / f"{stem}_extracted"
-        assert (out_dir / "frames" / "manifest.json").is_file()
+        assert (out_dir / "frames" / "diagnostics/manifest.json").is_file()
         _assert_clean_output_dir(out_dir)
 
 
@@ -302,7 +283,7 @@ def test_single_video_failure_is_isolated_and_resets_tainted_gpu_state(
     bad_out = out_parent / "bad_extracted"
     good_out = out_parent / "good_extracted"
     assert not (bad_out / "frames").exists()
-    assert (good_out / "frames" / "manifest.json").is_file()
+    assert (good_out / "frames" / "diagnostics/manifest.json").is_file()
     _assert_clean_output_dir(bad_out)
     _assert_clean_output_dir(good_out)
 
@@ -574,9 +555,7 @@ def test_warm_model_preloader_cpu_offload_and_reactivation_across_videos(monkeyp
             return self
 
     clip_loads = 0
-    florence_loads = 0
     clip_model_holder: list[_FakeTorchModule] = []
-    florence_model_holder: list[_FakeTorchModule] = []
 
     def fake_load_clip(device):
         nonlocal clip_loads
@@ -585,15 +564,7 @@ def test_warm_model_preloader_cpu_offload_and_reactivation_across_videos(monkeyp
         clip_model_holder.append(model)
         return model, object(), object()
 
-    def fake_load_florence(device):
-        nonlocal florence_loads
-        florence_loads += 1
-        model = _FakeTorchModule(device)
-        florence_model_holder.append(model)
-        return model, object()
-
     monkeypatch.setattr(frames_mod, "_load_clip", fake_load_clip)
-    monkeypatch.setattr(frames_mod, "_load_florence", fake_load_florence)
     monkeypatch.setattr(frames_mod, "_empty_device_cache", lambda _d: None)
 
     tight_11gb = (
@@ -606,7 +577,6 @@ def test_warm_model_preloader_cpu_offload_and_reactivation_across_videos(monkeyp
     )
     preloader = frames_mod.ModelPreloader(
         device="cuda:0",
-        need_florence=True,
         need_ocr=False,
         keep_warm=True,
         vram_probe=lambda: tight_11gb,
@@ -620,36 +590,12 @@ def test_warm_model_preloader_cpu_offload_and_reactivation_across_videos(monkeyp
     assert preloader.clip_device == "cpu"
     assert clip_model_holder[0].moves == ["cpu"]
 
-    florence_v1 = preloader.get_florence()
-    assert florence_loads == 1
-    assert preloader.florence_device == "cuda:0"
-    preloader.release_florence()
-    assert preloader.florence_device == "cpu"
-    assert florence_model_holder[0].moves == ["cpu"]
-
     # Video 2: reactivate from CPU to GPU without reloading weights from disk.
     clip_v2 = preloader.get_clip()
     assert clip_loads == 1
     assert clip_v2[0] is clip_v1[0]
     assert preloader.clip_device == "cuda:0"
     assert clip_model_holder[0].moves == ["cpu", "cuda:0"]
-
-    # Loading Florence while CLIP is still GPU-resident under low free VRAM
-    # evicts CLIP back to CPU before reactivating Florence.
-    low_vram = (
-        GpuDeviceResources(
-            accelerator="cuda:0",
-            total_vram_bytes=11 * GIB,
-            free_vram_bytes=2 * GIB,
-            source="injected",
-        ),
-    )
-    preloader._vram_probe = lambda: low_vram
-    florence_v2 = preloader.get_florence()
-    assert florence_loads == 1
-    assert florence_v2[0] is florence_v1[0]
-    assert preloader.clip_device == "cpu"
-    assert preloader.florence_device == "cuda:0"
 
     # Ample VRAM keeps models GPU-resident across release; close() releases all.
     ample_24gb = (
@@ -661,12 +607,11 @@ def test_warm_model_preloader_cpu_offload_and_reactivation_across_videos(monkeyp
         ),
     )
     preloader._vram_probe = lambda: ample_24gb
-    preloader.release_florence()
-    assert preloader.florence_device == "cuda:0"
+    preloader.release_clip()
+    assert preloader.clip_device == "cuda:0"
 
     preloader.shutdown()
     assert preloader.clip_device is None
-    assert preloader.florence_device is None
 
 
 def test_batch_output_dir_deduplicates_colliding_stems_with_and_without_output(
@@ -714,8 +659,8 @@ def test_batch_output_dir_deduplicates_colliding_stems_with_and_without_output(
         str((tmp_path / "meeting_extracted").resolve()),
         str((tmp_path / "meeting_2_extracted").resolve()),
     ]
-    m1 = json.loads((tmp_path / "meeting_extracted" / "frames" / "manifest.json").read_text())
-    m2 = json.loads((tmp_path / "meeting_2_extracted" / "frames" / "manifest.json").read_text())
+    m1 = json.loads((tmp_path / "meeting_extracted" / "frames" / "diagnostics/manifest.json").read_text())
+    m2 = json.loads((tmp_path / "meeting_2_extracted" / "frames" / "diagnostics/manifest.json").read_text())
     assert m1["metadata"]["generation"] == "meeting.mp4"
     assert m2["metadata"]["generation"] == "meeting.mkv"
 
@@ -790,9 +735,6 @@ def test_warm_preloader_gpu_ocr_eviction_mid_pipeline_release_and_oom_shutdown(
         frames_mod, "_load_clip", lambda dev: (_FakeTorchModule(dev), object(), object())
     )
     monkeypatch.setattr(
-        frames_mod, "_load_florence", lambda dev: (_FakeTorchModule(dev), object())
-    )
-    monkeypatch.setattr(
         frames_mod.ModelPreloader, "_create_ocr_client", fake_create_ocr_client
     )
     monkeypatch.setattr(frames_mod, "_empty_device_cache", lambda _d: None)
@@ -825,8 +767,8 @@ def test_warm_preloader_gpu_ocr_eviction_mid_pipeline_release_and_oom_shutdown(
             source="injected",
         ),
     )
-    # 7.0 GiB free => 3.4 GiB usable (< 4 GiB florence x2 / ocr x2)
-    florence_cross_tight = (
+    # 7.0 GiB free => 3.4 GiB usable (< 4 GiB ocr x2)
+    ocr_cross_tight = (
         GpuDeviceResources(
             accelerator="cuda:0",
             total_vram_bytes=24 * GIB,
@@ -837,7 +779,6 @@ def test_warm_preloader_gpu_ocr_eviction_mid_pipeline_release_and_oom_shutdown(
 
     preloader = frames_mod.ModelPreloader(
         device="cuda:0",
-        need_florence=True,
         need_ocr=True,
         ocr_device="gpu:0",
         paddle_runtime=gpu_selection,
@@ -855,36 +796,22 @@ def test_warm_preloader_gpu_ocr_eviction_mid_pipeline_release_and_oom_shutdown(
     assert created_clients[-1].closed is True
     assert preloader.clip_device == "cuda:0"
 
-    # 2. Cross-framework VRAM pressure evicts warm GPU PaddleOCR on get_florence().
-    preloader._vram_probe = lambda: ample_24gb
-    preloader.get_ocr_engine()
-    assert ocr_loads == 2
-    preloader._vram_probe = lambda: florence_cross_tight
-    preloader.get_florence()
-    assert preloader._ocr is None
-    assert preloader.florence_device == "cuda:0"
-
-    # 3. Already-loaded GPU PaddleOCR still runs tight-VRAM offload guard on get_ocr_engine().
+    # 2. Already-loaded GPU PaddleOCR still runs tight-VRAM offload guard on get_ocr_engine().
     preloader._vram_probe = lambda: ample_24gb
     preloader.get_clip()
-    preloader.get_florence()
     ocr_engine = preloader.get_ocr_engine()
-    assert ocr_loads == 3
+    assert ocr_loads == 2
     assert preloader.clip_device == "cuda:0"
-    assert preloader.florence_device == "cuda:0"
-    preloader._vram_probe = lambda: florence_cross_tight
+    preloader._vram_probe = lambda: ocr_cross_tight
     assert preloader.get_ocr_engine() is ocr_engine
-    assert ocr_loads == 3
+    assert ocr_loads == 2
     assert preloader.clip_device == "cpu"
-    assert preloader.florence_device == "cpu"
 
-    # 4. Co-scheduled OOM in ClipEmbedPhase force-evicts ALL warm models via shutdown().
+    # 3. Co-scheduled OOM in ClipEmbedPhase force-evicts ALL warm models via shutdown().
     preloader._vram_probe = lambda: ample_24gb
     preloader.get_clip()
-    preloader.get_florence()
     preloader.get_ocr_engine()
     assert preloader.clip_device == "cuda:0"
-    assert preloader.florence_device == "cuda:0"
     assert preloader._ocr is not None
 
     resources = RuntimeResources(
@@ -901,19 +828,16 @@ def test_warm_preloader_gpu_ocr_eviction_mid_pipeline_release_and_oom_shutdown(
     shutdown_before_retry = False
     attempts = 0
 
-    class _FakeStreamed:
+    class _FakeDecoded:
         timestamps = [0.0, 0.5, 1.0, 1.5]
         frame_indices = [0, 1, 2, 3]
-        dhashes = [0, 1, 2, 3]
-        clip_embeddings = SimpleNamespace(shape=(4, 4))
-        frame_metrics = None
-        source_sharpness = None
-        pixel_digests = None
-        frame_sizes = None
+        frame_sizes = [(16, 16)] * 4
+        checksums = [0] * 4
+        samples = SampleTable(timestamps, frame_indices, frame_sizes, checksums, 0.0)
+        screens = []
+        brief = []
         sampling_timing = {}
-        detected_scenes = None
 
-    class _FakeDecoded:
         def cleanup(self) -> None:
             pass
 
@@ -925,29 +849,29 @@ def test_warm_preloader_gpu_ocr_eviction_mid_pipeline_release_and_oom_shutdown(
             raise RuntimeError("CUDA out of memory")
         shutdown_before_retry = (
             preloader.clip_device is None
-            and preloader.florence_device is None
             and preloader._ocr is None
         )
-        return _FakeStreamed()
+        return SimpleNamespace(shape=(4, 4))
 
     monkeypatch.setattr(orchestrator.ClipEmbedPhase, "_run_embed_once", fake_run_embed_once)
     ctx = make_context(KeyframeExtractionConfig(device="cuda:0"), NoOpTraceSink())
+    ctx.metadata["stage_timings_seconds"] = {}
     orchestrator.ClipEmbedPhase(
         preloader, "cuda:0", gpu_scheduler=gpu_scheduler
     ).run(_FakeDecoded(), ctx)
     assert attempts == 2
     assert shutdown_before_retry is True
 
-    # 5. Mid-pipeline non-GPU error in extract_keyframes still releases GPU OCR when not owns_preloader.
+    # 4. Mid-pipeline non-GPU error in extract_keyframes still releases GPU OCR when not owns_preloader.
     preloader._vram_probe = lambda: ample_24gb
     preloader.get_ocr_engine()
     assert preloader._ocr is not None
-    preloader._vram_probe = lambda: florence_cross_tight
+    preloader._vram_probe = lambda: ocr_cross_tight
 
     def boom_stage(*_args, **_kwargs):
         raise RuntimeError("mid-pipeline non-GPU failure")
 
-    monkeypatch.setattr(orchestrator.StreamingAnalysisStage, "run", boom_stage)
+    monkeypatch.setattr(orchestrator.DecodePhase, "run", boom_stage)
     with pytest.raises(RuntimeError, match="mid-pipeline non-GPU failure"):
         orchestrator.extract_keyframes(
             tmp_path / "video.mp4",
@@ -1204,9 +1128,6 @@ def test_warm_preloader_offloads_before_cuda_batch_video_and_syncs_ocr_device(
         frames_mod, "_load_clip", lambda dev: (_FakeTorchModule(dev), object(), object())
     )
     monkeypatch.setattr(
-        frames_mod, "_load_florence", lambda dev: (_FakeTorchModule(dev), object())
-    )
-    monkeypatch.setattr(
         frames_mod.ModelPreloader,
         "_create_ocr_client",
         lambda _self, selection, *, device, propagate_cuda_oom=False: _FakeOcrClient(
@@ -1245,7 +1166,6 @@ def test_warm_preloader_offloads_before_cuda_batch_video_and_syncs_ocr_device(
     )
     preloader = frames_mod.ModelPreloader(
         device="cuda:0",
-        need_florence=True,
         need_ocr=True,
         ocr_device="gpu:0",
         paddle_runtime=gpu_selection,
@@ -1253,27 +1173,22 @@ def test_warm_preloader_offloads_before_cuda_batch_video_and_syncs_ocr_device(
         vram_probe=lambda: ample_24gb,
     )
     preloader.get_clip()
-    preloader.get_florence()
     preloader.get_ocr_engine()
     assert preloader.clip_device == "cuda:0"
-    assert preloader.florence_device == "cuda:0"
     assert preloader._ocr is not None
 
     # When torch.cuda.is_initialized() is False, empty_cache must not be invoked.
     preloader.prepare_for_external_gpu_work()
     assert preloader.clip_device == "cpu"
-    assert preloader.florence_device == "cpu"
     assert preloader._ocr is None
     assert empty_cache_calls == 0
 
     # When torch.cuda.is_initialized() is True, empty_cache is invoked after offload.
     cuda_initialized[0] = True
     preloader.get_clip()
-    preloader.get_florence()
     preloader.get_ocr_engine()
     preloader.prepare_for_external_gpu_work()
     assert preloader.clip_device == "cpu"
-    assert preloader.florence_device == "cpu"
     assert preloader._ocr is None
     assert empty_cache_calls == 1
 
@@ -1290,7 +1205,7 @@ def test_warm_preloader_offloads_before_cuda_batch_video_and_syncs_ocr_device(
             media_preflight.MediaStream(codec_type="audio", codec_name="aac", channels=2),
         )
     )
-    observed: list[tuple[str, str, str | None, str | None]] = []
+    observed: list[tuple[str, str, str | None]] = []
 
     def fake_run_full_pipeline(
         video,
@@ -1310,12 +1225,10 @@ def test_warm_preloader_offloads_before_cuda_batch_video_and_syncs_ocr_device(
                 Path(video).name,
                 ocr_device,
                 preloader.clip_device,
-                preloader.florence_device,
             )
         )
         if Path(video).name == "v1.mp4":
             preloader.get_clip()
-            preloader.get_florence()
             ocr = preloader.get_ocr_engine()
             ocr.device = "cpu"
         frames_result = _write_staged_frame_result(Path(out_dir) / "frames", Path(video).stem)
@@ -1355,7 +1268,6 @@ def test_warm_preloader_offloads_before_cuda_batch_video_and_syncs_ocr_device(
 
     batch_preloader = frames_mod.ModelPreloader(
         device="cuda:0",
-        need_florence=True,
         need_ocr=True,
         ocr_device="gpu:0",
         paddle_runtime=gpu_selection,
@@ -1375,8 +1287,8 @@ def test_warm_preloader_offloads_before_cuda_batch_video_and_syncs_ocr_device(
 
     assert result.exit_code == 0
     assert observed == [
-        ("v1.mp4", "gpu:0", None, None),
-        ("v2.mp4", "cpu", "cpu", "cpu"),
+        ("v1.mp4", "gpu:0", None),
+        ("v2.mp4", "cpu", "cpu"),
     ]
 
 
@@ -1489,7 +1401,7 @@ def test_batch_aborts_on_ocr_preflight_failure_before_prefetch_decodes_video_one
 def _write_minimal_sampling_checkpoint(out_dir: Path, video: Path, args) -> None:
     import numpy as np
     from keyframe.artifacts import sampling_checkpoint_path
-    from keyframe.pipeline.contracts import FeatureOutput, FrameStore, SampleTable, SamplingOutput
+    from keyframe.pipeline.contracts import FeatureOutput, SampleTable
     from keyframe.pipeline.sampling_checkpoint import write_sampling_checkpoint
 
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -1497,19 +1409,12 @@ def _write_minimal_sampling_checkpoint(out_dir: Path, video: Path, args) -> None
         sampling_checkpoint_path(out_dir),
         video_path=video,
         config=cli._frame_config(args, device="cpu"),
-        sampling=SamplingOutput(
-            frame_store=FrameStore(frames=[]),
-            samples=SampleTable(timestamps=[0.0, 0.5], frame_indices=[0, 15]),
-        ),
+        samples=SampleTable([0.0, 0.5], [0, 15], [(16, 16), (16, 16)], [0, 0], 0.0),
         features=FeatureOutput(
-            dhashes=[1, 2],
+            screens=[],
+            brief=[],
             clip_embeddings=np.zeros((2, 4), dtype=np.float32),
-            frame_metrics=None,
-            source_sharpness=[],
-            pixel_digests=[],
-            frame_sizes=[],
             sampling_timing={"source": "decoder_presentation_time"},
-            detected_scenes=None,
         ),
     )
 

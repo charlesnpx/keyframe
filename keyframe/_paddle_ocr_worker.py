@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import argparse
 import ctypes
+import hashlib
 import http.client
 import json
 import math
@@ -19,6 +20,7 @@ import struct
 import sys
 import urllib.error
 from collections.abc import Iterator, Mapping, MutableMapping
+from pathlib import Path
 from typing import Any
 
 
@@ -262,7 +264,13 @@ def _extract_ocr_items(prediction: Any) -> list[dict[str, Any]]:
         data = item if isinstance(item, Mapping) and "rec_texts" in item else getattr(item, "res", item)
         if not isinstance(data, Mapping):
             continue
-        for text, score in zip(data.get("rec_texts") or (), data.get("rec_scores") or ()):
+        texts = data.get("rec_texts")
+        texts = texts if texts is not None else ()
+        scores = data.get("rec_scores")
+        scores = scores if scores is not None else ()
+        boxes = data.get("rec_boxes")
+        boxes = boxes if boxes is not None and len(boxes) == len(texts) else [None] * len(texts)
+        for text, score, box in zip(texts, scores, boxes):
             if text is None or isinstance(score, bool):
                 continue
             try:
@@ -270,7 +278,10 @@ def _extract_ocr_items(prediction: Any) -> list[dict[str, Any]]:
             except (TypeError, ValueError):
                 continue
             if math.isfinite(score_val):
-                results.append({"text": str(text), "score": score_val})
+                row = {"text": str(text), "score": score_val}
+                if box is not None:
+                    row["box"] = [int(value) for value in box]
+                results.append(row)
     return results
 
 
@@ -287,6 +298,63 @@ def _build_paddle_ocr_kwargs(device: str, cpu_threads: int) -> dict[str, Any]:
     if not str(device).startswith("gpu:"):
         kwargs["enable_mkldnn"] = False
     return kwargs
+
+
+# Exact offline graph with top-1 after the full recognition softmax.
+_TOP1_HASHES = {
+    "inference.json": "04b07a4f3f74c734639a26405e788d0213c45d8cebbe7fd85781f4635011cc5d",
+    "inference.pdiparams": "1b01c79a914587933f615569e75de54f2e638ebb5d3f3b3c1b38c24ede8c7319",
+    "inference.yml": "991b700facf5b50a7de193468207d5f4255b538dde0d312ae3b7c7a9b6873129",
+}
+
+
+def _ocr_model(hello: Mapping[str, Any], kwargs: dict[str, Any]) -> Any:
+    path = os.environ.get("KEYFRAME_OCR_TOP1_DIR")
+    if sys.platform != "linux" or path is None or not kwargs["device"].startswith("gpu:"):
+        return None
+    from importlib.metadata import version
+
+    if not Path(path).is_absolute():
+        raise ValueError("KEYFRAME_OCR_TOP1_DIR needs an absolute path")
+    if (not hello["compiled_with_cuda"] or hello["paddle_version"] != "3.3.1"
+            or hello["paddleocr_version"] != "3.8.0" or version("paddlex") != "3.8.0"):
+        raise RuntimeError("requires CUDA Paddle 3.3.1 and PaddleOCR/PaddleX 3.8.0")
+    for name, expected in _TOP1_HASHES.items():
+        with (Path(path) / name).open("rb") as f:
+            if hashlib.file_digest(f, "sha256").hexdigest() != expected:
+                raise ValueError(f"hash mismatch for {name}")
+
+    from paddlex.inference.models.text_recognition.processors import CTCLabelDecode
+
+    del kwargs["lang"]
+    kwargs.update(text_recognition_model_dir=path, text_recognition_model_name="PP-OCRv6_medium_rec",
+                  text_detection_model_name="PP-OCRv6_medium_det")
+    return CTCLabelDecode
+
+
+def _ocr_decoder():
+    import numpy as np
+
+    announced = False
+
+    def top1(self, pred, return_word_box=False, **kwargs):
+        nonlocal announced
+        if (return_word_box or not isinstance(pred, (list, tuple)) or len(pred) != 2
+                or not all(isinstance(x, np.ndarray) for x in pred)):
+            raise ValueError("Expected two outputs and no word boxes")
+        prob, idx = pred if pred[0].dtype == np.float32 else reversed(pred)
+        if (prob.dtype != np.float32 or idx.dtype != np.int64 or prob.shape != idx.shape
+                or prob.ndim != 3 or prob.shape[-1] != 1 or not prob.size
+                or not np.isfinite(prob).all() or prob.min() < 0 or prob.max() > 1.00001
+                or idx.min() < 0 or idx.max() >= 18710):
+            raise ValueError("Invalid top-1 output")
+        rows = self.decode(idx[:, :, 0], prob[:, :, 0], is_remove_duplicate=True, return_word_box=False)
+        if not announced:
+            print("GPU top-1 OCR decoded", file=sys.stderr, flush=True)
+            announced = True
+        return [r[0] for r in rows], [r[1] for r in rows]
+
+    return top1
 
 
 def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
@@ -306,6 +374,8 @@ def main(argv: list[str] | None = None) -> int:
     sock = socket.socket(fileno=args.fd)
     sock.settimeout(None)
     engine: Any = None
+    decoder = None
+    original_call = None
     try:
         try:
             import numpy as np
@@ -322,6 +392,16 @@ def main(argv: list[str] | None = None) -> int:
                 "paddleocr_version": str(getattr(paddleocr, "__version__", "")),
                 "pid": os.getpid(),
             }
+            engine_kwargs = _build_paddle_ocr_kwargs(device, cpu_threads)
+            try:
+                decoder = _ocr_model(hello_header, engine_kwargs)
+            except (OSError, ImportError, ValueError, RuntimeError) as exc:
+                print(f"Using standard OCR instead of GPU top-1 ({type(exc).__name__})", file=sys.stderr)
+            if decoder is not None:
+                # The worker has just one engine. Restore the class on every exit.
+                original_call = decoder.__call__
+                decoder.__call__ = _ocr_decoder()
+                hello_header["gpu_top1"] = True
         except Exception as exc:
             try:
                 _send_error(sock, req_id=None, phase="init", exc=exc, device=device)
@@ -374,7 +454,7 @@ def main(argv: list[str] | None = None) -> int:
                     )
                 if engine is None:
                     phase = "init"
-                    engine = PaddleOCR(**_build_paddle_ocr_kwargs(device, cpu_threads))
+                    engine = PaddleOCR(**engine_kwargs)
                     phase = "predict"
                 image = np.frombuffer(payload, dtype=np.uint8).reshape((height, width, 3))
                 prediction = engine.predict(image)
@@ -385,6 +465,8 @@ def main(argv: list[str] | None = None) -> int:
                 _send_error(sock, req_id=req_id, phase=phase, exc=exc, device=device)
     finally:
         engine = None
+        if decoder is not None and original_call is not None:
+            decoder.__call__ = original_call
         try:
             sock.close()
         except OSError:

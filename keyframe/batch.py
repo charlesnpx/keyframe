@@ -315,7 +315,6 @@ def _create_warm_preloader(
 
     return ModelPreloader(
         device=frame_device,
-        need_florence=True,
         need_ocr=True,
         ocr_device=ocr_device,
         paddle_runtime=paddle_runtime,

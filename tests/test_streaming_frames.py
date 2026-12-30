@@ -10,18 +10,20 @@ import numpy as np
 from PIL import Image
 import pytest
 
+from keyframe.media_preflight import probe_media
 from keyframe.pipeline.config import KeyframeExtractionConfig
 from keyframe.pipeline.sampling import DecoderTimestampNormalizer, TargetTimeSampler
 from keyframe.pipeline.streaming import (
     CandidateFrameCache,
     ClusteringWorkerError,
     FrameCacheError,
+    _prepare_clip_crop,
     _receive_worker_result,
     average_linkage_labels,
     cache_candidate_frames,
-    stream_video_features,
+    decode_video,
+    frame_checksum,
 )
-from keyframe.visual import laplacian_sharpness, laplacian_sharpness_gray
 
 
 def _video(path: Path, *, frames: int = 5) -> Path:
@@ -35,39 +37,13 @@ def _video(path: Path, *, frames: int = 5) -> Path:
     return path
 
 
-def test_streaming_pass_keeps_compact_metadata_and_caches_only_candidates(tmp_path):
+def test_candidate_cache_keeps_only_candidates_at_their_source_frames(tmp_path):
     video = _video(tmp_path / "recording.mp4")
-    batches = []
-
-    def embed(images):
-        batches.append(len(images))
-        return np.ones((len(images), 3), dtype=np.float32)
-
-    streamed = stream_video_features(video, 0.1, embed_images=embed)
-
-    assert len(streamed.timestamps) == 5
-    assert streamed.sampling_timing["source"] == "decoder_presentation_time"
-    assert streamed.clip_embeddings.shape == (5, 3)
-    assert len(streamed.pixel_digests) == 5
-    assert streamed.frame_metrics.full_gray_stack.shape == (0, 0, 0)
-    assert streamed.frame_metrics.content_gray_stack.shape == (0, 0, 0)
-    assert streamed.frame_metrics.content_signature_stack.shape[0] == 5
-    assert sum(batches) == 5
-
     cache = CandidateFrameCache(cache_root=tmp_path, max_bytes=1024 * 1024)
-    provider = cache_candidate_frames(
-        video,
-        0.1,
-        candidate_indices={1, 3},
-        frame_sizes=streamed.frame_sizes,
-        pixel_digests=streamed.pixel_digests,
-        cache=cache,
-    )
-    first = provider[1]
-    try:
-        assert first.size == (24, 16)
-    finally:
-        first.close()
+    provider = cache_candidate_frames(video, {1: 3, 7: 4}, cache=cache)
+    with provider[1] as image:
+        assert image.size == (24, 16)
+        assert np.asarray(image).mean() == pytest.approx(90, abs=4)
     with pytest.raises(KeyError):
         provider[0]
     cache_path = cache.path
@@ -75,50 +51,12 @@ def test_streaming_pass_keeps_compact_metadata_and_caches_only_candidates(tmp_pa
     assert not cache_path.exists()
 
 
-def test_candidate_cache_uses_recorded_source_frame_indices(tmp_path):
-    video = _video(tmp_path / "recording.mp4", frames=5)
-    streamed = stream_video_features(
-        video,
-        0.1,
-        embed_images=lambda images: np.ones((len(images), 2), dtype=np.float32),
-    )
-    cache = CandidateFrameCache(cache_root=tmp_path, max_bytes=1024 * 1024)
-    provider = cache_candidate_frames(
-        video,
-        0.1,
-        candidate_indices={1},
-        frame_indices=[0, 3],
-        frame_sizes=[streamed.frame_sizes[0], streamed.frame_sizes[3]],
-        pixel_digests=[streamed.pixel_digests[0], streamed.pixel_digests[3]],
-        cache=cache,
-    )
-
-    image = provider[1]
-    try:
-        assert np.asarray(image).mean() == pytest.approx(90, abs=4)
-    finally:
-        image.close()
-        cache.cleanup()
-
-
-def test_candidate_cache_rejects_union_above_configured_byte_limit(tmp_path):
+def test_candidate_cache_rejects_images_above_the_byte_limit_and_cleans_up(tmp_path):
     video = _video(tmp_path / "recording.mp4")
-    streamed = stream_video_features(
-        video,
-        0.1,
-        embed_images=lambda images: np.ones((len(images), 2), dtype=np.float32),
-    )
     cache = CandidateFrameCache(cache_root=tmp_path, max_bytes=1)
-
     with pytest.raises(FrameCacheError, match="max_frame_cache_mb"):
-        cache_candidate_frames(
-            video,
-            0.1,
-            candidate_indices={0},
-            frame_sizes=streamed.frame_sizes,
-            pixel_digests=streamed.pixel_digests,
-            cache=cache,
-        )
+        cache_candidate_frames(video, {0: 0}, cache=cache)
+    assert not cache.path.exists()
 
 
 @pytest.mark.parametrize("clusters", [0, 65])
@@ -303,79 +241,29 @@ def test_grab_retrieve_matches_full_read_timestamps_and_pixels(tmp_path):
         ref_timestamps, ref_indices, ref_pixels = _reference_full_read_samples(
             video_path, interval
         )
-        captured_pixels: list[np.ndarray] = []
-
-        def embed(images):
-            for image in images:
-                captured_pixels.append(np.asarray(image, dtype=np.uint8).copy())
-            return np.ones((len(images), 3), dtype=np.float32)
-
-        streamed = stream_video_features(video_path, interval, embed_images=embed)
-
-        assert streamed.sampling_timing["decode_mode"] == "cv2_grab", label
-        assert streamed.timestamps == pytest.approx(ref_timestamps), label
-        assert streamed.frame_indices == ref_indices, label
-        assert len(captured_pixels) == len(ref_pixels), label
-        for idx, (got, expected) in enumerate(zip(captured_pixels, ref_pixels)):
-            assert np.array_equal(got, expected), f"{label} sample {idx} pixels differ"
-        assert streamed.pixel_digests == [""] * len(ref_timestamps), label
+        decoded = decode_video(video_path, interval)
+        try:
+            assert decoded.sampling_timing["decode_mode"] == "cv2_grab", label
+            assert decoded.timestamps == pytest.approx(ref_timestamps), label
+            assert decoded.frame_indices == ref_indices, label
+            crops = [np.asarray(image) for batch in decoded.crop_buffer.iter_batches() for image in batch]
+            assert len(crops) == len(ref_pixels), label
+            for index, (crop, pixels) in enumerate(zip(crops, ref_pixels)):
+                expected = _prepare_clip_crop(cv2.cvtColor(pixels, cv2.COLOR_RGB2BGR))
+                assert np.array_equal(crop, expected), f"{label} sample {index} pixels differ"
+        finally:
+            decoded.cleanup()
 
 
-def test_cv2_laplacian_matches_reference_numpy_stencil():
-    rng = np.random.default_rng(42)
-    y_grad = np.linspace(0, 255, 180, dtype=np.float32)[:, None]
-    x_grad = np.linspace(0, 255, 240, dtype=np.float32)[None, :]
-    gray_u8 = np.clip(
-        0.4 * y_grad + 0.3 * x_grad + rng.integers(0, 60, size=(180, 240)),
-        0,
-        255,
-    ).astype(np.uint8)
-    gray_u8[40:120, 60:180] = 240
-    gray_u8[60:100, 80:160] = 15
-
-    gray_f32 = gray_u8.astype(np.float32)
-    padded = np.pad(gray_f32, 1, mode="edge")
-    ref_lap = (
-        -4.0 * padded[1:-1, 1:-1]
-        + padded[:-2, 1:-1]
-        + padded[2:, 1:-1]
-        + padded[1:-1, :-2]
-        + padded[1:-1, 2:]
-    )
-    expected = float(ref_lap.var())
-
-    assert laplacian_sharpness_gray(gray_u8) == pytest.approx(expected, rel=1e-3)
-    rgb_img = Image.fromarray(np.stack([gray_u8, gray_u8, gray_u8], axis=-1), mode="RGB")
-    assert laplacian_sharpness(rgb_img) == pytest.approx(expected, rel=1e-3)
-    assert laplacian_sharpness_gray(np.full((32, 32), 128, dtype=np.uint8)) == 0.0
-
-
-def test_candidate_cache_integrity_still_rejects_corrupted_ppm(tmp_path):
-    video = _video(tmp_path / "recording.mp4", frames=5)
-    streamed = stream_video_features(
-        video,
-        0.1,
-        embed_images=lambda images: np.ones((len(images), 2), dtype=np.float32),
-    )
+def test_candidate_cache_integrity_rejects_changed_pixels(tmp_path):
+    video = _video(tmp_path / "recording.mp4")
     cache = CandidateFrameCache(cache_root=tmp_path, max_bytes=1024 * 1024)
     try:
-        provider = cache_candidate_frames(
-            video,
-            0.1,
-            candidate_indices={1},
-            frame_indices=streamed.frame_indices,
-            frame_sizes=streamed.frame_sizes,
-            pixel_digests=streamed.pixel_digests,
-            cache=cache,
-        )
-        valid = provider[1]
-        valid.close()
-
-        ppm_path = cache.path / "00000001.ppm"
-        data = bytearray(ppm_path.read_bytes())
-        data[-1] ^= 0xFF
-        ppm_path.write_bytes(bytes(data))
-
+        provider = cache_candidate_frames(video, {1: 1}, cache=cache)
+        path = cache.path / "00000001.png"
+        pixels = cv2.imread(str(path))
+        pixels[3, 5, 0] ^= 1
+        assert cv2.imwrite(str(path), pixels)
         with pytest.raises(FrameCacheError, match="integrity verification"):
             provider[1]
     finally:
@@ -404,12 +292,6 @@ def test_extract_keyframes_emits_stage_timings_in_manifest_and_stdout(
         def release_clip(self):
             pass
 
-        def get_florence(self):
-            return None
-
-        def release_florence(self):
-            pass
-
         def get_ocr_engine(self):
             return None
 
@@ -435,17 +317,7 @@ def test_extract_keyframes_emits_stage_timings_in_manifest_and_stdout(
 
     monkeypatch.setattr(frames_mod, "ModelPreloader", _FakePreloader)
     monkeypatch.setattr(frames_mod, "CLIPEncoder", _FakeCLIP)
-    monkeypatch.setattr(frames_mod, "detect_scenes", lambda _v, ts: [(0, len(ts) - 1)])
-    monkeypatch.setattr(
-        frames_mod,
-        "caption_candidates",
-        lambda cands, _frames, **_kw: (["screen"] * len(cands), cands),
-    )
-    monkeypatch.setattr(
-        frames_mod,
-        "ocr_candidates",
-        lambda cands, _frames, **_kw: ([""] * len(cands), cands),
-    )
+    monkeypatch.setattr(frames_mod, "read_text", lambda _image, _engine: [])
 
     out_dir = tmp_path / "out"
     result = extract_keyframes(
@@ -457,15 +329,13 @@ def test_extract_keyframes_emits_stage_timings_in_manifest_and_stdout(
     manifest = json.loads(result.manifest_path.read_text(encoding="utf-8"))
     timings = manifest["metadata"]["stage_timings_seconds"]
     expected_phases = [
-        "decode_and_metrics",
+        "decode",
         "clip_embed",
-        "scene_detect",
+        "change_ocr",
         "proposal",
         "candidate_cache",
-        "rescue_ocr",
-        "florence",
-        "final_ocr",
-        "survival",
+        "ocr",
+        "selection",
         "output",
     ]
     assert list(timings.keys()) == expected_phases
@@ -480,372 +350,15 @@ def test_extract_keyframes_emits_stage_timings_in_manifest_and_stdout(
         assert f"{phase}=" in summary_lines[0]
 
 
-def _make_cuts_and_scroll_video(path: Path, *, fps: float = 30.0) -> Path:
-    width, height = 320, 240
-    writer = cv2.VideoWriter(
-        str(path), cv2.VideoWriter_fourcc(*"mp4v"), fps, (width, height)
-    )
-    assert writer.isOpened()
-    try:
-        # Scene 0 (frames 0..59, 0.0s-2.0s): bright light slide with dark header bar.
-        slide_a = np.full((height, width, 3), (240, 240, 240), dtype=np.uint8)
-        cv2.rectangle(slide_a, (0, 0), (width, 40), (30, 30, 30), -1)
-        for _ in range(60):
-            writer.write(slide_a)
-
-        # Scene 1 (frames 60..140, 2.0s-4.7s): abrupt hard cut to a dark screen
-        # that then gradually scrolls without any hard cut.
-        y_coords = np.arange(height, dtype=np.float32)[:, None]
-        for step in range(81):
-            offset = 0.0 if step < 30 else (step - 30) * 1.5
-            wave = 35.0 + 18.0 * np.sin((y_coords + offset) / 18.0)
-            frame = np.repeat(wave.astype(np.uint8), width, axis=1)
-            bgr = np.stack(
-                [frame, frame, np.clip(frame + 10, 0, 255).astype(np.uint8)],
-                axis=-1,
-            )
-            writer.write(bgr)
-
-        # Scene 2 (frames 141..179, 4.7s-6.0s): abrupt hard cut (on an odd frame)
-        # to a bright saturated cyan/white slide.
-        slide_c = np.full((height, width, 3), (235, 245, 20), dtype=np.uint8)
-        cv2.rectangle(slide_c, (20, 20), (300, 220), (245, 245, 245), 6)
-        for _ in range(39):
-            writer.write(slide_c)
-    finally:
-        writer.release()
-    return path
-
-
-def test_inline_scene_detection_matches_standalone_cuts_on_hard_cuts_and_scrolls(
-    tmp_path, monkeypatch
-):
-    import keyframe.frames as frames_mod
-    from keyframe.pipeline.context import make_context
-    from keyframe.pipeline.contracts import (
-        FeatureOutput,
-        FrameStore,
-        SampleTable,
-        SamplingOutput,
-    )
-    from keyframe.pipeline.orchestrator import TemporalStage
-    from keyframe.pipeline.trace import NoOpTraceSink
-
-    video = _make_cuts_and_scroll_video(tmp_path / "cuts_and_scroll.mp4", fps=30.0)
-    streamed = stream_video_features(
-        video,
-        0.5,
-        embed_images=lambda images: np.ones((len(images), 3), dtype=np.float32),
-        scene_detect_max_fps=15.0,
-        scene_threshold=27.0,
-    )
-
-    assert streamed.sampling_timing["scene_detect_mode"] == "inline_pass1"
-    assert streamed.sampling_timing["scene_detect_stride"] == 2
-    assert streamed.detected_scenes is not None
-
-    standalone_strided = frames_mod.detect_scenes(
-        str(video), streamed.timestamps, threshold=27.0, frame_skip=1
-    )
-    standalone_full = frames_mod.detect_scenes(
-        str(video), streamed.timestamps, threshold=27.0, frame_skip=0
-    )
-
-    assert len(streamed.detected_scenes) == 3
-    assert streamed.detected_scenes == standalone_strided
-    assert streamed.detected_scenes == standalone_full
-
-    monkeypatch.setattr(
-        frames_mod,
-        "detect_scenes",
-        lambda *_args, **_kwargs: (_ for _ in ()).throw(
-            AssertionError("TemporalStage should reuse inline detected_scenes")
-        ),
-    )
-    sampling = SamplingOutput(
-        frame_store=FrameStore(frames=[]),
-        samples=SampleTable(
-            timestamps=streamed.timestamps,
-            frame_indices=streamed.frame_indices,
-        ),
-    )
-    features = FeatureOutput(
-        dhashes=streamed.dhashes,
-        clip_embeddings=streamed.clip_embeddings,
-        frame_metrics=streamed.frame_metrics,
-        source_sharpness=streamed.source_sharpness,
-        pixel_digests=streamed.pixel_digests,
-        frame_sizes=streamed.frame_sizes,
-        sampling_timing=streamed.sampling_timing,
-        detected_scenes=streamed.detected_scenes,
-    )
-    ctx = make_context(
-        KeyframeExtractionConfig(sample_interval=0.5, pass1_clusters=4),
-        NoOpTraceSink(),
-    )
-    temporal = TemporalStage().run(video, sampling, features, ctx)
-    assert temporal.scenes
-
-
-@pytest.mark.skipif(
-    shutil.which("ffmpeg") is None,
-    reason="ffmpeg is required to synthesize VFR test video",
-)
-def test_inline_scene_detection_aligns_vfr_cuts_and_covers_all_samples(tmp_path):
-    import keyframe.frames as frames_mod
-
-    height, width = 240, 320
-    slide_a = np.full((height, width, 3), (240, 240, 240), dtype=np.uint8)
-    cv2.rectangle(slide_a, (0, 0), (width, 40), (30, 30, 30), -1)
-    slide_b = np.full((height, width, 3), (30, 30, 50), dtype=np.uint8)
-    cv2.rectangle(slide_b, (40, 40), (280, 200), (200, 60, 60), -1)
-    slide_c = np.full((height, width, 3), (235, 245, 20), dtype=np.uint8)
-    cv2.rectangle(slide_c, (20, 20), (300, 220), (245, 245, 245), 6)
-
-    path_a = tmp_path / "vfr_slide_a.png"
-    path_b = tmp_path / "vfr_slide_b.png"
-    path_c = tmp_path / "vfr_slide_c.png"
-    assert cv2.imwrite(str(path_a), slide_a)
-    assert cv2.imwrite(str(path_b), slide_b)
-    assert cv2.imwrite(str(path_c), slide_c)
-
-    # 30fps (3s) -> cut -> 1fps (3s) -> cut -> 30fps (3s).
-    lines: list[str] = []
-    for _ in range(90):
-        lines.append(f"file '{path_a.name}'")
-        lines.append("duration 0.033333")
-    for _ in range(3):
-        lines.append(f"file '{path_b.name}'")
-        lines.append("duration 1.0")
-    for _ in range(90):
-        lines.append(f"file '{path_c.name}'")
-        lines.append("duration 0.033333")
-    lines.append(f"file '{path_c.name}'")
-
-    concat_file = tmp_path / "vfr_cuts_concat.txt"
-    concat_file.write_text("\n".join(lines) + "\n", encoding="utf-8")
-    video = tmp_path / "vfr_cuts.mp4"
-    subprocess.run(
-        [
-            "ffmpeg",
-            "-y",
-            "-f",
-            "concat",
-            "-safe",
-            "0",
-            "-i",
-            str(concat_file),
-            "-fps_mode",
-            "vfr",
-            "-c:v",
-            "mpeg4",
-            "-pix_fmt",
-            "yuv420p",
-            str(video),
-        ],
-        check=True,
-        capture_output=True,
-    )
-
-    streamed = stream_video_features(
-        video,
-        0.5,
-        embed_images=lambda images: np.ones((len(images), 3), dtype=np.float32),
-        scene_detect_max_fps=15.0,
-        scene_threshold=27.0,
-    )
-    standalone = frames_mod.detect_scenes(str(video), streamed.timestamps, threshold=27.0)
-
-    assert streamed.detected_scenes is not None
-    assert len(streamed.detected_scenes) == 3
-    assert streamed.detected_scenes[0][0] == 0
-    assert streamed.detected_scenes[-1][1] == len(streamed.timestamps) - 1
-    assert streamed.detected_scenes == standalone
-
-
-def test_exact_static_ocr_reuse_never_skips_small_text_badge_change(monkeypatch):
-    import keyframe.frames as frames_mod
-    from keyframe.dedupe import compute_dhash, hamming
-    from keyframe.pipeline.context import make_context
-    from keyframe.pipeline.contracts import (
-        CandidateRecord,
-        FeatureOutput,
-        FrameStore,
-        ProposalOutput,
-        SampleTable,
-        SamplingOutput,
-    )
-    from keyframe.pipeline.orchestrator import RescueEvidenceStage
-    from keyframe.pipeline.trace import NoOpTraceSink
-    from keyframe.scoring import assign_dwell_ids
-    from keyframe.visual import build_frame_metric_table
-
-    # Build a 1080p UI-like frame with a gentle horizontal luminance slope so
-    # dHash bin comparisons have margin and a tiny 20x10px badge leaves dHash=0.
-    x_grad = np.linspace(180, 245, 1920, dtype=np.uint8)[None, :, None]
-    base_arr = np.repeat(np.repeat(x_grad, 1080, axis=0), 3, axis=2)
-    base_arr[:80, :, :] = (32, 42, 64)
-    base_arr[80:, :260, :] = (232, 236, 242)
-    for row in range(160, 960, 90):
-        base_arr[row : row + 2, 300:1820, :] = (170, 175, 185)
-
-    # Sample 0 sits exactly hamming=6 away from base_arr so threshold-5 dwell
-    # numbering (primary_selection) assigns sample 1 dwell_id=1 while default
-    # threshold-6 assign_dwell_ids() keeps samples 0..3 in dwell_id=0.
-    intro_arr = base_arr.copy()
-    intro_arr[270:570, 1380:1500, :] = 140
-
-    badge_arr = base_arr.copy()
-    # Plant a small 20x10px red validation badge inside the content area.
-    badge_arr[300:310, 600:620, :] = (220, 30, 30)
-
-    identical_arr = base_arr.copy()
-
-    frames = [
-        Image.fromarray(intro_arr, mode="RGB"),
-        Image.fromarray(base_arr, mode="RGB"),
-        Image.fromarray(badge_arr, mode="RGB"),
-        Image.fromarray(identical_arr, mode="RGB"),
-    ]
-    dhashes = [compute_dhash(img) for img in frames]
-    metrics = build_frame_metric_table(
-        frames, [0.0, 0.5, 1.0, 1.5], [0, 15, 30, 45]
-    )
-
-    assert hamming(dhashes[0], dhashes[1]) == 6
-    assert assign_dwell_ids(dhashes, hamming_threshold=5) == [0, 1, 1, 1]
-    assert assign_dwell_ids(dhashes) == [0, 0, 0, 0]
-
-    # Confirm the 20x10px badge fools both dHash and low-res content_delta,
-    # proving the full-frame pixel diff check is what prevents a recall miss.
-    assert hamming(dhashes[2], dhashes[1]) == 0
-    assert metrics.content_delta_between(2, 1) < 0.25
-    assert hamming(dhashes[3], dhashes[1]) == 0
-    assert metrics.content_delta_between(3, 1) < 0.25
-
-    ocr_calls: list[int] = []
-
-    def fake_ocr(img):
-        arr = np.asarray(img)
-        if np.array_equal(arr[300:310, 600:620, :], badge_arr[300:310, 600:620, :]):
-            ocr_calls.append(2)
-            return ["Account form", "Invalid email"]
-        ocr_calls.append(1)
-        return ["Account form"]
-
-    monkeypatch.setattr(frames_mod, "_is_macos", lambda: True)
-    monkeypatch.setattr(frames_mod, "_ocr_apple_vision", fake_ocr)
-
-    # Primary carries threshold-5 dwell_id=1 from primary selection; shortlist
-    # candidates have dwell_id=None. RescueEvidenceStage must use one dwell_ids
-    # numbering for both so reuse still triggers on sample 3.
-    primary = (
-        CandidateRecord(sample_idx=1, frame_idx=15, timestamp=0.5)
-        .with_visual(clip_cluster=0, dhash=dhashes[1])
-        .with_temporal(scene_id=0, dwell_id=1)
-    )
-    rescue_badge = (
-        CandidateRecord(sample_idx=2, frame_idx=30, timestamp=1.0, origin="rescue")
-        .with_visual(clip_cluster=0, dhash=dhashes[2])
-        .with_temporal(scene_id=0)
-    )
-    rescue_identical = (
-        CandidateRecord(sample_idx=3, frame_idx=45, timestamp=1.5, origin="rescue")
-        .with_visual(clip_cluster=0, dhash=dhashes[3])
-        .with_temporal(scene_id=0)
-    )
-
-    proposal = ProposalOutput(
-        candidates=(primary,),
-        rescue_shortlist=(rescue_badge, rescue_identical),
-        proxy_rows=metrics.to_proxy_rows(),
-        frame_metrics=metrics,
-        rescue_budget=2,
-        rescue_ocr_cap=4,
-        temporal_window_count=1,
-        scene_count=1,
-    )
-    sampling = SamplingOutput(
-        frame_store=FrameStore(frames=frames),
-        samples=SampleTable(
-            timestamps=[0.0, 0.5, 1.0, 1.5], frame_indices=[0, 15, 30, 45]
-        ),
-    )
-    features = FeatureOutput(
-        dhashes=dhashes,
-        clip_embeddings=np.ones((4, 4), dtype=np.float32),
-        frame_metrics=metrics,
-    )
-
-    class _StubPreloader:
-        def get_ocr_engine(self):
-            return None
-
-    ctx = make_context(KeyframeExtractionConfig(), NoOpTraceSink())
-    RescueEvidenceStage(_StubPreloader()).run(proposal, sampling, ctx, features=features)
-
-    # OCR must run on both the primary (1) and the 20x10px badge frame (2),
-    # and must NOT run on the truly identical static frame (3).
-    assert ocr_calls == [1, 2]
-    by_idx = {cand.sample_idx: cand for cand in proposal.rescue_shortlist}
-    assert by_idx[2].evidence.ocr_text == "Account form Invalid email"
-    assert by_idx[2].evidence.ocr_cache_source == "rescue"
-    assert by_idx[3].evidence.ocr_text == "Account form"
-    assert by_idx[3].evidence.ocr_cache_source == "exact_static_reuse"
-
-
-def test_decode_and_clip_embed_phases_parity_and_spill_to_disk(tmp_path, monkeypatch):
+def test_clip_crops_spill_to_disk_with_the_same_embeddings_and_clean_up(tmp_path, monkeypatch):
     import keyframe.frames as frames_mod
     import keyframe.pipeline.streaming as streaming_mod
     from keyframe.pipeline.context import make_context
-    from keyframe.pipeline.orchestrator import ClipEmbedPhase, DecodeAndMetricsPhase
-    from keyframe.pipeline.streaming import (
-        CLIP_CROP_SIZE,
-        FrameDecodeCancelled,
-        _prepare_clip_crop,
-        decode_video_metrics,
-    )
+    from keyframe.pipeline.orchestrator import ClipEmbedPhase, DecodePhase
     from keyframe.pipeline.trace import NoOpTraceSink
 
-    def _reference_pil_clip_crop(rgb: np.ndarray, size: int = CLIP_CROP_SIZE) -> np.ndarray:
-        h, w = rgb.shape[:2]
-        if w <= h:
-            new_w, new_h = size, int(size * h / w)
-        else:
-            new_h, new_w = size, int(size * w / h)
-        img = Image.fromarray(rgb, mode="RGB")
-        try:
-            resized = img.resize((new_w, new_h), Image.BICUBIC)
-            try:
-                top = int(round((new_h - size) / 2.0))
-                left = int(round((new_w - size) / 2.0))
-                cropped = resized.crop((left, top, left + size, top + size))
-                try:
-                    return np.ascontiguousarray(np.asarray(cropped, dtype=np.uint8))
-                finally:
-                    cropped.close()
-            finally:
-                resized.close()
-        finally:
-            img.close()
-
-    # Verify bit-for-bit PIL BICUBIC resize + center crop parity across aspect ratios.
-    rng = np.random.default_rng(7)
-    for h, w in ((32, 48), (48, 32), (101, 33), (33, 101), (1080, 1920), (224, 224)):
-        sample_rgb = rng.integers(0, 256, size=(h, w, 3), dtype=np.uint8)
-        assert np.array_equal(
-            _prepare_clip_crop(sample_rgb),
-            _reference_pil_clip_crop(sample_rgb),
-        ), f"PIL BICUBIC parity mismatch for {(h, w)}"
-
     video = _make_cfr_video(tmp_path / "parity.mp4", frames=20, fps=10.0)
-    _ref_ts, _ref_idx, ref_pixels = _reference_full_read_samples(video, 0.2)
-    expected_crops = [_reference_pil_clip_crop(rgb) for rgb in ref_pixels]
-
-    cfg = KeyframeExtractionConfig(sample_interval=0.2, pass1_clusters=2, device="cpu")
-    seen_batch_sizes = []
-    seen_crop_sizes = set()
-    captured_crops: list[np.ndarray] = []
+    batch_sizes = []
 
     class _FakePreloader:
         def get_clip(self):
@@ -854,116 +367,48 @@ def test_decode_and_clip_embed_phases_parity_and_spill_to_disk(tmp_path, monkeyp
         def release_clip(self):
             pass
 
-    class _DeterministicCLIP:
+    class _MeanCLIP:
         def __init__(self, **_kwargs):
             pass
 
         def embed_images(self, batch, batch_size=32):
-            seen_batch_sizes.append(len(batch))
-            rows = []
-            for img in batch:
-                seen_crop_sizes.add(img.size)
-                arr_u8 = np.asarray(img, dtype=np.uint8).copy()
-                captured_crops.append(arr_u8)
-                arr = arr_u8.astype(np.float32)
-                rows.append(
-                    np.array(
-                        [arr[:, :, 0].mean(), arr[:, :, 1].mean(), arr[:, :, 2].mean()],
-                        dtype=np.float32,
-                    )
-                )
-            return np.vstack(rows)
+            batch_sizes.append(len(batch))
+            return np.array([np.asarray(image).mean((0, 1)) for image in batch], dtype=np.float32)
 
         def cleanup(self):
             pass
 
-    monkeypatch.setattr(frames_mod, "CLIPEncoder", _DeterministicCLIP)
-
-    # 1. In-memory path (default 512 MiB buffer).
-    ctx_mem = make_context(cfg, NoOpTraceSink())
-    decoded_mem = DecodeAndMetricsPhase().run(video, ctx_mem)
-    assert not decoded_mem.crop_buffer.spilled
-    assert decoded_mem.crop_buffer.memory_bytes > 0
-    sampling_mem, features_mem = ClipEmbedPhase(
-        _FakePreloader(), "cpu", batch_size=4
-    ).run(decoded_mem, ctx_mem)
-    mem_crops = list(captured_crops)
-    captured_crops.clear()
-
-    # 2. Spill-to-disk path (small limit forces spill file inside staging dir).
-    spill_dir = tmp_path / "staging-spill"
-    ctx_spill = make_context(cfg, NoOpTraceSink())
-    decoded_spill = DecodeAndMetricsPhase(
-        max_clip_crop_buffer_mb=0.3,
-        spill_dir=spill_dir,
-    ).run(video, ctx_spill)
-    assert decoded_spill.crop_buffer.spilled is True
-    spill_path = decoded_spill.crop_buffer.spill_path
-    assert spill_path is not None
+    monkeypatch.setattr(frames_mod, "CLIPEncoder", _MeanCLIP)
+    spill_dir = tmp_path / "spill"
+    results = []
+    for limit in (512.0, 0.3):
+        ctx = make_context(KeyframeExtractionConfig(sample_interval=0.2, device="cpu"), NoOpTraceSink())
+        ctx.metadata["stage_timings_seconds"] = {}
+        decoded = DecodePhase(max_clip_crop_buffer_mb=limit, spill_dir=spill_dir).run(video, ctx)
+        spill_path = decoded.crop_buffer.spill_path
+        assert decoded.crop_buffer.spilled is (limit < 1)
+        results.append(ClipEmbedPhase(_FakePreloader(), "cpu", batch_size=4).run(decoded, ctx))
     assert spill_path.parent == spill_dir
-    assert spill_path.exists()
-    assert decoded_spill.crop_buffer.memory_bytes == 0
-
-    sampling_spill, features_spill = ClipEmbedPhase(
-        _FakePreloader(), "cpu", batch_size=4
-    ).run(decoded_spill, ctx_spill)
-    spill_crops = list(captured_crops)
-
-    # Spill file must be cleaned up after ClipEmbedPhase finishes.
     assert not spill_path.exists()
+    assert max(batch_sizes) <= 4
+    (samples, features), (spilled_samples, spilled_features) = results
+    assert spilled_samples == samples
+    assert spilled_features.screens == features.screens
+    assert np.array_equal(spilled_features.clip_embeddings, features.clip_embeddings)
 
-    # Verify exact bit-for-bit parity against direct PIL BICUBIC resize + center crop.
-    assert len(mem_crops) == len(expected_crops)
-    assert len(spill_crops) == len(expected_crops)
-    for idx, expected in enumerate(expected_crops):
-        assert np.array_equal(mem_crops[idx], expected), f"mem crop {idx} mismatch"
-        assert np.array_equal(spill_crops[idx], expected), f"spill crop {idx} mismatch"
-
-    assert seen_crop_sizes == {(CLIP_CROP_SIZE, CLIP_CROP_SIZE)}
-    assert max(seen_batch_sizes) <= 4
-    assert sampling_spill.samples.timestamps == sampling_mem.samples.timestamps
-    assert sampling_spill.samples.frame_indices == sampling_mem.samples.frame_indices
-    assert features_spill.dhashes == features_mem.dhashes
-    assert features_spill.source_sharpness == pytest.approx(features_mem.source_sharpness)
-    assert features_spill.detected_scenes == features_mem.detected_scenes
-    assert np.array_equal(features_spill.clip_embeddings, features_mem.clip_embeddings)
-
-    # 3. Mid-decode cancellation cleans up any spill file immediately.
-    cancel_spill_dir = tmp_path / "cancel-spill"
-    checks = 0
-
-    def cancel_after_few_frames():
-        nonlocal checks
-        checks += 1
-        return checks > 6
-
-    with pytest.raises(FrameDecodeCancelled):
-        decode_video_metrics(
-            video,
-            0.2,
-            max_clip_crop_buffer_mb=0.1,
-            spill_dir=cancel_spill_dir,
-            cancel_check=cancel_after_few_frames,
+    checks = iter(range(100))
+    with pytest.raises(streaming_mod.FrameDecodeCancelled):
+        decode_video(
+            video, 0.2, max_clip_crop_buffer_mb=0.1, spill_dir=spill_dir,
+            cancel_check=lambda: next(checks) > 6,
         )
-    if cancel_spill_dir.exists():
-        assert list(cancel_spill_dir.iterdir()) == []
-
-    # 4. Post-loop error cleans up spill file without leaking.
-    post_err_spill_dir = tmp_path / "post-err-spill"
     monkeypatch.setattr(
-        streaming_mod,
-        "build_compact_frame_metric_table",
-        lambda *_a, **_kw: (_ for _ in ()).throw(RuntimeError("post-loop boom")),
+        streaming_mod.ScreenTracker, "finish",
+        lambda *_args: (_ for _ in ()).throw(RuntimeError("tracker failed")),
     )
-    with pytest.raises(RuntimeError, match="post-loop boom"):
-        decode_video_metrics(
-            video,
-            0.2,
-            max_clip_crop_buffer_mb=0.1,
-            spill_dir=post_err_spill_dir,
-        )
-    if post_err_spill_dir.exists():
-        assert list(post_err_spill_dir.iterdir()) == []
+    with pytest.raises(RuntimeError, match="tracker failed"):
+        decode_video(video, 0.2, max_clip_crop_buffer_mb=0.1, spill_dir=spill_dir)
+    assert list(spill_dir.iterdir()) == []
 
 
 def test_model_preloader_verify_ocr_ready_memoizes_releases_gpu_and_skips_macos(
@@ -1080,7 +525,7 @@ def test_model_preloader_verify_ocr_ready_memoizes_releases_gpu_and_skips_macos(
         assert len(loads) == 2
 
 
-def test_model_preloader_lazy_resolution_dangling_symlink_reprovision_and_adhoc_close(
+def test_model_preloader_lazy_resolution_dangling_symlink_reprovision(
     tmp_path,
     monkeypatch,
 ):
@@ -1093,7 +538,6 @@ def test_model_preloader_lazy_resolution_dangling_symlink_reprovision_and_adhoc_
         PaddleVenvManager,
         PaddleWorkerSelection,
     )
-    from keyframe.pipeline.contracts import CandidateRecord
     from tests.test_paddle_ocr_client import make_fake_venv_python, write_fake_paddle_worker
 
     monkeypatch.setattr(frames_mod, "_is_macos", lambda: False)
@@ -1134,7 +578,7 @@ def test_model_preloader_lazy_resolution_dangling_symlink_reprovision_and_adhoc_
 
     monkeypatch.setattr(PaddleVenvManager, "ensure", fake_ensure)
 
-    # 1. Lazy PaddleVenvManager resolution when paddle_runtime=None + single dangling-symlink reprovision.
+    # Lazy PaddleVenvManager resolution when paddle_runtime=None + single dangling-symlink reprovision.
     preloader = frames_mod.ModelPreloader(device="cuda:0", need_ocr=True)
     try:
         assert preloader.verify_ocr_ready() is True
@@ -1144,62 +588,6 @@ def test_model_preloader_lazy_resolution_dangling_symlink_reprovision_and_adhoc_
         assert preloader.needs_ocr_verification is False
     finally:
         preloader.shutdown()
-
-    # 2. Direct ocr_candidates(preloaded_engine=None) closes ad-hoc client in finally:
-    #    on both normal return and exception.
-    closed = []
-
-    class _TrackingClient:
-        def __init__(self, worker_python, device, *, fail=False):
-            self.worker_python = worker_python
-            self.device = device
-            self.propagate_cuda_oom = False
-            self.is_alive = True
-            self._fail = fail
-
-        def predict(self, _image):
-            if self._fail:
-                raise frames_mod.PaddleOCRRuntimeError("worker died mid-frame")
-            return [{"text": "Hello", "score": 0.95}, {"text": "noise", "score": 0.4}]
-
-        def close(self):
-            self.is_alive = False
-            closed.append(self.worker_python)
-
-    monkeypatch.setattr(
-        frames_mod.ModelPreloader,
-        "_create_ocr_client",
-        lambda _self, sel, *, device, propagate_cuda_oom=False: _TrackingClient(
-            sel.worker_python, device
-        ),
-    )
-    cand = CandidateRecord(sample_idx=0, frame_idx=0, timestamp=0.0)
-    img = Image.new("RGB", (16, 16), (255, 255, 255))
-    texts, _updated = frames_mod.ocr_candidates(
-        (cand,),
-        [img],
-        preloaded_engine=None,
-        paddle_runtime=repaired_sel,
-    )
-    assert texts == ["Hello"]
-    assert closed == [str(repaired_py)]
-
-    closed.clear()
-    monkeypatch.setattr(
-        frames_mod.ModelPreloader,
-        "_create_ocr_client",
-        lambda _self, sel, *, device, propagate_cuda_oom=False: _TrackingClient(
-            sel.worker_python, device, fail=True
-        ),
-    )
-    with pytest.raises(frames_mod.PaddleOCRRuntimeError, match="worker died mid-frame"):
-        frames_mod.ocr_candidates(
-            (cand,),
-            [img],
-            preloaded_engine=None,
-            paddle_runtime=repaired_sel,
-        )
-    assert closed == [str(repaired_py)]
 
 
 def test_model_preloader_real_client_fallback_oom_reprovision_and_explicit_cpu(
@@ -1219,7 +607,7 @@ def test_model_preloader_real_client_fallback_oom_reprovision_and_explicit_cpu(
         gpu_failure_marker_path,
         load_gpu_failure_marker,
     )
-    from keyframe.pipeline.contracts import CandidateRecord
+    from keyframe.pipeline.contracts import Candidate
     from tests.test_paddle_ocr_client import make_fake_venv_python, write_fake_paddle_worker
 
     monkeypatch.setattr(frames_mod, "_is_macos", lambda: False)
@@ -1295,7 +683,7 @@ def test_model_preloader_real_client_fallback_oom_reprovision_and_explicit_cpu(
     monkeypatch.setattr(PaddleVenvManager, "ensure", fake_ensure)
     monkeypatch.setattr(PaddleVenvManager, "ensure_cpu", fake_ensure_cpu)
 
-    cand = CandidateRecord(sample_idx=0, frame_idx=0, timestamp=0.0)
+    cand = Candidate(0, 0, 0.0, "screen", ())
     img = Image.new("RGB", (16, 16), (255, 255, 255))
 
     # (a) Non-OOM GPU fallback -> records paddle-gpu-failure.json and syncs preloader.paddle_runtime.
@@ -1403,8 +791,8 @@ def test_model_preloader_real_client_fallback_oom_reprovision_and_explicit_cpu(
         assert preloader_b.needs_ocr_verification is False
 
         engine_b = preloader_b.get_ocr_engine(propagate_cuda_oom=False)
-        texts_b, _ = frames_mod.ocr_candidates((cand,), [img], preloaded_engine=engine_b)
-        assert texts_b == ["cpu:cpu:16x16"]
+        (texts_b,), _ = frames_mod.ocr_candidates((cand,), {0: img}, engine_b)
+        assert texts_b.ocr_lines == ("cpu:cpu:16x16",)
         assert not gpu_failure_marker_path().exists()
         assert preloader_b.ocr_device == "cpu"
         assert preloader_b.needs_ocr_verification is True
@@ -1460,8 +848,8 @@ def test_model_preloader_real_client_fallback_oom_reprovision_and_explicit_cpu(
         gpu_link.symlink_to(tmp_path / "missing-after-release")
 
         engine_c = preloader_c.get_ocr_engine()
-        texts_c, _ = frames_mod.ocr_candidates((cand,), [img], preloaded_engine=engine_c)
-        assert texts_c == ["repaired_gpu:gpu:0:16x16"]
+        (texts_c,), _ = frames_mod.ocr_candidates((cand,), {0: img}, engine_c)
+        assert texts_c.ocr_lines == ("repaired_gpu:gpu:0:16x16",)
         assert ensure_calls == [("ensure", True)]
         assert preloader_c.paddle_runtime == repaired_gpu_sel
         assert not gpu_failure_marker_path().exists()
@@ -1505,7 +893,7 @@ def test_dangling_gpu_symlink_reprovision_to_cpu_preserves_marker_and_supports_w
         load_gpu_failure_marker,
         record_gpu_worker_failure,
     )
-    from keyframe.pipeline.contracts import CandidateRecord
+    from keyframe.pipeline.contracts import Candidate
     from tests.test_paddle_ocr_client import make_fake_venv_python, write_fake_paddle_worker
 
     monkeypatch.setattr(frames_mod, "_is_macos", lambda: False)
@@ -1612,20 +1000,20 @@ def test_dangling_gpu_symlink_reprovision_to_cpu_preserves_marker_and_supports_w
         paddle_runtime=warm_gpu_sel,
         keep_warm=True,
     )
-    cand = CandidateRecord(sample_idx=0, frame_idx=0, timestamp=0.0)
+    cand = Candidate(0, 0, 0.0, "screen", ())
     img = Image.new("RGB", (16, 16), (255, 255, 255))
     try:
         engine_warm = preloader_warm.get_ocr_engine()
-        first_texts, _ = frames_mod.ocr_candidates((cand,), [img], preloaded_engine=engine_warm)
-        assert first_texts == ["gpu:gpu:0:16x16"]
+        (first_texts,), _ = frames_mod.ocr_candidates((cand,), {0: img}, engine_warm)
+        assert first_texts.ocr_lines == ("gpu:gpu:0:16x16",)
         assert engine_warm._prediction_count == 1
 
         engine_warm.close()
         gpu_link.unlink()
         gpu_link.symlink_to(tmp_path / "deleted-gpu-python")
 
-        second_texts, _ = frames_mod.ocr_candidates((cand,), [img], preloaded_engine=engine_warm)
-        assert second_texts == ["cpu:cpu:16x16"]
+        (second_texts,), _ = frames_mod.ocr_candidates((cand,), {0: img}, engine_warm)
+        assert second_texts.ocr_lines == ("cpu:cpu:16x16",)
         assert engine_warm.device == "cpu"
         assert engine_warm.worker_python == str(cpu_py)
         assert engine_warm.gpu_fallback_reason is None
@@ -1638,69 +1026,35 @@ def test_dangling_gpu_symlink_reprovision_to_cpu_preserves_marker_and_supports_w
         preloader_warm.shutdown()
 
 
-def test_rescue_evidence_stage_releases_ocr_engine_in_finally(monkeypatch):
-    from keyframe.pipeline import orchestrator
-    from keyframe.pipeline.context import make_context
-    from keyframe.pipeline.contracts import FrameStore, ProposalOutput, SampleTable, SamplingOutput
-    from keyframe.pipeline.trace import NoOpTraceSink
+@pytest.mark.parametrize("scheduled", [False, True])
+def test_ocr_work_always_releases_the_engine(scheduled):
+    from keyframe.pipeline.orchestrator import _run_ocr
 
-    class _TrackingPreloader:
+    events = []
+
+    class _Preloader:
         ocr_device = "gpu:0"
 
-        def __init__(self):
-            self.releases = 0
+        def get_ocr_engine(self):
+            events.append("get")
+            return "engine"
 
         def release_ocr_engine(self):
-            self.releases += 1
+            events.append("release")
 
-        def shutdown(self):
-            pass
-
-    ctx = make_context(KeyframeExtractionConfig(device="cpu"), NoOpTraceSink())
-    proposal = ProposalOutput(
-        candidates=(),
-        rescue_shortlist=(),
-        proxy_rows=[],
-        rescue_budget=0,
-        rescue_ocr_cap=0,
-        temporal_window_count=0,
-        scene_count=0,
-        legacy_proxy_dropped_count=0,
-        frame_metrics=None,
-    )
-    sampling = SamplingOutput(
-        frame_store=FrameStore(frames=[]),
-        samples=SampleTable(timestamps=[], frame_indices=[]),
-    )
-
-    # 1. Normal return releases OCR engine.
-    preloader = _TrackingPreloader()
-    stage = orchestrator.RescueEvidenceStage(preloader)
-    stage.run(proposal, sampling, ctx)
-    assert preloader.releases == 1
-
-    # 2. Exception still releases OCR engine via finally: (both unscheduled and scheduled).
-    monkeypatch.setattr(
-        orchestrator.RescueEvidenceStage,
-        "_run_once",
-        lambda *_a, **_kw: (_ for _ in ()).throw(RuntimeError("rescue boom")),
-    )
-    preloader_err = _TrackingPreloader()
-    with pytest.raises(RuntimeError, match="rescue boom"):
-        orchestrator.RescueEvidenceStage(preloader_err).run(proposal, sampling, ctx)
-    assert preloader_err.releases == 1
-
-    class _FakeScheduler:
-        def run_phase(self, _demand, fn, *, cleanup_on_oom=None):
+    class _Scheduler:
+        def run_phase(self, demand, work, *, cleanup_on_oom=None):
             del cleanup_on_oom
-            return fn(type("Lease", (), {"coscheduled_at_launch": False})())
+            events.append(demand.stage)
+            return work(type("Lease", (), {"coscheduled_at_launch": False})())
 
-    preloader_sched = _TrackingPreloader()
-    with pytest.raises(RuntimeError, match="rescue boom"):
-        orchestrator.RescueEvidenceStage(
-            preloader_sched, gpu_scheduler=_FakeScheduler()
-        ).run(proposal, sampling, ctx)
-    assert preloader_sched.releases == 1
+    def fail(engine):
+        assert engine == "engine"
+        raise RuntimeError("ocr failed")
+
+    with pytest.raises(RuntimeError, match="ocr failed"):
+        _run_ocr(fail, _Preloader(), "cpu", _Scheduler() if scheduled else None)
+    assert events == (["frames.ocr"] if scheduled else []) + ["get", "release"]
 
 
 def test_extract_keyframes_verifies_ocr_before_sampling_and_aborts_on_failure(
@@ -1712,13 +1066,13 @@ def test_extract_keyframes_verifies_ocr_before_sampling_and_aborts_on_failure(
 
     video = tmp_path / "preflight_order.mp4"
 
-    # 1. OCR failure aborts immediately before StreamingAnalysisStage starts.
+    # 1. OCR failure aborts immediately before DecodePhase starts.
     sampling_started = False
 
     def fail_if_sampling_runs(*_args, **_kwargs):
         nonlocal sampling_started
         sampling_started = True
-        raise AssertionError("StreamingAnalysisStage must not run when OCR preflight fails")
+        raise AssertionError("DecodePhase must not run when OCR preflight fails")
 
     class _FailingPreloader:
         ocr_device = "cpu"
@@ -1735,7 +1089,7 @@ def test_extract_keyframes_verifies_ocr_before_sampling_and_aborts_on_failure(
         def shutdown(self):
             pass
 
-    monkeypatch.setattr(orchestrator.StreamingAnalysisStage, "run", fail_if_sampling_runs)
+    monkeypatch.setattr(orchestrator.DecodePhase, "run", fail_if_sampling_runs)
     with pytest.raises(frames_mod.PaddleOCRRuntimeError, match="broken CPU oneDNN"):
         orchestrator.extract_keyframes(
             video,
@@ -1774,10 +1128,10 @@ def test_extract_keyframes_verifies_ocr_before_sampling_and_aborts_on_failure(
             pass
 
     def stop_at_sampling(_self, _video_path, _ctx):
-        events.append(("streaming_analysis",))
+        events.append(("decode",))
         raise _StopAtSampling()
 
-    monkeypatch.setattr(orchestrator.StreamingAnalysisStage, "run", stop_at_sampling)
+    monkeypatch.setattr(orchestrator.DecodePhase, "run", stop_at_sampling)
 
     with pytest.raises(_StopAtSampling):
         orchestrator.extract_keyframes(
@@ -1794,7 +1148,90 @@ def test_extract_keyframes_verifies_ocr_before_sampling_and_aborts_on_failure(
         )
 
     assert events == [
-        ("scheduler", "frames.rescue_ocr", "gpu:0"),
+        ("scheduler", "frames.ocr", "gpu:0"),
         ("verify_ocr_ready", False),
-        ("streaming_analysis",),
+        ("decode",),
     ]
+
+
+def test_ram_cache_guard_uses_deepest_mount(monkeypatch):
+    from keyframe.pipeline.streaming import _linux_tmpfs_memory_available
+
+    files = {
+        "/proc/mounts": "tmpfs / tmpfs rw 0 0\n"
+                        "tmpfs /disk/ram tmpfs rw 0 0\n"
+                        "/dev/test /disk ext4 rw 0 0\n",
+        "/proc/meminfo": "MemAvailable:    500 kB\n",
+    }
+    monkeypatch.setattr(Path, "exists", lambda self: str(self) in files)
+    monkeypatch.setattr(Path, "resolve", lambda self: self)
+    monkeypatch.setattr(Path, "read_text", lambda self, **kw: files[str(self)])
+    assert _linux_tmpfs_memory_available(Path("/disk/cache")) is None
+    assert _linux_tmpfs_memory_available(Path("/disk/ram/cache")) == 500 * 1024
+    assert _linux_tmpfs_memory_available(Path("/disk2/cache")) == 500 * 1024
+
+
+def _generated_clip(path: Path, *filters: str) -> Path:
+    if not shutil.which("ffmpeg") or not shutil.which("ffprobe"):
+        pytest.skip("FFmpeg and ffprobe required")
+    result = subprocess.run([
+        "ffmpeg", "-nostdin", "-v", "error", "-f", "lavfi", "-i", "testsrc2=s=320x180:r=30:duration=20",
+        "-vf", ",".join(filters) or "null", "-fps_mode", "passthrough",
+        "-vcodec", "libx264", "-g", "30", "-y", str(path),
+    ], text=True, capture_output=True)
+    if "Unknown encoder" in result.stderr:
+        pytest.skip("libx264 required")
+    assert result.returncode == 0, result.stderr
+    return path
+
+
+@pytest.mark.parametrize("filters", [
+    (), ("select='gt(t,10)+not(mod(n,6))'",), ("select='gt(t,10)+not(mod(n,6))'", "setpts=PTS+3/TB"),
+], ids=["constant_rate", "variable_rate", "late_stream_start"])
+def test_cached_pixels_and_look_agree_with_a_decode_in_sequence(tmp_path, filters):
+    from keyframe.look import look
+
+    video = _generated_clip(tmp_path / "generated.mp4", *filters)
+    decoded = decode_video(video, 0.5, video_timing=probe_media(video).selected_video_timing)
+    samples = decoded.samples
+    decoded.cleanup()
+    assert samples.sample_count == 40
+    in_sequence = {}
+    cap = cv2.VideoCapture(str(video))
+    for index in range(max(samples.frame_indices) + 1):
+        ok, frame = cap.read()
+        assert ok
+        if index in samples.frame_indices:
+            in_sequence[samples.frame_indices.index(index)] = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+    cap.release()
+    cache = CandidateFrameCache(cache_root=tmp_path, max_bytes=1024**3)
+    try:
+        provider = cache_candidate_frames(video, dict(enumerate(samples.frame_indices)), cache=cache, samples=samples)
+        for sample, expected in in_sequence.items():
+            with provider[sample] as stored:
+                assert np.array_equal(np.asarray(stored), expected), samples.timestamps[sample]
+    finally:
+        cache.cleanup()
+    for sample in (0, 7, 25, 33):
+        [found] = look(video, start=samples.timestamps[sample], end=None, limit=1, output=tmp_path)["frames"]
+        assert found["seconds"] == pytest.approx(samples.timestamps[sample], abs=1e-3)
+        with Image.open(found["path"]) as image:
+            difference = np.abs(np.asarray(image).astype(int) - in_sequence[sample])
+        assert difference.mean() < 3, samples.timestamps[sample]
+
+
+def test_frame_cache_reports_pixels_that_differ_from_the_first_decode(tmp_path):
+    video = _generated_clip(tmp_path / "generated.mp4")
+    decoded = decode_video(video, 0.5, video_timing=probe_media(video).selected_video_timing)
+    decoded.cleanup()
+    decoded.checksums[3] ^= 1
+    cache = CandidateFrameCache(cache_root=tmp_path, max_bytes=1024**3)
+    with pytest.raises(FrameCacheError, match="first decode"):
+        cache_candidate_frames(video, {3: decoded.frame_indices[3]}, cache=cache, samples=decoded.samples)
+
+
+def test_checksum_covers_a_thin_mark_at_any_row():
+    plain = np.full((360, 640, 3), 255, np.uint8)
+    marked = plain.copy()
+    marked[99:103, 105:118] = 0
+    assert frame_checksum(plain) != frame_checksum(marked)

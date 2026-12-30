@@ -181,6 +181,7 @@ class MediaStream:
     channels: int | None = None
     attached_picture: bool = False
     video_timing: VideoTimingMetadata | None = None
+    start_pts: int | None = None
 
     @property
     def is_usable_video(self) -> bool:
@@ -314,6 +315,7 @@ def parse_ffprobe_payload(payload: Any) -> MediaProbeResult:
         streams.append(
             MediaStream(
                 codec_type=normalized_type,
+                start_pts=_integer_text(raw_stream.get("start_pts")),
                 codec_name=_codec_name(raw_stream.get("codec_name"), stream_index=index),
                 width=(
                     _integer_field(raw_stream, "width", stream_index=index)

@@ -842,7 +842,7 @@ def test_parallel_run_promotes_current_checkpoints_before_speaker_assignment(
     )
     assert diarization_start[2]["device"] == "cpu"
     assert json.loads((output / "transcript.raw.json").read_text()) == [
-        {"start": 0.0, "end": 2.0, "text": "hello"}
+        {"start": 0.0, "end": 2.0, "text": "hello", "words": []}
     ]
     assert json.loads((output / "transcript.json").read_text())[0]["speaker"] == "SPEAKER_00"
 

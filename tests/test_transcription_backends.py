@@ -147,6 +147,10 @@ def test_mlx_adapter_resolves_cached_pinned_snapshot_and_preserves_precision(
                     "end": 1.987654321,
                     "text": "  déjà vu  ",
                     "tokens": [1, 2, 3],
+                    "words": [
+                        {"word": " déjà", "start": 0.123456789, "end": 1.0},
+                        {"word": " vu", "start": 1.0, "end": 1.987654321},
+                    ],
                 }
             ],
         }
@@ -193,14 +197,19 @@ def test_mlx_adapter_resolves_cached_pinned_snapshot_and_preserves_precision(
             {
                 "path_or_hf_repo": str(model_dir),
                 "verbose": False,
-                "word_timestamps": False,
+                "word_timestamps": True,
             },
         ),
         ("get-peak-memory",),
     ]
     assert result.language == "fr"
     assert result.segments == (
-        transcript.TranscriptSegment(0.123456789, 1.987654321, "déjà vu"),
+        transcript.TranscriptSegment(
+            0.123456789, 1.987654321, "déjà vu", words=(
+                transcript.TranscriptWord(" déjà", 0.123456789, 1.0),
+                transcript.TranscriptWord(" vu", 1.0, 1.987654321),
+            )
+        ),
     )
     assert result.segments[0].to_dict() == {
         "start": 0.123456789,
@@ -354,15 +363,21 @@ def test_cpu_whisper_normalizer_clamps_overlap_before_checkpointing(
     monkeypatch,
     tmp_path,
 ):
-    model = SimpleNamespace(
-        transcribe=lambda *_args, **_kwargs: {
+    def transcribe(_video, *, verbose, word_timestamps):
+        assert verbose is False
+        assert word_timestamps is True
+        return {
             "language": "en",
             "segments": [
-                {"start": 0.0, "end": 2.0, "text": "first"},
+                {
+                    "start": 0.0, "end": 2.0, "text": "first",
+                    "words": [{"word": "first", "start": 0.1, "end": 1.8}],
+                },
                 {"start": 1.5, "end": 3.0, "text": "second"},
             ],
         }
-    )
+
+    model = SimpleNamespace(transcribe=transcribe)
     monkeypatch.setitem(
         sys.modules,
         "whisper",
@@ -372,7 +387,9 @@ def test_cpu_whisper_normalizer_clamps_overlap_before_checkpointing(
     result = transcript._extract_with_whisper(tmp_path / "recording.mp4", "tiny")
 
     assert result.segments == (
-        transcript.TranscriptSegment(0.0, 2.0, "first"),
+        transcript.TranscriptSegment(
+            0.0, 2.0, "first", words=(transcript.TranscriptWord("first", 0.1, 1.8),)
+        ),
         transcript.TranscriptSegment(2.0, 3.0, "second"),
     )
     checkpoint = tmp_path / "transcript.raw.json"
@@ -837,7 +854,13 @@ def test_faster_whisper_uses_fp16_accuracy_parameters_and_checkpoint_schema_pari
             transcribe_calls.append((audio, kwargs))
 
             def _segments():
-                yield SimpleNamespace(start=0.0, end=2.0, text="  Hello world  ")
+                yield SimpleNamespace(
+                    start=0.0, end=2.0, text="  Hello world  ",
+                    words=[
+                        SimpleNamespace(word=" Hello", start=0.0, end=0.9, probability=.85),
+                        SimpleNamespace(word=" world", start=0.9, end=2.0, probability=.95),
+                    ],
+                )
                 yield SimpleNamespace(start=1.75, end=3.5, text="second line")
                 yield SimpleNamespace(start=3.5, end=3.5, text="   ")
 
@@ -888,14 +911,19 @@ def test_faster_whisper_uses_fp16_accuracy_parameters_and_checkpoint_schema_pari
         "clip_timestamps": expected_clips,
         "chunk_length": 15,
         "without_timestamps": True,
-        "word_timestamps": False,
+        "word_timestamps": True,
     }
     assert result.language == "en"
     assert result.metadata["device"] == "cuda"
     assert result.metadata["compute_type"] == "float16"
     assert result.metadata["batch_size"] == 16
     assert result.segments == (
-        transcript.TranscriptSegment(0.0, 2.0, "Hello world"),
+        transcript.TranscriptSegment(
+            0.0, 2.0, "Hello world", words=(
+                transcript.TranscriptWord(" Hello", 0.0, 0.9),
+                transcript.TranscriptWord(" world", 0.9, 2.0),
+            )
+        ),
         transcript.TranscriptSegment(2.0, 3.5, "second line"),
     )
     assert "requested=auto, effective=faster-whisper" in capsys.readouterr().out
@@ -904,8 +932,14 @@ def test_faster_whisper_uses_fp16_accuracy_parameters_and_checkpoint_schema_pari
     transcript.write_raw_transcript_checkpoint(result.segments, checkpoint)
     raw_payload = json.loads(checkpoint.read_text(encoding="utf-8"))
     assert raw_payload == [
-        {"start": 0.0, "end": 2.0, "text": "Hello world"},
-        {"start": 2.0, "end": 3.5, "text": "second line"},
+        {
+            "start": 0.0, "end": 2.0, "text": "Hello world",
+            "words": [
+                {"word": " Hello", "start": 0.0, "end": 0.9},
+                {"word": " world", "start": 0.9, "end": 2.0},
+            ],
+        },
+        {"start": 2.0, "end": 3.5, "text": "second line", "words": []},
     ]
     assert transcript.read_raw_transcript_checkpoint(checkpoint) == result.segments
 
@@ -1155,6 +1189,8 @@ def test_faster_whisper_batched_oom_backs_off_to_smaller_batch_and_unbatched(
             pass
 
         def transcribe(self, _audio, **kwargs):
+            assert kwargs["word_timestamps"] and not getattr(self, "used", False)
+            self.used = True
             attempted_batches.append(kwargs["batch_size"])
             if kwargs["batch_size"] == 16:
                 def _oom_midstream():
@@ -1188,7 +1224,13 @@ def test_faster_whisper_batched_oom_backs_off_to_smaller_batch_and_unbatched(
         def transcribe(self, _audio, **kwargs):
             unbatched_kwargs.append(kwargs)
             return (
-                iter([SimpleNamespace(start=0.0, end=2.0, text="recovered unbatched")]),
+                iter([SimpleNamespace(
+                    start=0.0, end=2.0, text="recovered unbatched",
+                    words=[
+                        SimpleNamespace(word="recovered", start=0, end=1),
+                        SimpleNamespace(word=" unbatched", start=1, end=2),
+                    ],
+                )]),
                 SimpleNamespace(language="en"),
             )
 
@@ -1211,13 +1253,18 @@ def test_faster_whisper_batched_oom_backs_off_to_smaller_batch_and_unbatched(
         {
             "beam_size": 5,
             "vad_filter": False,
-            "word_timestamps": False,
+            "word_timestamps": True,
             "condition_on_previous_text": True,
         }
     ]
     assert res_1.metadata["batch_size"] == 1
     assert res_1.segments == (
-        transcript.TranscriptSegment(0.0, 2.0, "recovered unbatched"),
+        transcript.TranscriptSegment(
+            0.0, 2.0, "recovered unbatched", words=(
+                transcript.TranscriptWord("recovered", 0.0, 1.0),
+                transcript.TranscriptWord(" unbatched", 1.0, 2.0),
+            )
+        ),
     )
 
     # 3. Missing BatchedInferencePipeline runs unbatched directly.

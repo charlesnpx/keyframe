@@ -539,12 +539,15 @@ def _verify_worker_with_client(
         PaddleOCRRuntimeError,
     )
 
+    # Verify the base installation independently of optional graph overrides.
+    base_env = dict(os.environ if env is None else env)
+    base_env.pop("KEYFRAME_OCR_TOP1_DIR", None)
     with PaddleOCRClient(
         worker_python=worker_python,
         device=device,
         timeout=timeout,
         allow_fallback=False,
-        env=env,
+        env=base_env,
     ) as client:
         try:
             client.verify()

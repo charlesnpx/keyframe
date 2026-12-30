@@ -52,6 +52,6 @@ class SnapshotTraceSink(TraceSink):
         path = Path(path)
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(
-            json.dumps({"schema": 1, "records": self.records}, indent=2),
+            json.dumps({"schema": 2, "records": self.records}, indent=2),
             encoding="utf-8",
         )

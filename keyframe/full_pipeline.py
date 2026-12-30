@@ -3,10 +3,13 @@
 from __future__ import annotations
 
 import inspect
+import json
 import math
+import sys
 import threading
 import time
 from collections.abc import Callable, Iterable, Mapping
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -217,10 +220,14 @@ class FullPipelineRunResult:
 
 
 def resolve_frame_device(preflight: TranscriptPreflight) -> str:
-    """Resolve the frame accelerator without importing Torch in the parent."""
+    """Reuse the speaker MPS probe, or check MPS when only frames need it."""
 
-    if preflight.runtime_platform.supports_mlx_whisper:
-        return "mps"
+    runtime = preflight.runtime_platform
+    if runtime.system == "Darwin" and runtime.machine.lower() == "arm64":
+        available = preflight.torch_mps_available
+        if available is None:
+            available = transcript.mps_is_available()
+        return "mps" if available else "cpu"
     devices = (
         preflight.transcription_device,
         preflight.effective_diarization_device or "",
@@ -518,7 +525,7 @@ def run_supervised_full_pipeline(
     fallback_runner: Callable[..., Any] | None = None,
     clock: Callable[[], float] | None = None,
 ) -> FullPipelineRunResult:
-    """Run transcription, diarization, frames, merge, and publication in order."""
+    """Publish speech independently, then join it to the completed frame set."""
 
     video = Path(video_path)
     output_dir = Path(output_dir)
@@ -583,7 +590,7 @@ def run_supervised_full_pipeline(
                 diarization_phase_demand(diarization_stage.device)
             )
         overlap_frame_decode_at_t0, _reason = effective_gpu_scheduler.can_admit(
-            frame_phase_demand("frames.decode_and_metrics"),
+            frame_phase_demand("frames.decode"),
             active=initial_active_phases,
             resources=initial_schedule.resources,
         )
@@ -640,7 +647,7 @@ def run_supervised_full_pipeline(
         else:
             frame_decode_managed_by_supervisor = False
             handle = CancellableStageHandle(
-                stage="frames.decode_and_metrics",
+                stage="frames.decode",
                 operation=_operation,
                 cleanup=_cleanup_decoded_payload,
             )
@@ -682,7 +689,7 @@ def run_supervised_full_pipeline(
                 frame_decode_handle.cancel()
         except BaseException as cancel_error:
             error.add_note(
-                f"failed to cancel frames.decode_and_metrics {context}: "
+                f"failed to cancel frames.decode {context}: "
                 f"{type(cancel_error).__name__}: {cancel_error}"
             )
         finally:
@@ -926,7 +933,7 @@ def run_supervised_full_pipeline(
                     frame_decode_handle.cancel()
             except BaseException as cancel_error:
                 exc.add_note(
-                    "failed to clean up frames.decode_and_metrics after transcription failure: "
+                    "failed to clean up frames.decode after transcription failure: "
                     f"{type(cancel_error).__name__}: {cancel_error}"
                 )
             finally:
@@ -970,6 +977,14 @@ def run_supervised_full_pipeline(
             print("MLX fallback selected a fresh CPU Whisper worker")
         _print_schedule(execution.fallback_schedule)
 
+    def speech_event(name: str, **fields: Any) -> None:
+        # One flushed parent-side record. Worker progress is intentionally lossy.
+        event = {"run_id": getattr(supervisor, "run_id", None),
+                 "directory": str(output_dir.resolve()), **fields}
+        stream = sys.stdout
+        stream.write(f"\n[speech] {name} {json.dumps(event)}\n")
+        stream.flush()
+
     segments = tuple(execution.completion.records)
     language = str(execution.completion.metadata.get("language") or "unknown")
     effective_backend = str(
@@ -977,7 +992,39 @@ def run_supervised_full_pipeline(
         or preflight.effective_backend
     )
 
+    speech_ready = False
+    publication: tuple[float, float] | None = None
+
+    def publish_speech() -> None:
+        nonlocal segments, speech_ready, publication
+        assert not speech_ready and not diarization_retry_pending
+        assert diarization_stage is None or diarization_settled
+        begin = clock()
+        if diarization_completion is not None and segments:
+            try:
+                labeled = transcript._assign_speakers(segments, diarization_completion.records)
+                if not any(segment.speaker for segment in labeled):
+                    raise RuntimeError("speaker diarization produced no usable speaker overlaps")
+                segments = tuple(labeled)
+            except Exception as exc:
+                supervisor.public.diarization.unlink(missing_ok=True)
+                transcript._print_speaker_detection_failure(exc)
+
+        _write_final_outputs(
+            segments, output_paths, config.fmt,
+            staging_root=_final_output_staging_root(supervisor),
+        )
+        speech_ready = True
+        publication = (begin, clock())
+        speech_event(
+            "ready", files=[path.name for path in output_paths],
+            segments=len(segments), labeled=sum(bool(row.speaker) for row in segments),
+            mixed=sum(row.mixed for row in segments), visuals_ready=False,
+        )
+
     try:
+        if segments and diarization_stage is not None:
+            speech_event("words", file="transcript.raw.json", speakers_pending=True)
         if not segments:
             if diarization_handle is not None:
                 if handle_is_running(diarization_handle):
@@ -1031,6 +1078,9 @@ def run_supervised_full_pipeline(
             start_diarization(frame_schedule, "post-transcription")
             if not diarization_runs_with_frames:
                 settle_diarization()
+
+        if diarization_stage is None or diarization_settled:
+            publish_speech()
     except BaseException as exc:
         cancel_frame_decode_after_error(
             exc,
@@ -1040,7 +1090,8 @@ def run_supervised_full_pipeline(
             exc,
             context="after post-transcription failure",
         )
-        supervisor.public.diarization.unlink(missing_ok=True)
+        if not speech_ready:
+            supervisor.public.diarization.unlink(missing_ok=True)
         _attach_pipeline_evidence(exc, evidence_builder.snapshot())
         raise
 
@@ -1110,8 +1161,9 @@ def run_supervised_full_pipeline(
             interval = evidence_builder.finish(stage_name, ended, outcome)
             timings[stage_name] = interval.duration_seconds
 
-    if frame_decode_runner is None:
-        try:
+    def run_frames() -> None:
+        nonlocal frame_generation
+        if frame_decode_runner is None:
             def _run_unsplit_frames() -> Any:
                 configure_worker_thread_budget(
                     frame_schedule.cpu_threads_for("frames"),
@@ -1124,15 +1176,8 @@ def run_supervised_full_pipeline(
                 _run_unsplit_frames,
                 launch_wave="post-transcription",
             )
-        except BaseException as exc:
-            cancel_diarization_after_error(
-                exc,
-                context="after parent interruption",
-            )
-            supervisor.public.diarization.unlink(missing_ok=True)
-            _attach_pipeline_evidence(exc, evidence_builder.snapshot())
-            raise
-    else:
+            return
+
         decoded_frames: Any = None
         try:
             def _mark_decode_settled() -> None:
@@ -1189,19 +1234,46 @@ def run_supervised_full_pipeline(
                     launch_wave="post-transcription",
                     on_finally=lambda: _cleanup_decoded_payload(decoded_frames),
                 )
-        except BaseException as exc:
+        except BaseException:
             _cleanup_decoded_payload(decoded_frames)
-            cancel_frame_decode_after_error(
-                exc,
-                context="after parent interruption",
-            )
-            cancel_diarization_after_error(
-                exc,
-                context="after parent interruption",
-            )
-            supervisor.public.diarization.unlink(missing_ok=True)
-            _attach_pipeline_evidence(exc, evidence_builder.snapshot())
             raise
+
+    def run_concurrently() -> None:
+        # Only the observer may settle the speaker worker while frames run.
+        # The main thread retains ownership of frame models and all retry decisions.
+        stop = threading.Event()
+
+        def observe_speakers() -> None:
+            while handle_is_running(diarization_handle):
+                if stop.wait(0.05):
+                    return
+            if not stop.is_set():
+                settle_diarization()
+                if not diarization_retry_pending and not stop.is_set():
+                    publish_speech()
+
+        with ThreadPoolExecutor(max_workers=1, thread_name_prefix="keyframe-speech") as pool:
+            try:
+                speech = pool.submit(observe_speakers)
+                run_frames()
+            finally:
+                stop.set()
+            speech.result()
+
+    try:
+        if speech_ready:
+            run_frames()
+        else:
+            run_concurrently()
+    except BaseException as exc:
+        if frame_error is not None:
+            exc.add_note(f"frame extraction also failed: {frame_error}")
+        cancel_frame_decode_after_error(exc, context="after parent interruption")
+        cancel_diarization_after_error(exc, context="after parent interruption")
+        if not speech_ready:
+            supervisor.public.diarization.unlink(missing_ok=True)
+        _attach_pipeline_evidence(exc, evidence_builder.snapshot())
+        raise
 
     if diarization_handle is not None and not diarization_settled:
         settle_diarization()
@@ -1230,38 +1302,29 @@ def run_supervised_full_pipeline(
         print("Fallback timing note: any serialized D wait is included in T.")
     print(f"Full-run critical path: {critical_path}")
 
-    merge_started = clock()
-    if diarization_completion is not None and segments:
+    if not speech_ready:
         try:
-            labeled = transcript._assign_speakers(
-                segments,
-                diarization_completion.records,
-            )
-            if not any(segment.speaker for segment in labeled):
-                raise RuntimeError(
-                    "speaker diarization produced no usable speaker overlaps"
+            publish_speech()
+        except BaseException as exc:
+            if frame_error is not None:
+                exc.add_note(
+                    "frame extraction also failed before transcript output writing: "
+                    f"{type(frame_error).__name__}: {frame_error}"
                 )
-            segments = tuple(labeled)
-        except Exception as exc:
-            supervisor.public.diarization.unlink(missing_ok=True)
-            transcript._print_speaker_detection_failure(exc)
+            _attach_pipeline_evidence(exc, pipeline_evidence)
+            raise
 
-    try:
-        _write_final_outputs(
-            segments,
-            output_paths,
-            config.fmt,
-            staging_root=_final_output_staging_root(supervisor),
-        )
-    except BaseException as exc:
-        if frame_error is not None:
-            exc.add_note(
-                "frame extraction also failed before transcript output writing: "
-                f"{type(frame_error).__name__}: {frame_error}"
-            )
-        _attach_pipeline_evidence(exc, pipeline_evidence)
-        raise
-    timings["merge"] = clock() - merge_started
+    # The stage expression charges M only for publication outside frame work.
+    # Keep the actual cost when publishing while initial decode or OCR ran.
+    assert publication is not None
+    begin, end = publication
+    overlap = sum(
+        max(0.0, min(iv.ended_at, end) - max(iv.started_at, begin))
+        for iv in pipeline_evidence.intervals if iv.stage.startswith("frames")
+    )
+    timings["merge"] = max(0.0, end - begin - overlap)
+    if overlap:
+        timings["speech_publication"] = end - begin
     if frame_error is not None:
         _print_transcript_result(segments, language, timings)
         raise _partial_frame_error(
@@ -1276,7 +1339,7 @@ def run_supervised_full_pipeline(
 
     enrichment_started = clock()
     try:
-        frame_generation.enrich_manifest(segments)
+        frame_generation.add_speech(segments)
         public_frames = frame_generation.promote()
     except Exception as exc:
         timings["manifest"] = clock() - enrichment_started

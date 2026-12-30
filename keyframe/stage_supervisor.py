@@ -1108,7 +1108,7 @@ class StageSupervisor:
         operation: Callable[[threading.Event], Any],
         *,
         cleanup: Callable[[Any | None], None] | None = None,
-        stage: str = "frames.decode_and_metrics",
+        stage: str = "frames.decode",
         clock: Callable[[], float] = time.monotonic,
     ) -> CancellableStageHandle:
         self._require_entered()

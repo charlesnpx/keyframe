@@ -63,9 +63,9 @@ def test_writers_include_speaker_labels_and_omit_absent_speaker(tmp_path):
     transcript.write_json(segments, js)
 
     assert txt.read_text(encoding="utf-8") == (
-        "[00:00:00.000 --> 00:00:01.250]  SPEAKER_00  hello there\n"
-        "[00:00:01.250 --> 00:00:02.500]  plain segment\n"
-        "[00:00:02.500 --> 00:00:03.500]  null-ish segment\n"
+        "[00:00:00.0 --> 00:00:01.3]  SPEAKER_00  hello there\n"
+        "[00:00:01.3 --> 00:00:02.5]  plain segment\n"
+        "[00:00:02.5 --> 00:00:03.5]  null-ish segment\n"
     )
     assert "SPEAKER_00: hello there" in srt.read_text(encoding="utf-8")
     assert "SPEAKER_00: hello there" in vtt.read_text(encoding="utf-8")
@@ -1114,7 +1114,7 @@ def test_assign_speakers_uses_largest_summed_overlap():
     ]
 
     assert transcript._assign_speakers(segments, diarization) == (
-        transcript.TranscriptSegment(0, 10, "hello", "SPEAKER_00"),
+        transcript.TranscriptSegment(0, 10, "hello", "SPEAKER_00", mixed=True),
     )
 
 
@@ -1126,7 +1126,7 @@ def test_assign_speakers_reads_all_tuple_diarization_rows():
     )
 
     assert transcript._assign_speakers(segments, diarization) == (
-        transcript.TranscriptSegment(0, 10, "hello", "SPEAKER_01"),
+        transcript.TranscriptSegment(0, 10, "hello", "SPEAKER_01", mixed=True),
     )
 
 
@@ -1148,8 +1148,8 @@ def test_assign_speakers_ties_by_earliest_clipped_overlap_start_then_label():
         ],
     )
 
-    assert earliest == (transcript.TranscriptSegment(0, 10, "hello", "SPEAKER_A"),)
-    assert lexical == (transcript.TranscriptSegment(0, 10, "hello", "SPEAKER_A"),)
+    assert earliest == (transcript.TranscriptSegment(0, 10, "hello", "SPEAKER_A", mixed=True),)
+    assert lexical == (transcript.TranscriptSegment(0, 10, "hello", "SPEAKER_A", mixed=True),)
 
 
 def test_assign_speakers_ignores_invalid_rows_and_strips_labels():
@@ -1253,10 +1253,10 @@ def test_companion_json_uses_same_speaker_semantics(tmp_path, monkeypatch):
     ]
 
 
-def test_transcript_window_remains_text_only_with_speaker_labels():
-    from keyframe.manifest import transcript_window
+def test_timeline_preserves_speaker_labels_without_copying_speech(tmp_path):
+    from keyframe.timeline import write_indexes
 
-    assert transcript_window(
-        [{"start": 0.0, "end": 2.0, "text": "hello", "speaker": "SPEAKER_00"}],
-        1.0,
-    ) == "hello"
+    index = write_indexes(tmp_path, tmp_path / "demo.mp4", 4, [],
+                          [{"start": 0.0, "end": 2.0, "text": "hello", "speaker": "SPEAKER_00"}])
+    assert "SPEAKER_00  hello" in index.read_text()
+    assert index.read_text().count("hello") == 1

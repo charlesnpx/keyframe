@@ -15,13 +15,8 @@ from keyframe.artifacts import sampling_checkpoint_path
 from keyframe.frame_generation import FrameGenerationSession, StagedFrameGeneration
 from keyframe.media_preflight import VideoTimingMetadata
 from keyframe.pipeline.config import KeyframeExtractionConfig
-from keyframe.pipeline.contracts import (
-    FeatureOutput,
-    FrameStore,
-    SampleTable,
-    SamplingOutput,
-)
-from keyframe.pipeline.orchestrator import StreamingAnalysisStage, extract_keyframes
+from keyframe.pipeline.contracts import FeatureOutput, SampleTable
+from keyframe.pipeline.orchestrator import DecodePhase, extract_keyframes
 from keyframe.pipeline.sampling_checkpoint import (
     SAMPLING_CHECKPOINT_SCHEMA_VERSION,
     SamplingCheckpointError,
@@ -30,8 +25,8 @@ from keyframe.pipeline.sampling_checkpoint import (
     load_sampling_checkpoint,
     write_sampling_checkpoint,
 )
-from keyframe.pipeline.streaming import decode_video_metrics, embed_clip_crops
-from keyframe.visual import FrameMetricTable
+from keyframe.pipeline.screens import Crop, Screen
+from keyframe.pipeline.streaming import decode_video, embed_clip_crops
 
 
 def _make_video(path: Path, *, frames: int = 16, fps: float = 8.0) -> Path:
@@ -91,71 +86,28 @@ def _deterministic_clip_embed(images) -> np.ndarray:
     return np.vstack(rows).astype(np.float32)
 
 
-def _make_synthetic_pass1_outputs() -> tuple[SamplingOutput, FeatureOutput]:
-    sampling = SamplingOutput(
-        frame_store=FrameStore(frames=[]),
-        samples=SampleTable(timestamps=[0.0, 0.5, 1.0, 1.5], frame_indices=[0, 4, 8, 12]),
+def _make_synthetic_pass1_outputs() -> tuple[SampleTable, FeatureOutput]:
+    samples = SampleTable([0.0, 0.5, 1.0, 1.5], [0, 4, 8, 12], [(64, 48)] * 4, [11, 12, 13, 14], 0.0)
+    crops = (
+        Crop((10, 8, 20, 16), b"before", b"after!!", (2, 4)),
+        Crop((30, 8, 40, 16), b"old", b"new", (22, 4)),
     )
+    screens = [Screen(0, 1, 0.0, 1.0, 1), Screen(2, 3, 1.0, 2.0, 3, 0, crops)]
     features = FeatureOutput(
-        dhashes=[1, 2, 3, 4],
-        clip_embeddings=np.eye(4, dtype=np.float32),
-        frame_metrics=None,
-        source_sharpness=[],
-        pixel_digests=[],
-        frame_sizes=[],
-        sampling_timing={"source": "decoder_presentation_time"},
-        detected_scenes=None,
+        screens, [(1, 1)], np.eye(4, dtype=np.float32), {"source": "decoder_presentation_time"},
     )
-    return sampling, features
+    return samples, features
 
 
 def _make_pass1_outputs(
-    video: Path,
-    cfg: KeyframeExtractionConfig,
-) -> tuple[SamplingOutput, FeatureOutput]:
-    decoded = decode_video_metrics(
-        video,
-        cfg.sample_interval,
-        video_timing=cfg.video_timing,
-        scene_detect_max_fps=cfg.scene_detect_max_fps,
-        scene_threshold=cfg.scene_threshold,
+    video: Path, cfg: KeyframeExtractionConfig,
+) -> tuple[SampleTable, FeatureOutput]:
+    decoded = decode_video(video, cfg.sample_interval, video_timing=cfg.video_timing)
+    embeddings = embed_clip_crops(decoded, embed_images=_deterministic_clip_embed)
+    return (
+        decoded.samples,
+        FeatureOutput(decoded.screens, decoded.brief, embeddings, decoded.sampling_timing),
     )
-    streamed = embed_clip_crops(decoded, embed_images=_deterministic_clip_embed)
-    sampling = SamplingOutput(
-        frame_store=FrameStore(frames=[]),
-        samples=SampleTable(
-            timestamps=list(streamed.timestamps),
-            frame_indices=list(streamed.frame_indices),
-        ),
-    )
-    features = FeatureOutput(
-        dhashes=list(streamed.dhashes),
-        clip_embeddings=streamed.clip_embeddings,
-        frame_metrics=streamed.frame_metrics,
-        source_sharpness=list(streamed.source_sharpness),
-        pixel_digests=list(streamed.pixel_digests),
-        frame_sizes=list(streamed.frame_sizes),
-        sampling_timing=dict(streamed.sampling_timing),
-        detected_scenes=(
-            list(streamed.detected_scenes)
-            if streamed.detected_scenes is not None
-            else None
-        ),
-    )
-    return sampling, features
-
-
-def _assert_frame_metrics_equal(left: FrameMetricTable | None, right: FrameMetricTable | None) -> None:
-    if left is None or right is None:
-        assert left is right
-        return
-    for field_name in FrameMetricTable.__dataclass_fields__:
-        a = getattr(left, field_name)
-        b = getattr(right, field_name)
-        assert isinstance(a, np.ndarray) and isinstance(b, np.ndarray), field_name
-        assert a.dtype == b.dtype, f"{field_name} dtype mismatch: {a.dtype} != {b.dtype}"
-        assert a.shape == b.shape, f"{field_name} shape mismatch: {a.shape} != {b.shape}"
-        assert np.array_equal(a, b), f"{field_name} values mismatch"
 
 
 def _rewrite_zip_member(src_path: Path, dst_path: Path, member: str, replacement: bytes) -> Path:
@@ -172,19 +124,16 @@ def test_sampling_checkpoint_atomic_write_and_exact_roundtrip(tmp_path):
         sample_interval=0.25,
         pass1_clusters=3,
         video_timing=_sample_video_timing(),
-        scene_detect_max_fps=12.0,
-        scene_threshold=25.0,
     )
-    sampling, features = _make_pass1_outputs(video, cfg)
-    # Force an unsigned 64-bit dhash with the top bit set to ensure no int64 overflow.
-    features.dhashes[0] = (1 << 63) | 0x123456789ABCDEF
+    samples, features = _make_pass1_outputs(video, cfg)
+    features.screens += _make_synthetic_pass1_outputs()[1].screens
 
     checkpoint = sampling_checkpoint_path(tmp_path / "out")
     written = write_sampling_checkpoint(
         checkpoint,
         video_path=video,
         config=cfg,
-        sampling=sampling,
+        samples=samples,
         features=features,
     )
     assert written == checkpoint
@@ -192,41 +141,26 @@ def test_sampling_checkpoint_atomic_write_and_exact_roundtrip(tmp_path):
     assert list(checkpoint.parent.glob(f"{checkpoint.name}.tmp-*")) == []
     assert has_matching_sampling_checkpoint(checkpoint, video_path=video, config=cfg)
 
-    loaded_sampling, loaded_features = load_sampling_checkpoint(
-        checkpoint,
-        video_path=video,
-        config=cfg,
-    )
-    assert loaded_sampling.frame_store.frames == []
-    assert loaded_sampling.samples.timestamps == sampling.samples.timestamps
-    assert loaded_sampling.samples.frame_indices == sampling.samples.frame_indices
-    assert loaded_features.dhashes == features.dhashes
-    assert all(type(value) is int for value in loaded_features.dhashes)
-    assert loaded_features.clip_embeddings.dtype == features.clip_embeddings.dtype
-    assert loaded_features.clip_embeddings.shape == features.clip_embeddings.shape
-    assert np.array_equal(loaded_features.clip_embeddings, features.clip_embeddings)
-    _assert_frame_metrics_equal(loaded_features.frame_metrics, features.frame_metrics)
-    assert loaded_features.source_sharpness == features.source_sharpness
-    assert loaded_features.pixel_digests == features.pixel_digests
-    assert loaded_features.frame_sizes == features.frame_sizes
-    assert all(isinstance(item, tuple) for item in loaded_features.frame_sizes)
+    loaded_samples, loaded_features = load_sampling_checkpoint(checkpoint, video_path=video, config=cfg)
+    assert loaded_samples == samples
+    assert loaded_features.screens == features.screens
+    assert loaded_features.brief == features.brief
     assert loaded_features.sampling_timing == features.sampling_timing
-    assert loaded_features.detected_scenes == features.detected_scenes
-    if loaded_features.detected_scenes is not None:
-        assert all(isinstance(scene, tuple) for scene in loaded_features.detected_scenes)
+    assert loaded_features.clip_embeddings.dtype == features.clip_embeddings.dtype
+    assert np.array_equal(loaded_features.clip_embeddings, features.clip_embeddings)
 
 
 def test_sampling_checkpoint_invalidates_on_video_changes(tmp_path):
     video = tmp_path / "recording.mp4"
     video.write_bytes(b"0123456789abcdef" * 16)
     cfg = KeyframeExtractionConfig(sample_interval=0.25)
-    sampling, features = _make_synthetic_pass1_outputs()
+    samples, features = _make_synthetic_pass1_outputs()
     checkpoint = sampling_checkpoint_path(tmp_path / "out")
     write_sampling_checkpoint(
         checkpoint,
         video_path=video,
         config=cfg,
-        sampling=sampling,
+        samples=samples,
         features=features,
     )
 
@@ -268,44 +202,35 @@ def test_sampling_checkpoint_invalidates_on_pass1_settings_only(tmp_path):
         pass1_clusters=4,
         ocr_device="cpu",
         video_timing=_sample_video_timing(2.0),
-        scene_detect_max_fps=15.0,
-        scene_threshold=27.0,
     )
-    sampling, features = _make_synthetic_pass1_outputs()
+    samples, features = _make_synthetic_pass1_outputs()
     checkpoint = sampling_checkpoint_path(tmp_path / "out")
     write_sampling_checkpoint(
         checkpoint,
         video_path=video,
         config=base_cfg,
-        sampling=sampling,
+        samples=samples,
         features=features,
     )
 
-    # Changing Pass 2 settings (ocr_device, pass1_clusters, max_output_frames) still matches.
+    # Changing Pass 2 settings (ocr_device, pass1_clusters, max_images) still matches.
     pass2_changed = replace(
         base_cfg,
         pass1_clusters=10,
         ocr_device="gpu:0",
-        max_output_frames=8,
+        max_images=8,
         verbose_trace=True,
     )
     assert has_matching_sampling_checkpoint(checkpoint, video_path=video, config=pass2_changed)
-    loaded_sampling, loaded_features = load_sampling_checkpoint(
-        checkpoint,
-        video_path=video,
-        config=pass2_changed,
+    loaded_samples, loaded_features = load_sampling_checkpoint(
+        checkpoint, video_path=video, config=pass2_changed,
     )
-    assert loaded_sampling.samples.sample_count == sampling.samples.sample_count
-    assert loaded_features.frame_metrics is None
-    assert loaded_features.detected_scenes is None
-    assert loaded_features.frame_sizes == []
-    assert np.array_equal(loaded_features.clip_embeddings, features.clip_embeddings)
+    assert loaded_samples == samples
+    assert loaded_features.screens == features.screens
 
     # Changing any Pass 1 setting invalidates.
     variants = [
         ("sample_interval", replace(base_cfg, sample_interval=0.5)),
-        ("scene_threshold", replace(base_cfg, scene_threshold=32.0)),
-        ("scene_detect_max_fps", replace(base_cfg, scene_detect_max_fps=10.0)),
         ("video_timing", replace(base_cfg, video_timing=_sample_video_timing(3.0))),
         ("video_timing", replace(base_cfg, video_timing=None)),
     ]
@@ -319,13 +244,13 @@ def test_corrupt_and_schema_invalid_checkpoints_are_safely_ignored(tmp_path):
     video = tmp_path / "recording.mp4"
     video.write_bytes(b"fake-video-bytes-corrupt")
     cfg = KeyframeExtractionConfig(sample_interval=0.25)
-    sampling, features = _make_synthetic_pass1_outputs()
+    samples, features = _make_synthetic_pass1_outputs()
     checkpoint = sampling_checkpoint_path(tmp_path / "out")
     write_sampling_checkpoint(
         checkpoint,
         video_path=video,
         config=cfg,
-        sampling=sampling,
+        samples=samples,
         features=features,
     )
 
@@ -352,6 +277,11 @@ def test_corrupt_and_schema_invalid_checkpoints_are_safely_ignored(tmp_path):
     with pytest.raises(SamplingCheckpointError, match="clip_embeddings.npy"):
         load_sampling_checkpoint(bad_npy_path, video_path=video, config=cfg)
 
+    # 3. Crop images that are shorter than their index says.
+    bad_crops_path = _rewrite_zip_member(checkpoint, tmp_path / "out" / "bad_crops.npz", "crops.bin", b"short")
+    with pytest.raises(SamplingCheckpointError, match="crop data"):
+        load_sampling_checkpoint(bad_crops_path, video_path=video, config=cfg)
+
 
 def _install_deterministic_frame_stubs(
     monkeypatch,
@@ -370,12 +300,6 @@ def _install_deterministic_frame_stubs(
             return None
 
         def release_clip(self):
-            pass
-
-        def get_florence(self):
-            return None
-
-        def release_florence(self):
             pass
 
         def get_ocr_engine(self):
@@ -399,30 +323,19 @@ def _install_deterministic_frame_stubs(
         def cleanup(self):
             pass
 
-    def fake_ocr_candidates(candidates, frames, preloaded_engine=None):
-        del frames, preloaded_engine
+    def fake_ocr_candidates(candidates, frames, engine):
+        del frames, engine
         state["ocr_calls"] += 1
         if fail_ocr_on_first_call and state["ocr_calls"] == 1:
             raise RuntimeError("simulated PaddleOCR failure after Pass 1")
-        texts = [f"Slide {cand.sample_idx} title content" for cand in candidates]
-        updated = tuple(
-            cand.with_evidence(ocr_text=text)
-            for cand, text in zip(candidates, texts)
+        return (
+            tuple(replace(item, ocr_lines=(f"Slide {item.sample_idx} title content",)) for item in candidates),
+            {item.sample_idx: (0.99,) for item in candidates},
         )
-        return texts, updated
 
-    def fake_caption_candidates(candidates, frames, device="cpu", preloaded=None):
-        del frames, device, preloaded
-        captions = [f"A presentation slide {cand.sample_idx}" for cand in candidates]
-        updated = tuple(
-            cand.with_evidence(caption=caption)
-            for cand, caption in zip(candidates, captions)
-        )
-        return captions, updated
-
+    monkeypatch.setattr(frames_mod, "read_text", lambda _image, _engine: [])
     monkeypatch.setattr(frames_mod, "CLIPEncoder", _StubCLIPEncoder)
     monkeypatch.setattr(frames_mod, "ocr_candidates", fake_ocr_candidates)
-    monkeypatch.setattr(frames_mod, "caption_candidates", fake_caption_candidates)
     return _StubPreloader, state
 
 
@@ -451,14 +364,14 @@ def test_extract_keyframes_staged_failure_preserves_checkpoint_and_skips_pass1_o
         fail_ocr_on_first_call=True,
     )
     pass1_runs = 0
-    real_streaming_run = StreamingAnalysisStage.run
+    real_decode_run = DecodePhase.run
 
-    def counted_streaming_run(self, video_path, ctx):
+    def counted_decode_run(self, video_path, ctx):
         nonlocal pass1_runs
         pass1_runs += 1
-        return real_streaming_run(self, video_path, ctx)
+        return real_decode_run(self, video_path, ctx)
 
-    monkeypatch.setattr(StreamingAnalysisStage, "run", counted_streaming_run)
+    monkeypatch.setattr(DecodePhase, "run", counted_decode_run)
 
     # First staged run ignores corrupt checkpoint, runs Pass 1, writes durable checkpoint, then fails in OCR.
     with pytest.raises(RuntimeError, match="simulated PaddleOCR failure"):
@@ -496,8 +409,8 @@ def test_extract_keyframes_staged_failure_preserves_checkpoint_and_skips_pass1_o
     assert "Resuming Pass 1 from sampling checkpoint" in retry_stdout
     assert pass1_runs == 1
     assert promoted.final_frame_count >= 1
-    assert (durable_out / "frames" / "manifest.json").is_file()
-    assert (durable_out / "frames" / "captions.json").is_file()
+    assert (durable_out / "frames" / "diagnostics/manifest.json").is_file()
+    assert (durable_out / "timeline.txt").is_file()
     assert checkpoint.is_file()
 
     # Compare resumed output against a completely fresh extraction without a checkpoint.
@@ -517,8 +430,8 @@ def test_extract_keyframes_staged_failure_preserves_checkpoint_and_skips_pass1_o
         )
         fresh_promoted = StagedFrameGeneration.from_extraction(session, fresh_staged).promote()
 
-    resumed_manifest = json.loads((durable_out / "frames" / "manifest.json").read_text(encoding="utf-8"))
-    fresh_manifest = json.loads((fresh_out / "frames" / "manifest.json").read_text(encoding="utf-8"))
+    resumed_manifest = json.loads((durable_out / "frames" / "diagnostics/manifest.json").read_text(encoding="utf-8"))
+    fresh_manifest = json.loads((fresh_out / "frames" / "diagnostics/manifest.json").read_text(encoding="utf-8"))
     assert [row["filename"] for row in resumed_manifest["frames"]] == [
         row["filename"] for row in fresh_manifest["frames"]
     ]
@@ -542,16 +455,15 @@ def test_cli_full_pipeline_skips_redundant_cpu_decode_when_checkpoint_exists(
     args = SimpleNamespace(
         sample_interval=0.25,
         pass1_clusters=4,
-        similarity_threshold=0.85,
         stage_concurrency="auto",
     )
     cfg = cli._frame_config(args, device="cpu")
-    sampling, features = _make_synthetic_pass1_outputs()
+    samples, features = _make_synthetic_pass1_outputs()
     write_sampling_checkpoint(
         sampling_checkpoint_path(out_dir),
         video_path=video,
         config=cfg,
-        sampling=sampling,
+        samples=samples,
         features=features,
     )
 

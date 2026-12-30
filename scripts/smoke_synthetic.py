@@ -12,10 +12,8 @@ import tempfile
 from pathlib import Path
 from typing import Any
 
-import numpy as np
-
 from keyframe.media_preflight import MediaPreflightError, probe_media, resolve_extraction_mode
-from keyframe.pipeline.streaming import stream_video_features
+from keyframe.pipeline.streaming import decode_video
 
 
 class SmokeError(RuntimeError):
@@ -57,10 +55,6 @@ def _write_synthetic_video(path: Path) -> None:
     )
 
 
-def _zero_embeddings(images: Any) -> np.ndarray:
-    return np.zeros((len(images), 4), dtype=np.float32)
-
-
 def run_smoke(work_dir: Path, *, sample_interval: float = 1.0) -> dict[str, Any]:
     work_dir.mkdir(parents=True, exist_ok=True)
     video = work_dir / "keyframe_synthetic_smoke.mp4"
@@ -72,12 +66,8 @@ def run_smoke(work_dir: Path, *, sample_interval: float = 1.0) -> dict[str, Any]
     except MediaPreflightError as exc:
         raise SmokeError(str(exc)) from exc
 
-    features = stream_video_features(
-        video,
-        sample_interval,
-        embed_images=_zero_embeddings,
-        video_timing=probe.selected_video_timing,
-    )
+    features = decode_video(video, sample_interval, video_timing=probe.selected_video_timing)
+    features.cleanup()
     if len(features.timestamps) < 2:
         raise SmokeError(f"expected at least two sampled frames, got {len(features.timestamps)}")
     if any(

@@ -3,13 +3,12 @@
 from __future__ import annotations
 
 import importlib.metadata
-import io
 import os
 import stat
 import tempfile
 import time
 from collections.abc import Callable, Iterable, Mapping
-from contextlib import nullcontext, redirect_stdout
+from contextlib import nullcontext
 from dataclasses import dataclass
 from pathlib import Path
 from types import MappingProxyType
@@ -67,6 +66,7 @@ class TranscriptPreflight:
     effective_diarization_device: str | None
     missing_hf_token: bool
     torch_cuda_available: bool | None = None
+    torch_mps_available: bool | None = None
 
     @property
     def diarization_enabled(self) -> bool:
@@ -210,6 +210,7 @@ def preflight_transcript_run(
         effective_diarization_device=effective_diarization_device,
         missing_hf_token=missing_hf_token,
         torch_cuda_available=torch_cuda_available,
+        torch_mps_available=mps_available,
     )
 
 
@@ -305,8 +306,7 @@ def _write_final_outputs(
         ):
             staged_path = publication_root / f"staged-{index}-{public_path.name}"
             backup_path = publication_root / f"backup-{index}-{public_path.name}"
-            with redirect_stdout(io.StringIO()):
-                writer(segments, staged_path)
+            writer(segments, staged_path)
             if staged_path.is_symlink() or not staged_path.is_file():
                 raise TranscriptOutputError(
                     f"final transcript writer did not stage a regular file: {staged_path}"
@@ -396,6 +396,26 @@ def _final_output_staging_root(supervisor: Any) -> Path | None:
     return Path(root) if root is not None else None
 
 
+def _speech_index(folder: Path, video: Path, segments) -> None:
+    import math
+    import subprocess
+
+    from keyframe.timeline import write_indexes
+
+    duration = max((seg.end for seg in segments), default=0.0)
+    try:
+        measured = float(subprocess.check_output(
+            ["ffprobe", "-v", "error", "-show_entries", "format=duration",
+             "-of", "csv=p=0", str(video.resolve())],
+            stderr=subprocess.DEVNULL, timeout=10, text=True,
+        ))
+        if math.isfinite(measured) and measured > 0:
+            duration = measured
+    except (OSError, ValueError, subprocess.SubprocessError):
+        pass
+    write_indexes(folder, video, duration, [], segments)
+
+
 def _print_transcript_result(
     segments: tuple[transcript.TranscriptSegment, ...],
     language: str,
@@ -411,7 +431,7 @@ def _print_transcript_result(
     print(f"Stage timings: {rendered_timings}")
     print("\n--- Preview (first 10 segments) ---")
     for segment in segments[:10]:
-        speaker_prefix = f"{segment.speaker} " if segment.speaker else ""
+        speaker_prefix = f"{segment.speaker_display} " if segment.speaker_display else ""
         print(
             f"  [{transcript.format_time(segment.start)}] "
             f"{speaker_prefix}{segment.text}"
@@ -553,6 +573,7 @@ def run_supervised_transcript(
                 config.fmt,
                 staging_root=_final_output_staging_root(active_supervisor),
             )
+            _speech_index(output_dir, video, segments)
             _print_transcript_result(segments, language, timings)
             return TranscriptRunResult(
                 segments=segments,
@@ -651,6 +672,7 @@ def run_supervised_transcript(
             config.fmt,
             staging_root=_final_output_staging_root(active_supervisor),
         )
+        _speech_index(output_dir, video, segments)
         _print_transcript_result(segments, language, timings)
         return TranscriptRunResult(
             segments=segments,

@@ -72,10 +72,15 @@ access; network resolution is attempted only for a genuine cache miss. Reliable
 worker metadata records the resolution source and duration.
 
 `transcript.raw.json` is atomically published immediately after transcription,
-before pyannote speaker assignment. A successful diarization pass separately
-publishes `diarization.json`; final TXT, SRT, VTT, and JSON output behavior is
-unchanged. A completed raw checkpoint survives failure in a later independent
-stage. Only the two exact known pyannote UserWarnings (unavailable TorchCodec
+before speaker assignment. Each segment includes a list of words with their
+original spelling and full-precision start and end times. Unavailable timings
+use a pair of nulls. A successful diarization pass publishes `diarization.json`.
+Keyframe assigns timed words to speakers by overlap and splits each segment at
+speaker changes. It smooths isolated short flips inside continuous speech.
+Long overlaps and incomplete alignment across turns are marked `[mixed]`
+(`mixed: true` in JSON). Word lists stay in the raw checkpoint. If diarization
+fails or is disabled the transcript remains unlabeled. The raw checkpoint
+survives a later stage failure. Only the two exact known pyannote UserWarnings (unavailable TorchCodec
 decoding and a too-short pooling window) are condensed. All near misses remain
 visible, and every diarization row must pass strict checkpoint validation.
 
@@ -190,10 +195,10 @@ thresholds below) is pending.
   - `WhisperModel(model_name, device="cuda", compute_type="float16")`
     (explicitly `float16`, never `int8`, to avoid degrading proper nouns and
     technical terms).
-  - `BatchedInferencePipeline(model).transcribe(audio, batch_size=16, beam_size=5, vad_filter=False, clip_timestamps=clips, chunk_length=15, without_timestamps=True, word_timestamps=False)` where `clips` is built once from Silero VAD (`min_silence_duration_ms=300`, merging adjacent intervals only across silence gaps `<= 1.0s` within `15s` so long silences and speaker turns are not fused), with CUDA OOM backoff `16 -> 8 -> 4 -> unbatched` and unbatched fallback `model.transcribe(audio, beam_size=5, vad_filter=False, word_timestamps=False, condition_on_previous_text=True)` if `BatchedInferencePipeline` is unavailable or all batched sizes hit CUDA OOM.
+  - `BatchedInferencePipeline(model).transcribe(audio, batch_size=16, beam_size=5, vad_filter=False, clip_timestamps=clips, chunk_length=15, without_timestamps=True, word_timestamps=True)` where `clips` is built once from Silero VAD (`min_silence_duration_ms=300`, merging adjacent intervals only across silence gaps `<= 1.0s` within `15s` so long silences and speaker turns are not fused), with CUDA OOM backoff `16 -> 8 -> 4 -> unbatched` and unbatched fallback `model.transcribe(audio, beam_size=5, vad_filter=False, word_timestamps=True, condition_on_previous_text=True)` if `BatchedInferencePipeline` is unavailable or all batched sizes hit CUDA OOM.
 - Checkpoint parity: yielded segments pass through
   `_normalize_inference_segments(..., backend="faster-whisper")` and emit the
-  exact `transcript.raw.json` schema (`start`, `end`, `text`) with the same
+  exact `transcript.raw.json` schema (`start`, `end`, `text`, `words`) with the same
   timestamp monotonicity and catastrophic repetition checks as MLX and OpenAI
   Whisper.
 - Automatic fallback: eligible `faster-whisper` import, model acquisition,

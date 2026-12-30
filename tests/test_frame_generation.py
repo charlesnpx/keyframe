@@ -17,68 +17,40 @@ from keyframe.frame_generation import (
     validate_frame_generation,
 )
 from keyframe.pipeline.config import KeyframeExtractionResult
-from keyframe.pipeline.contracts import CandidateRecord
+from keyframe.pipeline.contracts import Candidate, Occurrence
 
 
 def _candidate(frame_idx, timestamp, text="frame"):
-    return CandidateRecord(
-        sample_idx=frame_idx,
-        frame_idx=frame_idx,
-        timestamp=timestamp,
-    ).with_evidence(caption=text, ocr_tokens=(text,))
+    return Candidate(
+        frame_idx, frame_idx, timestamp, "screen", (Occurrence(timestamp, timestamp + 1, timestamp, frame_idx, "same_screen"),),
+    )
 
 
-def _filename(candidate):
-    return f"frame_{candidate.frame_idx:06d}_{candidate.timestamp:.2f}s.png"
+def _filename(candidate, index=1):
+    from keyframe.timeline import frame_name
+    return frame_name(index, candidate.timestamp)
 
 
 def _write_result(output_dir, candidates):
+    from keyframe.manifest import write_manifest
+    from keyframe.timeline import write_indexes
     output_dir = Path(output_dir)
     output_dir.mkdir(parents=True, exist_ok=True)
     candidates = tuple(candidates)
-    names = [_filename(candidate) for candidate in candidates]
+    names = [_filename(c, i) for i, c in enumerate(candidates, 1)]
     for index, name in enumerate(names):
-        Image.new("RGB", (6, 6), (index * 40, 10, 20)).save(output_dir / name)
-    (output_dir / "captions.json").write_text(
-        json.dumps(
-            [
-                {
-                    "file": name,
-                    "timestamp": candidate.timestamp,
-                    "caption": candidate.evidence.caption,
-                }
-                for name, candidate in zip(names, candidates)
-            ]
-        ),
-        encoding="utf-8",
-    )
-    (output_dir / "manifest.json").write_text(
-        json.dumps(
-            {
-                "schema_version": 1,
-                "frames": [
-                    {
-                        "filename": name,
-                        "timestamp": candidate.timestamp,
-                        "caption": candidate.evidence.caption,
-                        "transcript_window": "",
-                    }
-                    for name, candidate in zip(names, candidates)
-                ],
-                "metadata": {"generation": "test"},
-            }
-        ),
-        encoding="utf-8",
-    )
+        Image.new("RGB", (6, 6), (index * 40, 10, 20)).save(output_dir / name, lossless=True)
+    metadata = {"generation": "test", "source": "media.mp4", "duration": 40.0, "unsaved": []}
+    manifest = write_manifest(candidates, output_dir, metadata)
+    write_indexes(output_dir, Path("media.mp4"), 40.0, json.loads(manifest.read_text())["frames"])
     return KeyframeExtractionResult(
         final=candidates,
         output_dir=output_dir,
-        caption_log_path=output_dir / "captions.json",
-        manifest_path=output_dir / "manifest.json",
-        manifest_metadata={"generation": "test"},
+        timeline_path=output_dir / "timeline.txt",
+        manifest_path=manifest,
+        manifest_metadata=metadata,
         sampled_frame_count=max(4, len(candidates)),
-        pre_rescue_candidate_count=len(candidates),
-        post_rescue_candidate_count=len(candidates),
+        candidate_count=len(candidates),
         final_frame_count=len(candidates),
     )
 
@@ -161,19 +133,19 @@ def test_rerun_with_fewer_frames_replaces_the_complete_generation(tmp_path):
         public_result = _stage(session, first).promote()
 
     assert public_result.output_dir == output / "frames"
-    assert sorted(path.name for path in (output / "frames").glob("*.png")) == [
-        _filename(candidate) for candidate in first
+    assert sorted(path.name for path in (output / "frames").glob("*.webp")) == [
+        _filename(c, i) for i, c in enumerate(first, 1)
     ]
 
     with FrameGenerationSession(output, run_id="second") as session:
         _stage(session, second).promote()
 
-    assert sorted(path.name for path in (output / "frames").glob("*.png")) == [
+    assert sorted(path.name for path in (output / "frames").glob("*.webp")) == [
         _filename(second[0])
     ]
-    captions = json.loads((output / "frames" / "captions.json").read_text())
-    manifest = json.loads((output / "frames" / "manifest.json").read_text())
-    assert [row["file"] for row in captions] == [_filename(second[0])]
+    assert (output / "ocr.txt").read_text().split()[0] == "F001"
+    assert _filename(second[0]) in (output / "timeline.txt").read_text()
+    manifest = json.loads((output / "frames" / "diagnostics/manifest.json").read_text())
     assert [row["filename"] for row in manifest["frames"]] == [
         _filename(second[0])
     ]
@@ -262,26 +234,21 @@ def test_deferred_enrichment_keeps_public_generation_unchanged_until_promote(
 
     with FrameGenerationSession(output, run_id="new") as session:
         generation = _stage(session, new)
-        generation.enrich_manifest(
+        generation.add_speech(
             [{"start": 1.5, "end": 2.5, "text": "current transcript"}]
         )
 
         assert _tree_snapshot(output / "frames") == previous
-        staged_manifest = json.loads(generation.result.manifest_path.read_text())
-        assert staged_manifest["frames"][0]["transcript_window"] == (
-            "current transcript"
-        )
+        assert "current transcript" in generation.result.timeline_path.read_text()
+        assert "current transcript" not in (output / "timeline.txt").read_text()
         generation.promote()
 
     assert not (output / "frames" / _filename(old[0])).exists()
     assert (output / "frames" / _filename(new[0])).exists()
-    public_manifest = json.loads((output / "frames" / "manifest.json").read_text())
-    assert public_manifest["frames"][0]["transcript_window"] == (
-        "current transcript"
-    )
+    assert "current transcript" in (output / "timeline.txt").read_text()
 
 
-@pytest.mark.parametrize("failure_step", ["second_png", "captions", "manifest"])
+@pytest.mark.parametrize("failure_step", ["second_webp", "ocr", "manifest"])
 def test_cli_frame_write_failure_discards_stage_and_preserves_public_generation(
     tmp_path,
     monkeypatch,
@@ -298,12 +265,12 @@ def test_cli_frame_write_failure_discards_stage_and_preserves_public_generation(
         assert session.staging is not None
         staged = session.staging.frames
         staged.mkdir()
-        Image.new("RGB", (4, 4), "white").save(staged / "frame_000010_1.00s.png")
-        if failure_step == "second_png":
-            raise OSError("injected second PNG failure")
-        (staged / "captions.json").write_text("[]", encoding="utf-8")
-        if failure_step == "captions":
-            raise OSError("injected captions failure")
+        Image.new("RGB", (4, 4), "white").save(staged / "F001_00-00-01.0.webp")
+        if failure_step == "second_webp":
+            raise OSError("injected second WebP failure")
+        (staged / "ocr.txt").write_text("[]", encoding="utf-8")
+        if failure_step == "ocr":
+            raise OSError("injected OCR failure")
         (staged / "manifest.json").write_text("{}", encoding="utf-8")
         raise OSError("injected manifest failure")
 
@@ -419,17 +386,17 @@ def test_locked_session_ignores_abandoned_staging_and_obsolete_backup(tmp_path):
         assert session.staging.root.exists()
 
 
-@pytest.mark.parametrize("artifact", ["png", "captions", "manifest"])
+@pytest.mark.parametrize("artifact", ["webp", "timeline", "ocr", "manifest"])
 def test_validation_rejects_corrupt_or_mismatched_generation(tmp_path, artifact):
     staged = tmp_path / "frames"
     candidate = _candidate(10, 1.0)
     _write_result(staged, (candidate,))
-    if artifact == "png":
+    if artifact == "webp":
         (staged / _filename(candidate)).write_bytes(b"not png")
-    elif artifact == "captions":
-        (staged / "captions.json").write_text("[]", encoding="utf-8")
+    elif artifact in {"timeline", "ocr"}:
+        (staged / f"{artifact}.txt").write_text("[]", encoding="utf-8")
     else:
-        (staged / "manifest.json").write_text("not json", encoding="utf-8")
+        (staged / "diagnostics/manifest.json").write_text("not json", encoding="utf-8")
 
     with pytest.raises(FrameGenerationValidationError):
         validate_frame_generation(staged, (_filename(candidate),))
@@ -449,7 +416,7 @@ def test_full_cli_defers_publication_until_transcript_manifest_enrichment(
     public = output / "frames"
     public.mkdir(parents=True)
     (public / "old.png").write_bytes(b"old")
-    (public / "captions.json").write_text("old", encoding="utf-8")
+    (public / "ocr.txt").write_text("old", encoding="utf-8")
     (public / "manifest.json").write_text("old", encoding="utf-8")
     candidate = _candidate(30, 3.0, "replacement")
     calls = []
@@ -478,7 +445,7 @@ def test_full_cli_defers_publication_until_transcript_manifest_enrichment(
         assert supervisor.staging.frames.exists()
         assert (public / "old.png").exists()
         assert not (public / _filename(candidate)).exists()
-        generation.enrich_manifest(
+        generation.add_speech(
             [{"start": 2.5, "end": 3.5, "text": "enriched"}]
         )
         return SimpleNamespace(frames=generation.promote())
@@ -498,8 +465,7 @@ def test_full_cli_defers_publication_until_transcript_manifest_enrichment(
     assert calls[0][1]["report_output_dir"] == public
     assert not (public / "old.png").exists()
     assert (public / _filename(candidate)).exists()
-    manifest = json.loads((public / "manifest.json").read_text())
-    assert manifest["frames"][0]["transcript_window"] == "enriched"
+    assert "enriched" in (output / "timeline.txt").read_text()
     output_lines = capsys.readouterr().out.splitlines()
     staged_index = next(
         index
@@ -512,3 +478,25 @@ def test_full_cli_defers_publication_until_transcript_manifest_enrichment(
         if "Saved to:" in line and str(public.resolve()) in line
     )
     assert staged_index < saved_index
+
+
+def test_publish_timeline_failure_restores_both_indexes_and_images(tmp_path, monkeypatch):
+    import os
+
+    output = tmp_path / "out"
+    with FrameGenerationSession(output, run_id="first") as session:
+        _stage(session, (_candidate(3, 1.5),)).promote()
+    previous = _tree_snapshot(output)
+    replace = os.replace
+
+    def fail_timeline(source, target):
+        if Path(source) == output / "frames" / "timeline.txt":
+            raise OSError("cannot install timeline")
+        return replace(source, target)
+
+    with FrameGenerationSession(output, run_id="second") as session:
+        stage = _stage(session, (_candidate(8, 4.0),))
+        monkeypatch.setattr(os, "replace", fail_timeline)
+        with pytest.raises(FrameGenerationPromotionError, match="cannot install timeline"):
+            stage.promote()
+    assert _tree_snapshot(output) == previous

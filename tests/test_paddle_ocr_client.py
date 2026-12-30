@@ -87,8 +87,10 @@ def main():
     cfg = json.loads(os.environ.get("FAKE_OCR_CONFIG", "{}"))
     venv_tag = os.environ.get("FAKE_WORKER_VENV", "default")
     device = args.device
+    top1 = bool(device.startswith("gpu:") and os.getenv("KEYFRAME_OCR_TOP1_DIR") and cfg.get("top1"))
     profile = (
-        cfg.get("profiles", {}).get(f"{venv_tag}:{device}")
+        (cfg.get("top1") if top1 else None)
+        or cfg.get("profiles", {}).get(f"{venv_tag}:{device}")
         or cfg.get("profiles", {}).get(device)
         or cfg.get("profiles", {}).get(venv_tag)
         or cfg
@@ -148,6 +150,7 @@ def main():
                 "protocol_version": profile.get("protocol_version", 1),
                 "device": device,
                 "compiled_with_cuda": profile.get("compiled_with_cuda", True),
+                "gpu_top1": top1,
                 "paddle_version": "3.3.1",
                 "paddleocr_version": "3.8.0",
                 "pid": os.getpid(),
@@ -1113,3 +1116,65 @@ def test_worker_helpers_and_strict_import_isolation() -> None:
             assert exc_info.value.phase == "init"
             assert exc_info.value.code == "worker_error"
             assert not real_client.is_alive
+
+
+@pytest.mark.parametrize("verify", [True, False])
+def test_graph_worker_failure_retries_stock_gpu_before_cpu(fake_worker, tmp_path, capsys, verify):
+    events = []
+    env = fake_worker_env({"top1": {"predict_actions": [{"mode": "error"}]}})
+    env["KEYFRAME_OCR_TOP1_DIR"] = str(tmp_path)
+    with PaddleOCRClient(
+        sys.executable, "gpu:0", worker_script=fake_worker, env=env,
+        on_gpu_fallback=lambda *args: events.append(args),
+    ) as client:
+        rows = client.verify() if verify else client.predict(_sample_rgb())
+        assert rows[0]["text"] == ("default:gpu:0:320x96" if verify else "default:gpu:0:32x16")
+        assert not client.hello_info["gpu_top1"]
+        assert client.device == "gpu:0" and not events
+        assert client.predict(_sample_rgb())[0]["text"] == "default:gpu:0:32x16"
+    assert env["KEYFRAME_OCR_TOP1_DIR"] == str(tmp_path)
+    assert capsys.readouterr().err.count("retrying standard OCR") == 1
+
+
+def test_stock_gpu_failure_after_top1_keeps_normal_fallback(fake_worker, tmp_path):
+    events = []
+    env = fake_worker_env({
+        "top1": {"predict_actions": [{"mode": "error", "message": "graph failure"}]},
+        "profiles": {"gpu:0": {"predict_actions": [{"mode": "error", "message": "stock failure"}]}},
+    })
+    env["KEYFRAME_OCR_TOP1_DIR"] = str(tmp_path)
+    with PaddleOCRClient(
+        sys.executable, "gpu:0", worker_script=fake_worker, env=env,
+        on_gpu_fallback=lambda *args: events.append(args),
+    ) as client:
+        assert client.verify()[0]["text"] == "default:cpu:320x96"
+        assert client.device == "cpu" and len(events) == 1
+        assert "stock failure" in events[0][1]
+
+
+@pytest.mark.parametrize("case", ["strict", "mid_run", "invalid_input", "model_acquisition_failed", "cuda_oom"])
+def test_top1_retry_only_before_results_and_for_worker_errors(fake_worker, tmp_path, case):
+    actions = [{"mode": "ok"}] if case == "mid_run" else []
+    code = "worker_error" if case in ("strict", "mid_run") else case
+    actions.append({"mode": "error", "code": code})
+    env = fake_worker_env({"top1": {"predict_actions": actions}})
+    env["KEYFRAME_OCR_TOP1_DIR"] = str(tmp_path)
+    with PaddleOCRClient(
+        sys.executable, "gpu:0", worker_script=fake_worker, env=env,
+        allow_fallback=case != "strict", propagate_cuda_oom=True,
+    ) as client:
+        if case == "mid_run":
+            client.predict(_sample_rgb())
+        with pytest.raises(PaddleOCRRuntimeError) as info:
+            client.predict(_sample_rgb())
+        assert info.value.code == code and client.hello_info["gpu_top1"]
+
+
+def test_environment_verification_checks_standard_gpu_independently(fake_worker, tmp_path, monkeypatch):
+    from keyframe.paddle_runtime import _verify_worker_with_client
+
+    monkeypatch.setattr(client_mod, "_DEFAULT_WORKER_SCRIPT", fake_worker)
+    env = fake_worker_env({"top1": {"predict_actions": [{"mode": "error"}]}})
+    env["KEYFRAME_OCR_TOP1_DIR"] = str(tmp_path)
+    _verify_worker_with_client(Path(sys.executable), "gpu:0", 5.0, env)
+    assert env["KEYFRAME_OCR_TOP1_DIR"] == str(tmp_path)

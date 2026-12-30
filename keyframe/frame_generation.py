@@ -18,7 +18,7 @@ from keyframe.output_session import (
     remove_keyframe_owned_directory,
 )
 from keyframe.pipeline.config import KeyframeExtractionResult
-from keyframe.pipeline.contracts import CandidateRecord, candidate_to_manifest_row
+from keyframe.timeline import frame_name, write_indexes, stamp
 
 
 LOGGER = logging.getLogger(__name__)
@@ -38,24 +38,6 @@ class FrameGenerationPromotionError(FrameGenerationError):
 
 class FrameGenerationSession(OutputRunSession):
     """Lightweight frame-only output session with no transcription imports."""
-
-
-def _frame_filename(candidate: Mapping[str, Any] | CandidateRecord) -> str:
-    if isinstance(candidate, CandidateRecord):
-        frame_idx = candidate.frame_idx
-        timestamp = candidate.timestamp
-    elif isinstance(candidate, Mapping):
-        frame_idx = candidate.get("frame_idx")
-        timestamp = candidate.get("timestamp")
-    else:
-        frame_idx = getattr(candidate, "frame_idx", None)
-        timestamp = getattr(candidate, "timestamp", None)
-    try:
-        return f"frame_{int(frame_idx):06d}_{float(timestamp):.2f}s.png"
-    except (TypeError, ValueError) as exc:
-        raise FrameGenerationValidationError(
-            "frame record is missing a valid frame index or timestamp"
-        ) from exc
 
 
 def _read_json(path: Path, artifact: str) -> Any:
@@ -101,7 +83,7 @@ def validate_frame_generation(
     staged_dir: str | Path,
     expected_frame_names: Iterable[str],
 ) -> None:
-    """Validate the exact PNG set and its captions/manifest indexes."""
+    """Validate the WebP set, text indexes and diagnostics."""
 
     staged = Path(staged_dir)
     if staged.is_symlink() or not staged.is_dir():
@@ -114,16 +96,16 @@ def validate_frame_generation(
             "staged frame generation contains duplicate expected filenames"
         )
     for name in expected:
-        if Path(name).name != name or not name.endswith(".png"):
+        if Path(name).name != name or not name.endswith(".webp"):
             raise FrameGenerationValidationError(
                 f"invalid expected frame filename: {name!r}"
             )
 
-    actual_pngs = tuple(sorted(path.name for path in staged.glob("*.png")))
-    if Counter(actual_pngs) != Counter(expected):
+    actual_images = tuple(sorted(path.name for path in staged.glob("*.webp")))
+    if Counter(actual_images) != Counter(expected):
         raise FrameGenerationValidationError(
-            "staged PNG set does not match the selected frame generation: "
-            f"expected={sorted(expected)}, actual={sorted(actual_pngs)}"
+            "staged WEBP set does not match the selected frame generation: "
+            f"expected={sorted(expected)}, actual={sorted(actual_images)}"
         )
 
     from PIL import Image
@@ -133,42 +115,70 @@ def validate_frame_generation(
         _require_regular_file(path, f"frame {name}")
         try:
             with Image.open(path) as image:
-                if image.format != "PNG":
+                if image.format != "WEBP":
                     raise ValueError(f"detected format {image.format!r}")
-                image.verify()
+                image.load()
         except Exception as exc:
             raise FrameGenerationValidationError(
-                f"staged frame is not a valid PNG: {path}: {exc}"
+                f"staged frame is not a valid WEBP: {path}: {exc}"
             ) from exc
 
-    captions_path = staged / "captions.json"
-    manifest_path = staged / "manifest.json"
-    _require_regular_file(captions_path, "captions.json")
-    _require_regular_file(manifest_path, "manifest.json")
-    caption_names = _artifact_names(
-        _read_json(captions_path, "captions.json"),
-        field_name="file",
-        artifact="captions.json",
-    )
+    for name in ("timeline.txt", "ocr.txt", "diagnostics/manifest.json"):
+        _require_regular_file(staged / name, name)
+    if (staged / "diagnostics").is_symlink():
+        raise FrameGenerationValidationError("diagnostics must be inside staged generation")
+    manifest_path = staged / "diagnostics" / "manifest.json"
     manifest = _read_json(manifest_path, "manifest.json")
-    if not isinstance(manifest, Mapping) or manifest.get("schema_version") != 1:
+    if not isinstance(manifest, Mapping) or manifest.get("schema_version") != 2:
         raise FrameGenerationValidationError(
-            "staged manifest.json must be a schema_version 1 object"
+            "staged manifest.json must be a schema_version 2 object"
         )
     manifest_names = _artifact_names(
         manifest.get("frames"),
         field_name="filename",
         artifact="manifest.json frames",
     )
-    for artifact, names in (
-        ("captions.json", caption_names),
-        ("manifest.json", manifest_names),
-    ):
-        if Counter(names) != Counter(expected):
-            raise FrameGenerationValidationError(
-                f"staged {artifact} does not index the exact PNG generation: "
-                f"expected={sorted(expected)}, actual={sorted(names)}"
-            )
+    if manifest_names != expected:
+        raise FrameGenerationValidationError("diagnostics do not match the selected images")
+    try:
+        timeline = (staged / "timeline.txt").read_text(encoding="utf-8").splitlines()
+        ocr = (staged / "ocr.txt").read_text(encoding="utf-8").splitlines()
+        if not timeline or not timeline[0].startswith("# source "):
+            raise ValueError("missing source")
+        image_rows = [line.split() for line in timeline if len(line.split()) > 1
+                      and line.split()[1].startswith("F") and not line.startswith("#")]
+        if len(image_rows) != len(expected) or len(ocr) != len(expected):
+            raise ValueError("image count mismatch")
+        for i, (row, entry, text) in enumerate(zip(manifest["frames"], image_rows, ocr), 1):
+            fid, clock = f"F{i:03}", stamp(row["timestamp"])
+            if (row["filename"] != frame_name(i, row["timestamp"])
+                    or entry[:2] != [clock, fid] or entry[-1] != "frames/" + row["filename"]
+                    or text.split()[:2] != [fid, clock]):
+                raise ValueError(f"inconsistent {fid} index")
+    except (OSError, KeyError, ValueError, TypeError) as exc:
+        raise FrameGenerationValidationError(f"invalid staged text indexes: {exc}") from exc
+
+
+def _publish_indexes(public: Path, staging_root: Path) -> None:
+    """Move the verified indexes with the frame set, switching the timeline last."""
+    promoted = []
+    backups = []
+    try:
+        for name in ("ocr.txt", "timeline.txt"):
+            dest = public.parent / name
+            if os.path.lexists(dest):
+                _require_regular_file(dest, name)
+                backup = staging_root / ("previous-" + name)
+                os.replace(dest, backup)
+                backups.append((backup, dest))
+            os.replace(public / name, dest)
+            promoted.append((dest, public / name))
+    except BaseException:
+        for source, dest in reversed(promoted):
+            os.replace(source, dest)
+        for backup, dest in reversed(backups):
+            os.replace(backup, dest)
+        raise
 
 
 def _rollback_previous_generation(
@@ -243,6 +253,11 @@ def promote_frame_generation(
     if not public_exists:
         try:
             os.replace(staged, public)
+            try:
+                _publish_indexes(public, staged.parent)
+            except BaseException:
+                os.replace(public, staged)
+                raise
         except OSError as exc:
             raise FrameGenerationPromotionError(
                 f"failed to publish frame generation at {public}: {exc}"
@@ -267,6 +282,11 @@ def promote_frame_generation(
 
     try:
         os.replace(staged, public)
+        try:
+            _publish_indexes(public, staged.parent)
+        except BaseException:
+            os.replace(public, staged)
+            raise
     except BaseException as promotion_error:
         rollback_error = _rollback_previous_generation(backup, public)
         previous_generation = (
@@ -377,14 +397,17 @@ class StagedFrameGeneration:
                 "frame extraction result final records are not iterable"
             ) from exc
         result.final = records
-        expected = tuple(_frame_filename(candidate) for candidate in records)
+        expected = tuple(
+            frame_name(i, float(c["timestamp"] if isinstance(c, Mapping) else c.timestamp))
+            for i, c in enumerate(records, 1)
+        )
         if int(result.final_frame_count) != len(expected):
             raise FrameGenerationValidationError(
                 "frame extraction result count does not match its final records"
             )
         for artifact_path, expected_path, artifact_name in (
-            (result.caption_log_path, staged_dir / "captions.json", "captions.json"),
-            (result.manifest_path, staged_dir / "manifest.json", "manifest.json"),
+            (result.timeline_path, staged_dir / "timeline.txt", "timeline.txt"),
+            (result.manifest_path, staged_dir / "diagnostics" / "manifest.json", "manifest.json"),
         ):
             if Path(artifact_path).resolve(strict=False) != expected_path.resolve(
                 strict=False
@@ -427,30 +450,17 @@ class StagedFrameGeneration:
             if path is not None:
                 self._staged_artifact_relative_path(path, artifact)
 
-    def enrich_manifest(self, transcript_segments: Iterable[Any]) -> Path:
+    def add_speech(self, transcript_segments: Iterable[Any]) -> Path:
         if self._public_result is not None:
-            raise FrameGenerationError(
-                "cannot enrich a frame generation after it has been promoted"
-            )
-        from keyframe.manifest import write_manifest
-
-        manifest_rows = [
-            candidate_to_manifest_row(
-                candidate,
-                filename=_frame_filename(candidate),
-            )
-            if isinstance(candidate, CandidateRecord)
-            else dict(candidate)
-            for candidate in self.records
-        ]
-        self.result.manifest_path = write_manifest(
-            manifest_rows,
-            self.staged_dir,
-            list(transcript_segments),
-            metadata=self.result.manifest_metadata,
+            raise FrameGenerationError("cannot add speech after publication")
+        manifest = _read_json(self.result.manifest_path, "manifest.json")
+        metadata = manifest["metadata"]
+        path = write_indexes(
+            self.staged_dir, Path(metadata["source"]), metadata["duration"],
+            manifest["frames"], transcript_segments, unsaved=metadata["unsaved"],
         )
         self.validate()
-        return self.result.manifest_path
+        return path
 
     def promote(self) -> KeyframeExtractionResult:
         if self._public_result is not None:
@@ -472,8 +482,8 @@ class StagedFrameGeneration:
         self._public_result = replace(
             self.result,
             output_dir=self.public_dir,
-            caption_log_path=self.public_dir / "captions.json",
-            manifest_path=self.public_dir / "manifest.json",
+            timeline_path=self.output_dir / "timeline.txt",
+            manifest_path=self.public_dir / "diagnostics" / "manifest.json",
             pipeline_trace_path=public_pipeline_trace,
             debug_qa_trace_path=public_debug_trace,
         )

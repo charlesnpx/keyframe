@@ -54,22 +54,20 @@ PHASE_VRAM_MIB: dict[str, int] = {
     "transcription.whisper": 3584,
     "transcription.faster-whisper": 4608,
     "diarization": 2048,
-    "frames.decode_and_metrics": 0,
+    "frames.decode": 0,
     "frames.clip_embed": 1024,
     "frames.propose_and_cache": 0,
-    "frames.rescue_ocr": 2048,
-    "frames.florence_caption": 2048,
+    "frames.ocr": 2048,
     "frames.dedupe_and_export": 0,
 }
 PHASE_HOST_MEMORY_MIB: dict[str, int] = {
     "transcription.whisper": 3072,
     "transcription.faster-whisper": 2048,
     "diarization": 2560,
-    "frames.decode_and_metrics": 1536,
+    "frames.decode": 1536,
     "frames.clip_embed": 1536,
     "frames.propose_and_cache": 2048,
-    "frames.rescue_ocr": 2048,
-    "frames.florence_caption": 2048,
+    "frames.ocr": 2048,
     "frames.dedupe_and_export": 1024,
 }
 TRANSCRIPTION_MEMORY_GIB = {
@@ -463,17 +461,16 @@ def frame_phase_demand(
     """Build a phase-level demand for one frame pipeline phase."""
 
     if phase not in {
-        "frames.decode_and_metrics",
+        "frames.decode",
         "frames.clip_embed",
         "frames.propose_and_cache",
-        "frames.rescue_ocr",
-        "frames.florence_caption",
+        "frames.ocr",
         "frames.dedupe_and_export",
     }:
         raise ValueError(f"unknown frame phase: {phase!r}")
 
     cpu_only = phase in {
-        "frames.decode_and_metrics",
+        "frames.decode",
         "frames.propose_and_cache",
         "frames.dedupe_and_export",
     }
@@ -482,17 +479,16 @@ def frame_phase_demand(
     is_cuda = accel is not None and accel.startswith("cuda:")
     if cpu_only:
         framework = "none"
-    elif phase == "frames.rescue_ocr":
+    elif phase == "frames.ocr":
         framework = "paddle" if is_cuda else "none"
     else:
         framework = "torch"
     vram_mib = PHASE_VRAM_MIB[phase] if is_cuda else 0
     default_priorities = {
-        "frames.decode_and_metrics": 90,
+        "frames.decode": 90,
         "frames.clip_embed": 70,
         "frames.propose_and_cache": 60,
-        "frames.rescue_ocr": 50,
-        "frames.florence_caption": 40,
+        "frames.ocr": 50,
         "frames.dedupe_and_export": 30,
     }
     return PhaseDemand(

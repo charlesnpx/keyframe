@@ -32,10 +32,11 @@ import re
 import subprocess
 import sys
 import time
+import unicodedata
 import warnings
 from collections.abc import Iterable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from types import MappingProxyType, MethodType
 from typing import Any, Callable
@@ -279,11 +280,22 @@ class MLXRuntime:
 
 
 @dataclass(frozen=True)
+class TranscriptWord:
+    # Keep the backend's punctuation and leading spaces. A null pair marks
+    # a word the recognizer couldn't align.
+    word: str
+    start: float | None
+    end: float | None
+
+
+@dataclass(frozen=True)
 class TranscriptSegment:
     start: float
     end: float
     text: str
     speaker: str | None = None
+    words: tuple[TranscriptWord, ...] = ()
+    mixed: bool = False
 
     def __post_init__(self) -> None:
         start = float(self.start)
@@ -292,6 +304,13 @@ class TranscriptSegment:
         object.__setattr__(self, "end", end)
         object.__setattr__(self, "text", str(self.text).strip())
         object.__setattr__(self, "speaker", _normalize_speaker_label(self.speaker))
+        object.__setattr__(self, "words", tuple(self.words))
+
+    @property
+    def speaker_display(self) -> str:
+        if self.mixed:
+            return f"{self.speaker or '?'} [mixed]"
+        return self.speaker or ""
 
     def to_dict(self) -> dict[str, Any]:
         payload: dict[str, Any] = {
@@ -301,6 +320,8 @@ class TranscriptSegment:
         }
         if self.speaker:
             payload["speaker"] = self.speaker
+        if self.mixed:
+            payload["mixed"] = True
         return payload
 
     def get(self, key: str, default: Any = None) -> Any:
@@ -337,8 +358,12 @@ class CheckpointValidationError(ValueError):
     """A transcript-stage checkpoint violates its strict public schema."""
 
 
-RAW_TRANSCRIPT_FIELDS = frozenset({"start", "end", "text"})
+RAW_TRANSCRIPT_FIELDS = frozenset({"start", "end", "text", "words"})
+RAW_WORD_FIELDS = frozenset({"word", "start", "end"})
 DIARIZATION_FIELDS = frozenset({"start", "end", "speaker"})
+MIXED_MIN_SECONDS = 0.75
+MIXED_MIN_SHARE = 0.25
+UNCERTAIN_MIN_SHARE = 0.5
 _TRANSCRIPT_WORD_RE = re.compile(r"[^\W_]+(?:['’][^\W_]+)*", re.UNICODE)
 
 
@@ -370,21 +395,24 @@ def _as_transcript_segment(seg: Mapping[str, Any] | TranscriptSegment) -> Transc
         end=_coerce_seconds(seg.get("end"), _coerce_seconds(seg.get("start"), 0.0)),
         text=str(seg.get("text", "")),
         speaker=seg.get("speaker"),
+        words=_inference_words(seg.get("words")),
+        mixed=bool(seg.get("mixed", False)),
     )
 
 
 def write_txt(segments, out_path):
     """Plain text with timestamps."""
+    from keyframe.timeline import stamp
+
     payload = io.StringIO()
     for seg in transcript_segments(segments):
-        start = format_time(seg.start)
-        end = format_time(seg.end)
+        start = stamp(seg.start)
+        end = stamp(seg.end)
         text = seg.text
-        speaker = seg.speaker
+        speaker = seg.speaker_display
         prefix = f"{speaker}  " if speaker else ""
         payload.write(f"[{start} --> {end}]  {prefix}{text}\n")
     atomic_write_text(out_path, payload.getvalue())
-    print(f"Saved: {out_path}")
 
 
 def write_srt(segments, out_path):
@@ -396,7 +424,6 @@ def write_srt(segments, out_path):
         text = _caption_text(seg)
         payload.write(f"{i}\n{start} --> {end}\n{text}\n\n")
     atomic_write_text(out_path, payload.getvalue())
-    print(f"Saved: {out_path}")
 
 
 def write_vtt(segments, out_path):
@@ -409,7 +436,6 @@ def write_vtt(segments, out_path):
         text = _caption_text(seg)
         payload.write(f"{start} --> {end}\n{text}\n\n")
     atomic_write_text(out_path, payload.getvalue())
-    print(f"Saved: {out_path}")
 
 
 def write_json(segments, out_path):
@@ -423,7 +449,6 @@ def write_json(segments, out_path):
         for seg in transcript_segments(segments)
     ]
     atomic_write_json(out_path, data, allow_nan=True)
-    print(f"Saved: {out_path}")
 
 
 WRITERS = {
@@ -437,7 +462,7 @@ WRITERS = {
 def _caption_text(seg: Mapping[str, Any] | TranscriptSegment) -> str:
     seg = _as_transcript_segment(seg)
     text = seg.text
-    speaker = seg.speaker
+    speaker = seg.speaker_display
     return f"{speaker}: {text}" if speaker else text
 
 
@@ -545,6 +570,25 @@ def validate_transcript_segments(
     return normalized
 
 
+def _inference_words(raw_words: Any) -> tuple[TranscriptWord, ...]:
+    """Whisper and MLX return dictionaries. Faster-whisper yields Word objects."""
+    words = []
+    for item in raw_words or ():
+        if isinstance(item, Mapping):
+            text, start, end = item.get("word"), item.get("start"), item.get("end")
+        else:
+            text, start, end = item.word, item.start, item.end
+        if not isinstance(text, str):
+            raise TypeError("transcript word must be a string")
+        if not text.strip():
+            continue
+        start, end = _finite_seconds(start), _finite_seconds(end)
+        if start is None or end is None or start < 0 or end <= start:
+            start = end = None
+        words.append(TranscriptWord(text, start, end))
+    return tuple(words)
+
+
 def _normalize_inference_segments(
     raw_segments: Sequence[Any],
     *,
@@ -588,6 +632,7 @@ def _normalize_inference_segments(
                 end=end,
                 text=text,
                 speaker=speaker,
+                words=_inference_words(raw_segment.get("words")),
             )
         )
         previous_end = end
@@ -622,16 +667,44 @@ def _strict_checkpoint_seconds(
     return seconds
 
 
+def _raw_word_checkpoint_row(
+    word: Mapping[str, Any] | TranscriptWord,
+    row_index: int,
+    word_index: int,
+) -> dict[str, Any]:
+    field = f"words[{word_index}]"
+    if isinstance(word, TranscriptWord):
+        text, start, end = word.word, word.start, word.end
+    elif isinstance(word, Mapping) and set(word) == RAW_WORD_FIELDS:
+        text, start, end = word["word"], word["start"], word["end"]
+    else:
+        raise CheckpointValidationError(
+            f"raw transcript row {row_index} {field} must contain exactly {sorted(RAW_WORD_FIELDS)}"
+        )
+    if not isinstance(text, str) or not text.strip():
+        raise CheckpointValidationError(
+            f"raw transcript row {row_index} {field} must have nonempty text"
+        )
+    if start is not None or end is not None:
+        start = _strict_checkpoint_seconds(start, row_index=row_index, field=f"{field}.start")
+        end = _strict_checkpoint_seconds(end, row_index=row_index, field=f"{field}.end")
+        if end <= start:
+            raise CheckpointValidationError(
+                f"raw transcript row {row_index} {field} must have positive duration"
+            )
+    return {"word": text, "start": start, "end": end}
+
+
 def _raw_transcript_checkpoint_row(
     row: Mapping[str, Any] | TranscriptSegment,
     row_index: int,
 ) -> dict[str, Any]:
     if isinstance(row, TranscriptSegment):
-        if row.speaker is not None:
+        if row.speaker is not None or row.mixed:
             raise CheckpointValidationError(
                 f"raw transcript row {row_index} must not contain a speaker"
             )
-        values = {"start": row.start, "end": row.end, "text": row.text}
+        values = {"start": row.start, "end": row.end, "text": row.text, "words": list(row.words)}
     elif isinstance(row, Mapping):
         if set(row) != RAW_TRANSCRIPT_FIELDS:
             raise CheckpointValidationError(
@@ -660,7 +733,17 @@ def _raw_transcript_checkpoint_row(
         raise CheckpointValidationError(
             f"raw transcript row {row_index} field 'text' must be nonempty"
         )
-    return {"start": start, "end": end, "text": cleaned}
+    words = values["words"]
+    if not isinstance(words, list):
+        raise CheckpointValidationError(f"raw transcript row {row_index} words must be an array")
+    return {
+        "start": start,
+        "end": end,
+        "text": cleaned,
+        "words": [
+            _raw_word_checkpoint_row(word, row_index, i) for i, word in enumerate(words)
+        ],
+    }
 
 
 def _diarization_checkpoint_row(
@@ -922,36 +1005,161 @@ def _strict_diarization_rows(diarization: Any) -> tuple[DiarizationRow, ...]:
     return tuple(normalized_rows)
 
 
+def _strongest_speaker(
+    start: float,
+    end: float,
+    turns: Sequence[DiarizationRow],
+    *,
+    preferred: str | None = None,
+) -> str | None:
+    support: dict[str, tuple[float, float]] = {}
+    for turn in turns:
+        left = max(start, turn.start)
+        overlap = min(end, turn.end) - left
+        if overlap > 0:
+            total, first = support.get(turn.speaker, (0.0, left))
+            support[turn.speaker] = total + overlap, min(first, left)
+    return min(
+        support,
+        key=lambda name: (-support[name][0], name != preferred, support[name][1], name),
+        default=None,
+    )
+
+
+def _overlap_seconds(start: float, end: float, turns: Sequence[DiarizationRow]) -> float:
+    """Return how much of an interval has at least two speakers at once."""
+    points = sorted({start, end, *(
+        point for turn in turns for point in (turn.start, turn.end) if start < point < end
+    )})
+    return sum(
+        right - left for left, right in itertools.pairwise(points)
+        if len({turn.speaker for turn in turns if turn.start < right and left < turn.end}) > 1
+    )
+
+
+def _word_offsets(segment: TranscriptSegment) -> list[int] | None:
+    """Map tokens back to source text without inventing spaces or losing punctuation."""
+    positions = [i for i, char in enumerate(segment.text) if not char.isspace()]
+    tokens = ["".join(word.word.split()) for word in segment.words]
+    if not all(tokens) or "".join(tokens) != "".join(segment.text.split()):
+        return None
+    positions.append(len(segment.text))
+    return [positions[i] for i in itertools.accumulate(map(len, tokens), initial=0)]
+
+
+def _mostly_uncertain(
+    indices: Sequence[int],
+    spans: Sequence[tuple[float, float] | None],
+    uncertain: set[int],
+    turns: Sequence[DiarizationRow],
+) -> bool:
+    """Warn only when overlap or missing timing affects a meaningful part of a row."""
+    if len(uncertain.intersection(indices)) >= UNCERTAIN_MIN_SHARE * len(indices):
+        return True
+    timed = [spans[i] for i in indices if spans[i] is not None]
+    spoken = sum(end - start for start, end in timed)
+    overlap = sum(_overlap_seconds(start, end, turns) for start, end in timed)
+    return overlap >= max(MIXED_MIN_SECONDS, MIXED_MIN_SHARE * spoken)
+
+
+def _split_speaker_turns(
+    segment: TranscriptSegment,
+    turns: Sequence[DiarizationRow],
+) -> list[TranscriptSegment]:
+    speaker = _strongest_speaker(segment.start, segment.end, turns)
+    if len({turn.speaker for turn in turns}) < 2:
+        return [replace(segment, speaker=speaker)]
+
+    offsets = _word_offsets(segment)
+    if offsets is None:
+        # Preserve the recognizer's full text if it disagrees with its alignment.
+        return [replace(segment, speaker=speaker, mixed=True)]
+
+    labels: list[str | None] = []
+    spans: list[tuple[float, float] | None] = []
+    uncertain: set[int] = set()
+    # Some backends give punctuation an independent time spanning a long pause.
+    # Keep these tokens with lexical words, never as separate speaker turns.
+    punctuation = {
+        i for i, word in enumerate(segment.words)
+        if all(unicodedata.category(c).startswith("P") for c in word.word.strip())
+    }
+    cursor = segment.start
+    for i, word in enumerate(segment.words):
+        label = span = None
+        if word.start is not None and word.end is not None:
+            start = max(cursor, word.start)
+            end = min(segment.end, word.end)
+            if start < end:
+                span = start, end
+                cursor = end
+                # Equal support is common in overlaps. Continue the current
+                # voice, or break an initial tie with this segment's majority.
+                previous = labels[-1] if labels else None
+                label = _strongest_speaker(start, end, turns, preferred=previous or speaker)
+        labels.append(None if i in punctuation else label)
+        spans.append(span)
+
+    if not any(labels):
+        return [replace(segment, speaker=speaker, mixed=True)]
+
+    # Bridge missing timestamps only when both neighbours agree. Otherwise
+    # retain the text with one neighbour and mark that run as uncertain.
+    for missing, group in itertools.groupby(range(len(labels)), lambda i: labels[i] is None):
+        if not missing:
+            continue
+        indices = list(group)
+        left = labels[indices[0] - 1] if indices[0] else None
+        right = labels[indices[-1] + 1] if indices[-1] + 1 < len(labels) else None
+        if left != right:
+            uncertain.update(set(indices) - punctuation)
+        for i in indices:
+            labels[i] = left or right
+
+    # Smooth only a brief A-B-A glitch. Preserve short answers at the start
+    # or end of a turn, and isolated words separated by real pauses.
+    for i in range(1, len(labels) - 1):
+        before, current, after = spans[i - 1:i + 2]
+        if (
+            labels[i - 1] == labels[i + 1] != labels[i]
+            and before and current and after
+            and current[1] - current[0] < 0.35
+            and after[0] - before[1] < 0.5
+        ):
+            labels[i] = labels[i - 1]
+
+    runs = []
+    for label, group in itertools.groupby(range(len(labels)), labels.__getitem__):
+        indices = list(group)
+        lo, hi = indices[0], indices[-1] + 1
+        timed = [spans[i] for i in indices if spans[i] is not None]
+        # Every run includes a timed word after bridging and smoothing.
+        runs.append(TranscriptSegment(
+            start=timed[0][0] if spans[lo] else segment.start,
+            end=timed[-1][1] if spans[hi - 1] else (
+                segment.end if hi == len(labels) else spans[hi][0]
+            ),
+            text=segment.text[offsets[lo]:offsets[hi]],
+            speaker=label,
+            words=segment.words[lo:hi],
+            mixed=_mostly_uncertain(indices, spans, uncertain, turns),
+        ))
+    return runs
+
+
 def _assign_speakers(
     segments: Iterable[Mapping[str, Any] | TranscriptSegment],
     diarization: Any,
 ) -> tuple[TranscriptSegment, ...]:
-    source_segments = transcript_segments(segments)
-    diarization_rows = _valid_diarization_rows(diarization)
-    labeled_segments = []
-
-    for segment in source_segments:
-        overlaps: dict[str, tuple[float, float]] = {}
-        for row in diarization_rows:
-            overlap_start = max(segment.start, row.start)
-            overlap_end = min(segment.end, row.end)
-            overlap = overlap_end - overlap_start
-            if overlap <= 0:
-                continue
-            total, earliest_start = overlaps.get(row.speaker, (0.0, overlap_start))
-            overlaps[row.speaker] = (total + overlap, min(earliest_start, overlap_start))
-
-        speaker = None
-        if overlaps:
-            speaker = min(
-                overlaps.items(),
-                key=lambda item: (-item[1][0], item[1][1], item[0]),
-            )[0]
-        labeled_segments.append(
-            TranscriptSegment(segment.start, segment.end, segment.text, speaker)
-        )
-
-    return tuple(labeled_segments)
+    turns = _valid_diarization_rows(diarization)
+    labeled = []
+    for segment in transcript_segments(segments):
+        local = [
+            turn for turn in turns
+            if turn.start < segment.end and segment.start < turn.end
+        ]
+        labeled.extend(_split_speaker_turns(segment, local))
+    return tuple(labeled)
 
 
 def probe_cuda_available(
@@ -1384,7 +1592,7 @@ def _extract_with_mlx(
             str(video),
             path_or_hf_repo=str(model_path),
             verbose=False,
-            word_timestamps=False,
+            word_timestamps=True,
         )
         segments, language = _normalize_mlx_result(result)
         peak_memory_bytes = runtime.get_peak_memory()
@@ -1519,7 +1727,12 @@ def _materialize_faster_whisper_result(
                         and prev_start < start_sec < end_sec <= prev_end
                     ):
                         raw_segments[-1]["end"] = start_sec
-        raw_segments.append({"start": start, "end": end, "text": text})
+        raw_segments.append({
+            "start": start,
+            "end": end,
+            "text": text,
+            "words": getattr(segment, "words", None),
+        })
     return raw_segments, info
 
 
@@ -1613,8 +1826,10 @@ def _extract_with_faster_whisper(
                         "batch_size": FASTER_WHISPER_BATCH_SIZES[0],
                     },
                 )
-            pipeline = batched_pipeline_cls(model)
             for batch_size in FASTER_WHISPER_BATCH_SIZES:
+                # A mid-stream OOM leaves the batcher's word-alignment cursor
+                # partway through the file. Retry from a fresh cursor.
+                pipeline = batched_pipeline_cls(model)
                 transcribe_result = None
                 oom_retry = False
                 try:
@@ -1625,8 +1840,10 @@ def _extract_with_faster_whisper(
                         vad_filter=False,
                         clip_timestamps=clip_timestamps,
                         chunk_length=FASTER_WHISPER_BATCH_CHUNK_LENGTH_S,
+                        # Decode text tokens only. The separate alignment pass
+                        # below still supplies precise per-word timestamps.
                         without_timestamps=True,
-                        word_timestamps=False,
+                        word_timestamps=True,
                     )
                     raw_segments, info = _materialize_faster_whisper_result(
                         transcribe_result,
@@ -1656,7 +1873,7 @@ def _extract_with_faster_whisper(
                 audio,
                 beam_size=5,
                 vad_filter=False,
-                word_timestamps=False,
+                word_timestamps=True,
                 condition_on_previous_text=True,
             )
             raw_segments, info = _materialize_faster_whisper_result(transcribe_result)
@@ -1710,7 +1927,7 @@ def _extract_with_whisper(video: Path, model_name: str) -> TranscriptionResult:
     result = model.transcribe(
         str(video),
         verbose=False,
-        word_timestamps=False,
+        word_timestamps=True,
     )
 
     if not isinstance(result, Mapping):
@@ -2120,12 +2337,13 @@ def extract_transcript(
         print(f"Duration covered: {format_time(duration)}")
 
     WRITERS[fmt](segments, output)
+    print(f"Saved: {output}")
 
     print(f"\n--- Preview (first 10 segments) ---")
     for seg in segments[:10]:
         start = format_time(seg.start)
         text = seg.text
-        speaker = seg.speaker
+        speaker = seg.speaker_display
         speaker_prefix = f"{speaker} " if speaker else ""
         print(f"  [{start}] {speaker_prefix}{text}")
     if len(segments) > 10:

@@ -98,6 +98,7 @@ def _preflight(
         effective_diarization_device=diarization_device,
         missing_hf_token=False,
         torch_cuda_available=torch_cuda_available,
+        torch_mps_available=runtime.system == "Darwin" and runtime.machine == "arm64",
     )
 
 
@@ -314,7 +315,7 @@ class _FakeFrameGeneration:
         self.events = events
         self.enriched_segments = None
 
-    def enrich_manifest(self, segments):
+    def add_speech(self, segments):
         self.events.append(("enrich-manifest", tuple(segments)))
         assert (self.output_dir / "transcript.json").exists()
         self.enriched_segments = tuple(segments)
@@ -760,7 +761,8 @@ def test_mps_failure_during_cpu_frames_retries_cpu_after_frames(tmp_path):
         effective_backend="whisper",
         fail_first_mps=True,
     )
-    frame_device = resolve_frame_device(preflight)
+    # Exercise CPU frame work explicitly, independently of the automatic MPS route.
+    frame_device = "cpu"
 
     result = run_supervised_full_pipeline(
         tmp_path / "recording.mp4",
@@ -779,7 +781,7 @@ def test_mps_failure_during_cpu_frames_retries_cpu_after_frames(tmp_path):
     start_indices = [
         index for index, name in enumerate(names) if name == "start-diarization"
     ]
-    assert frame_device == "cpu"
+    assert result.frame_device == "cpu"
     assert [start["device"] for start in starts] == ["mps", "cpu"]
     assert names.index("finish-frames") < start_indices[-1]
     assert result.diarization_attempted_devices == ("mps", "cpu")
@@ -1722,7 +1724,7 @@ def test_cpu_frame_decode_overlaps_gpu_transcription_from_t0(tmp_path):
         def complete(self, handle):
             if handle.stage == "transcription":
                 assert decode_started.wait(timeout=5.0), (
-                    "frames.decode_and_metrics must start before transcription completes"
+                    "frames.decode must start before transcription completes"
                 )
                 transcription_saw_decode.set()
             return super().complete(handle)
@@ -2010,11 +2012,13 @@ def test_cli_full_pipeline_wires_stage3_decode_overlap_and_gpu_scheduler(
         AMPLE_MEMORY,
         gpu_devices=(GpuDeviceResources("cuda:0", 11 * GIB, 10 * GIB, "injected"),),
     )
+    # The constructor binds the default probe at import time. Inject the
+    # declared resources at the scheduling boundary even on small CI hosts.
     monkeypatch.setattr(
-        "keyframe.stage_scheduler.probe_runtime_resources",
-        lambda *, probe_cuda=True: resources,
+        "keyframe.full_pipeline.StageScheduler",
+        lambda policy: StageScheduler(policy, resource_probe=lambda: resources),
     )
-    monkeypatch.setattr(orchestrator_mod, "DecodeAndMetricsPhase", _FakeDecodePhase)
+    monkeypatch.setattr(orchestrator_mod, "DecodePhase", _FakeDecodePhase)
     monkeypatch.setattr(pipeline_pkg, "extract_keyframes", fake_extract_keyframes)
     monkeypatch.setattr(
         StagedFrameGeneration,
@@ -2415,7 +2419,7 @@ def test_cli_full_pipeline_verifies_ocr_before_decode_and_aborts_on_failure(
     if with_checkpoint:
         import numpy as np
         from keyframe.artifacts import sampling_checkpoint_path
-        from keyframe.pipeline.contracts import FeatureOutput, FrameStore, SampleTable, SamplingOutput
+        from keyframe.pipeline.contracts import FeatureOutput, SampleTable
         from keyframe.pipeline.sampling_checkpoint import write_sampling_checkpoint
 
         video.write_bytes(b"checkpointed-video")
@@ -2423,19 +2427,12 @@ def test_cli_full_pipeline_verifies_ocr_before_decode_and_aborts_on_failure(
             sampling_checkpoint_path(out_dir),
             video_path=video,
             config=cli._frame_config(args, device="cuda"),
-            sampling=SamplingOutput(
-                frame_store=FrameStore(frames=[]),
-                samples=SampleTable(timestamps=[0.0, 0.5], frame_indices=[0, 15]),
-            ),
+            samples=SampleTable([0.0, 0.5], [0, 15], [(16, 16), (16, 16)], [0, 0], 0.0),
             features=FeatureOutput(
-                dhashes=[1, 2],
+                screens=[],
+                brief=[],
                 clip_embeddings=np.zeros((2, 4), dtype=np.float32),
-                frame_metrics=None,
-                source_sharpness=[],
-                pixel_digests=[],
-                frame_sizes=[],
                 sampling_timing={"source": "decoder_presentation_time"},
-                detected_scenes=None,
             ),
         )
 

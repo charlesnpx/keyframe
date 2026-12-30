@@ -10,6 +10,7 @@ import signal
 import socket
 import struct
 import subprocess
+import sys
 import time
 import weakref
 from collections.abc import Callable, Mapping
@@ -22,6 +23,13 @@ import numpy as np
 PROTOCOL_VERSION = 1
 MAX_HEADER_BYTES = 65536
 MAX_PAYLOAD_BYTES = 128 * 1024 * 1024
+# The OCR library copies one large array for each image. Reused memory makes that copy much faster.
+WORKER_MEMORY = {
+    "NUMPY_MADVISE_HUGEPAGE": "0",
+    "MALLOC_MMAP_MAX_": "0",
+    "MALLOC_TRIM_THRESHOLD_": "2000000000",
+    "MALLOC_TOP_PAD_": "500000000",
+}
 DEFAULT_HELLO_TIMEOUT = 60.0
 DEFAULT_PREDICT_TIMEOUT = 300.0
 DEFAULT_SHUTDOWN_GRACE = 5.0
@@ -240,7 +248,13 @@ def _parse_result_payload(payload: bytes) -> list[dict[str, Any]]:
         score_val = float(score)
         if not math.isfinite(score_val):
             raise ValueError(f"result item {idx} has non-finite 'score': {score!r}")
-        items.append({"text": text, "score": score_val})
+        item = {"text": text, "score": score_val}
+        box = entry.get("box")
+        if box is not None:
+            if not isinstance(box, list) or len(box) != 4 or any(type(value) is not int for value in box):
+                raise ValueError(f"result item {idx} has an invalid 'box': {box!r}")
+            item["box"] = box
+        items.append(item)
     return items
 
 
@@ -323,7 +337,7 @@ class PaddleOCRClient:
         self._on_gpu_fallback = on_gpu_fallback
         self._reprovision_worker = reprovision_worker
         self._allow_fallback = bool(allow_fallback)
-        self._env = None if env is None else dict(env)
+        self._env = {**WORKER_MEMORY, **(os.environ if env is None else env)}
 
         self._proc: subprocess.Popen[bytes] | None = None
         self._sock: socket.socket | None = None
@@ -700,7 +714,27 @@ class PaddleOCRClient:
     ) -> list[dict[str, Any]]:
         try:
             self._ensure_started()
-            return self._send_predict(rgb_array, device=self._device)
+            try:
+                return self._send_predict(rgb_array, device=self._device)
+            except PaddleOCRRuntimeError as exc:
+                # An optional graph may fail after its files passed validation.
+                # Check stock GPU OCR before a CPU fallback can disable future GPU runs.
+                if not (
+                    self._allow_fallback
+                    and self._prediction_count == 0
+                    and self._device.startswith("gpu:")
+                    and self._hello_info
+                    and self._hello_info.get("gpu_top1") is True
+                    and exc.code == "worker_error"
+                ):
+                    raise
+                print(
+                    f"GPU top-1 OCR failed ({exc}), retrying standard OCR on {self._device}.",
+                    file=sys.stderr,
+                )
+                self._env.pop("KEYFRAME_OCR_TOP1_DIR", None)
+                self._spawn_worker(self._worker_python, self._device)
+                return self._send_predict(rgb_array, device=self._device)
         except PaddleOCRRuntimeError as exc:
             if not self._should_fallback(exc, is_verify=is_verify):
                 raise
@@ -719,7 +753,7 @@ class PaddleOCRClient:
         return self._execute_predict(make_ocr_smoke_image(), is_verify=True)
 
     def predict(self, image: Any) -> list[dict[str, Any]]:
-        """Run OCR on one RGB image and return ``[{'text': str, 'score': float}, ...]``."""
+        """Run OCR on one RGB image and return ``[{'text': str, 'score': float, 'box': [left, top, right, bottom]}, ...]``."""
         rgb_array = _normalize_image(image, device=self._device)
         result = self._execute_predict(rgb_array, is_verify=False)
         self._prediction_count += 1

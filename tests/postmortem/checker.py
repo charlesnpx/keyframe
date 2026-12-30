@@ -53,7 +53,10 @@ def check_fixture(pre_p1: dict[str, Any], post_p1: dict[str, Any], expected: dic
 
     survivors = list(post_p1.get("survivor_sample_idxs", []))
     survivor_set = set(survivors)
-    merged_groups = [set(group) for group in post_p1.get("merged_from_sample_idxs", [])]
+    merged_groups = [
+        {item["representative_sample_idx"] for item in group}
+        for group in post_p1.get("occurrences", [])
+    ]
     sample_to_group = {
         sample_idx: group
         for group in merged_groups

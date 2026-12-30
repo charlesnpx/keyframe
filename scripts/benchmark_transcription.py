@@ -135,7 +135,7 @@ def _artifact_summary(output_dir: Path) -> dict[str, bool]:
         "final_txt": (output_dir / "transcript.txt").is_file(),
         "final_json": final_json.is_file(),
         "speaker_labeled_final": labeled,
-        "frames_manifest": (output_dir / "frames" / "manifest.json").is_file(),
+        "frames_manifest": (output_dir / "frames" / "diagnostics" / "manifest.json").is_file(),
     }
 
 

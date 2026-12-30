@@ -22,11 +22,13 @@ def test_raw_transcript_checkpoint_round_trips_full_precision_and_unicode(tmp_pa
             "start": 0.1234567890123,
             "end": 1.9876543210987,
             "text": "déjà vu",
+            "words": [],
         },
         {
             "start": 2.0000000000001,
             "end": 3.1415926535897,
             "text": "東京 🎙️",
+            "words": [],
         },
     ]
     assert "\\u" not in path.read_text(encoding="utf-8")
@@ -84,7 +86,7 @@ def test_checkpoint_writers_reject_non_finite_timestamps_without_publishing(
     path.write_text("previous", encoding="utf-8")
     if checkpoint == "raw":
         writer = transcript.write_raw_transcript_checkpoint
-        rows = [{"start": value, "end": 1.0, "text": "bad"}]
+        rows = [{"start": value, "end": 1.0, "text": "bad", "words": []}]
     else:
         writer = transcript.write_diarization_checkpoint
         rows = [{"start": 0.0, "end": value, "speaker": "SPEAKER_00"}]
@@ -100,14 +102,15 @@ def test_checkpoint_writers_reject_non_finite_timestamps_without_publishing(
     "row",
     [
         None,
-        {"start": 0.0, "end": 1.0},
-        {"start": 0.0, "end": 1.0, "text": "ok", "speaker": "SPEAKER_00"},
-        {"start": True, "end": 1.0, "text": "bad bool"},
-        {"start": -1.0, "end": 1.0, "text": "negative"},
-        {"start": 1.0, "end": 1.0, "text": "zero duration"},
-        {"start": 2.0, "end": 1.0, "text": "backwards"},
-        {"start": 0.0, "end": 1.0, "text": "  "},
-        {"start": 0.0, "end": 1.0, "text": 42},
+        {"start": 0.0, "end": 1.0, "words": []},
+        {"start": 0.0, "end": 1.0, "text": "missing words"},
+        {"start": 0.0, "end": 1.0, "text": "ok", "words": [], "speaker": "SPEAKER_00"},
+        {"start": True, "end": 1.0, "text": "bad bool", "words": []},
+        {"start": -1.0, "end": 1.0, "text": "negative", "words": []},
+        {"start": 1.0, "end": 1.0, "text": "zero duration", "words": []},
+        {"start": 2.0, "end": 1.0, "text": "backwards", "words": []},
+        {"start": 0.0, "end": 1.0, "text": "  ", "words": []},
+        {"start": 0.0, "end": 1.0, "text": 42, "words": []},
     ],
 )
 def test_raw_checkpoint_rejects_malformed_rows(tmp_path, row):
@@ -119,8 +122,8 @@ def test_raw_checkpoint_rejects_overlapping_rows(tmp_path):
     with pytest.raises(transcript.CheckpointValidationError, match="overlaps"):
         transcript.write_raw_transcript_checkpoint(
             [
-                {"start": 0.0, "end": 2.0, "text": "first"},
-                {"start": 1.5, "end": 3.0, "text": "second"},
+                {"start": 0.0, "end": 2.0, "text": "first", "words": []},
+                {"start": 1.5, "end": 3.0, "text": "second", "words": []},
             ],
             tmp_path / "raw.json",
         )
@@ -163,9 +166,9 @@ def test_diarization_checkpoint_rejects_malformed_rows(tmp_path, row):
     [
         "not JSON",
         "{}",
-        '[{"start": 0, "start": 1, "end": 2, "text": "duplicate"}]',
-        '[{"start": NaN, "end": 2, "text": "non-finite"}]',
-        '[{"start": 0, "end": 2, "text": "ok", "extra": true}]',
+        '[{"start": 0, "start": 1, "end": 2, "text": "duplicate", "words": []}]',
+        '[{"start": NaN, "end": 2, "text": "non-finite", "words": []}]',
+        '[{"start": 0, "end": 2, "text": "ok", "words": [], "extra": true}]',
     ],
 )
 def test_raw_checkpoint_reader_rejects_corrupt_or_malformed_json(tmp_path, payload):
@@ -234,7 +237,7 @@ def test_atomic_checkpoint_replace_uses_unique_sibling_and_cleans_on_failure(
     assert temporary.parent == path.parent
     assert temporary.name.startswith(f"{path.name}.tmp-")
     assert destination == path
-    assert json.loads(staged_payload) == [{"start": 0.0, "end": 1.0, "text": "new"}]
+    assert json.loads(staged_payload) == [{"start": 0.0, "end": 1.0, "text": "new", "words": []}]
     assert path.read_text(encoding="utf-8") == "previous"
     assert not temporary.exists()
 
@@ -267,7 +270,7 @@ def test_huge_integer_writer_failure_uses_checkpoint_validation_contract(tmp_pat
 
     with pytest.raises(transcript.CheckpointValidationError, match="finite number"):
         transcript.write_raw_transcript_checkpoint(
-            [{"start": 10**400, "end": 10**400, "text": "huge"}],
+            [{"start": 10**400, "end": 10**400, "text": "huge", "words": []}],
             path,
         )
 
@@ -278,7 +281,7 @@ def test_huge_integer_reader_failure_uses_checkpoint_validation_contract(tmp_pat
     path = tmp_path / "transcript.raw.json"
     huge = "1" + ("0" * 400)
     path.write_text(
-        f'[{{"start": {huge}, "end": {huge}, "text": "huge"}}]',
+        f'[{{"start": {huge}, "end": {huge}, "text": "huge", "words": []}}]',
         encoding="utf-8",
     )
 
@@ -319,7 +322,7 @@ def test_final_writers_preserve_previous_output_and_cleanup_on_replace_failure(
     assert not temporary_paths[0].exists()
 
 
-def test_final_writer_formats_remain_byte_compatible(tmp_path):
+def test_final_writers_use_tenths_for_text_and_milliseconds_for_subtitles(tmp_path):
     segments = (
         transcript.TranscriptSegment(0.0004, 1.2346, "héllo", "SPEAKER_00"),
         transcript.TranscriptSegment(61.2, 62.0, "plain"),
@@ -335,8 +338,8 @@ def test_final_writer_formats_remain_byte_compatible(tmp_path):
     transcript.write_json(segments, js)
 
     assert txt.read_bytes() == (
-        "[00:00:00.000 --> 00:00:01.235]  SPEAKER_00  héllo\n"
-        "[00:01:01.200 --> 00:01:02.000]  plain\n"
+        "[00:00:00.0 --> 00:00:01.2]  SPEAKER_00  héllo\n"
+        "[00:01:01.2 --> 00:01:02.0]  plain\n"
     ).encode()
     assert srt.read_bytes() == (
         "1\n00:00:00,000 --> 00:00:01,235\nSPEAKER_00: héllo\n\n"

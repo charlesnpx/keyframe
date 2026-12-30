@@ -77,6 +77,15 @@ class _FakeEvent:
         return self.value
 
 
+def _timed_worker_segment():
+    return transcript.TranscriptSegment(
+        0.123456789,
+        1.987654321,
+        "worker",
+        words=(transcript.TranscriptWord(" worker", 0.123456789, 1.987654321),),
+    )
+
+
 def _spawn_test_worker(request, terminal_send, progress_queue, cancellation_event):
     mode = request["mode"]
     checkpoint = Path(request["checkpoint"])
@@ -93,7 +102,7 @@ def _spawn_test_worker(request, terminal_send, progress_queue, cancellation_even
             checkpoint.write_text("not valid JSON", encoding="utf-8")
         elif request["stage"] == "transcription":
             transcript.write_raw_transcript_checkpoint(
-                [transcript.TranscriptSegment(0.123456789, 1.987654321, "worker")],
+                [_timed_worker_segment()],
                 checkpoint,
             )
         else:
@@ -259,7 +268,7 @@ def test_spawned_worker_is_non_daemon_validated_and_promoted(tmp_path):
         with pytest.raises(TypeError):
             completion.metadata["language"] = "changed"
         assert completion.records == (
-            transcript.TranscriptSegment(0.123456789, 1.987654321, "worker"),
+            _timed_worker_segment(),
         )
         assert not handle.process.is_alive()
         assert before_launch <= handle.ended_at <= after_completion
@@ -515,7 +524,7 @@ def test_committed_raw_transcript_survives_later_diarization_failure(tmp_path):
 
     assert transcript.read_raw_transcript_checkpoint(
         output / "transcript.raw.json"
-    ) == (transcript.TranscriptSegment(0.123456789, 1.987654321, "worker"),)
+    ) == (_timed_worker_segment(),)
     assert not (output / "diarization.json").exists()
     assert not (output / "keyframe-run-partial").exists()
 
@@ -749,7 +758,7 @@ def test_interrupted_completed_promotion_is_reconciled_on_retry(tmp_path, monkey
 
         assert recovered.checkpoint_path == output / "transcript.raw.json"
         assert recovered.records == (
-            transcript.TranscriptSegment(0.123456789, 1.987654321, "worker"),
+            _timed_worker_segment(),
         )
         assert handle.wait() == recovered
 

@@ -1,6 +1,6 @@
 # keyframe
 
-Extract key frames and timestamped, optionally speaker-labeled transcripts from video files using CLIP, Florence-2, Whisper, and pyannote. All models run locally.
+Extract key frames and timestamped, optionally speaker-labeled transcripts from video files using OCR, CLIP, Whisper, and pyannote. All models run locally.
 
 ## Install
 
@@ -58,7 +58,6 @@ export SSL_CERT_FILE=/path/to/corporate-ca-bundle.crt
 
 These download automatically on first use and are cached:
 - **CLIP ViT-B-32** (~350MB) — image/text embeddings
-- **Florence-2-base** (~450MB) — frame captioning
 - **Whisper medium** (~1.4GB) -- MLX-Whisper on supported Apple Silicon Macs, `faster-whisper` (`float16`, CUDA) on Linux CUDA when available, OpenAI Whisper elsewhere
 - **pyannote speaker diarization** — segment-level speaker labels when `HF_TOKEN` is configured
 - **Isolated Linux PaddleOCR worker** -- `paddlepaddle==3.3.1` (or `paddlepaddle-gpu==3.3.1`) plus `paddleocr==3.8.0` provisioned automatically into a dedicated `uv venv` on the first Linux frame extraction
@@ -118,6 +117,30 @@ install), frame extraction stops with the repair command while
 `--transcript-only` remains available. macOS continues to use Apple Vision with
 no Paddle or `uv` setup.
 
+### Optional NVIDIA text recognition
+
+Linux x86-64 users with CUDA Paddle 3.3.1, PaddleOCR 3.8.0 and PaddleX 3.8.0
+can return the highest probability and its index directly from the GPU.
+The classifier uses the same weights and full softmax. This option reduces
+the data copied from GPU memory. It leaves frame selection settings unchanged.
+
+After a standard run caches the PP-OCRv6 medium recognition model, run the
+following from the source checkout with Python 3.11–3.13. Use a new directory
+outside the checkout. The builder checks both input and output files and
+copies the model parameters locally. It needs no network access.
+
+```bash
+graph="$HOME/.cache/keyframe/ocr-top1"
+python3 scripts/build_ocr_top1.py "$graph"
+KEYFRAME_OCR_TOP1_DIR="$graph" keyframe video.mp4 -o ./output-dir
+```
+
+Use `--source PATH` on the builder for a different local model cache.
+The graph directory passed to Keyframe must be absolute. Look for
+`GPU top-1 OCR decoded` in the log to confirm use. Leave the variable unset
+for standard OCR. If the graph fails validation, the worker uses standard
+OCR. Apple Vision and CPU OCR do not use this graph.
+
 ## Usage
 
 ### Full extraction (frames + transcript)
@@ -127,11 +150,51 @@ keyframe video.mp4
 keyframe video.mp4 -o ./output-dir
 ```
 
+### Read speech while frames are still processing
+
+For a full extraction, launch the command as a background job and keep its
+log open. Give each job a fresh log and output directory. Keyframe flushes a
+line with a JSON object after each available speech milestone. Match its
+`directory` and `run_id` to this job. In queue mode these lines go to stderr.
+
+* `[speech] words` means you can search `transcript.raw.json` for words and
+  times. Speaker assignment is pending. This line is optional.
+* `[speech] ready` means all listed transcript files are ready to read.
+  Check `segments`, `labeled` and `mixed` before attributing speech. A job
+  with no speech or no usable speaker labels can still reach this point.
+
+You can inspect a time immediately with `keyframe look video.mp4 --at 02:10.5 --count 6`.
+Use the original video for that lookup. Wait for a successful full extraction
+before using the folder for saved images, OCR, evidence or timeline queries.
+Earlier files can survive in a reused folder, and frame processing can fail
+after speech succeeds. Always check the command's final status.
+
 ### Frames only
 
 ```bash
 keyframe video.mp4 --frames-only
 ```
+
+### Inspect a moment
+
+```bash
+keyframe look video.mp4 --at 02:10.5
+keyframe look video.mp4 --at 02:10.5 --count 6
+keyframe look ./extraction --range 02:10 02:20 --max-frames 12 --json
+keyframe evidence ./extraction --at 02:10.5
+keyframe evidence ./extraction --range 02:10 02:20
+```
+
+An extraction folder must contain a timeline pointing to the original video.
+You can also pass a relocated video directly. Times accept seconds, MM:SS
+or HH:MM:SS.s. A point query returns the first frame at or after that time.
+A range covers up to 60 seconds at two samples per second, including an
+aligned endpoint. The first sample and the largest local changes are kept
+in capture order. The default limit is 12 images including the first. Check
+the reported omitted times with a narrower range. Small changes and events
+between samples can be missed. Every request creates its own directory in
+the system temporary folder or under `-o`. This command uses FFmpeg and
+image comparisons without loading models.
 
 ### Transcript only
 
@@ -225,11 +288,12 @@ $keyframe ~/Downloads/meeting-recording.mp4
 | `--frames-only` | | Skip transcript extraction |
 | `--transcript-only` | | Skip frame extraction |
 | `-i, --sample-interval` | `0.5` | Sample one frame every N seconds |
-| `-c, --pass1-clusters` | `15` | CLIP over-segmentation clusters (1-64) |
+| `-c, --pass1-clusters` | `15` | CLIP moments that can be added between stable screens (1-64) |
 | `--max-clustering-memory-mb` | `2048` | Memory admission limit for each isolated average-linkage worker |
 | `--max-frame-cache-mb` | `8192` | Maximum size of the temporary, lossless candidate-frame cache |
 | `--frame-cache-dir` | OS temp directory | Override the directory used for the temporary candidate-frame cache |
-| `-t, --similarity-threshold` | `0.85` | Deprecated no-op; deterministic merge vetoes are used |
+| `--max-images` | `400` | Maximum number of saved images; the log lists the time of each screen over the limit |
+| `--debug-qa-targets` | off | JSON target windows for diagnosing missed images |
 | `-w, --whisper-model` | `medium` | Whisper model: tiny/base/small/medium/large |
 | `--transcript-format` | `txt` | Output format: txt/srt/vtt/json |
 | `--transcription-backend` | `auto` | Transcription backend: auto/mlx/faster-whisper/whisper |
@@ -239,13 +303,13 @@ $keyframe ~/Downloads/meeting-recording.mp4
 
 ## How it works
 
-### Key frame extraction (two-pass)
+### Key frame extraction
 
-1. **Pass 1 (streaming CLIP + dHash):** Sample frames at 0.5s intervals, compute compact dHash/metric metadata and CLIP vectors in bounded batches, allocate more clusters to visually novel scenes, and pick scored representatives. Source-resolution frames are released immediately.
+1. **Pass 1 (sampling):** Decode one frame every 0.5 seconds and compare it with the previous sample and with the last stable screen. A small copy finds large changes by region. The full-size frame finds small changes. A screen that stays for about one second becomes a stable period. The saved image of a period is a sample in which no control is covered and nothing moves. Of equal samples, it is the one nearest to the middle. Areas that change all the time, such as a camera tile or a countdown, do not start new periods. CLIP vectors are made from small crops.
 
-2. **Pass 2 (candidate cache + Florence-2 + OCR):** Re-decode only the finite candidate union into a private, lossless cache under the OS temporary directory (or `--frame-cache-dir`), verify it against the first-pass blake2b metadata, then caption and OCR in bounded batches before deterministic dedupe. On Linux x86-64, OCR runs in the isolated PaddleOCR worker subprocess on the selected `gpu:N` or `cpu` device and exits between stages to release VRAM; if GPU initialization or its first prediction fails and succeeds on CPU, that frame is retried once and the run continues on CPU. On macOS, Apple Vision handles OCR directly with no Paddle or `uv` setup.
+2. **Small changes:** OCR reads only the changed area, before and after. A real change to a number, ID, status or control label makes a new screen. Look-alike characters count as equal.
 
-Scrolling a data table (visually different but semantically identical) gets collapsed, while a dropdown opening (visually similar but semantically distinct) gets preserved.
+3. **Selection:** Periods of the same screen are joined, and each period keeps its own time. One full-size image of each screen goes into a private, lossless cache under the OS temporary directory (or `--frame-cache-dir`), and OCR reads it once. A short screen with no new text is dropped, then the image limit is applied. On Linux x86-64, OCR runs in the isolated PaddleOCR worker subprocess on the selected `gpu:N` or `cpu` device and exits between stages to release VRAM; if GPU initialization or its first prediction fails and succeeds on CPU, that frame is retried once and the run continues on CPU. On macOS, Apple Vision handles OCR directly with no Paddle or `uv` setup.
 
 ### Transcript extraction
 
@@ -258,9 +322,10 @@ PyTorch MPS is not used for transcription because it was only marginally faster
 and materially changed the tested transcript.
 
 When `HF_TOKEN` is set, pyannote detects speakers with
-`pyannote/speaker-diarization-community-1`, and Keyframe assigns a dominant
-speaker label to each Whisper segment based on diarization overlap. When a
-lightweight pre-check confirms a single speaker, Keyframe skips full speaker
+`pyannote/speaker-diarization-community-1`. Keyframe assigns words to
+speaker turns by the duration of their overlap, then splits the transcript
+at speaker changes. It smooths brief isolated flips within a phrase.
+When a lightweight pre-check confirms a single speaker, Keyframe skips full speaker
 clustering and labels the recording as `SPEAKER_00`. Speaker
 detection shows stage-prefixed progress after model loading and audio decoding.
 On Darwin ARM64, automatic speaker detection prefers Torch MPS; elsewhere it
@@ -291,7 +356,7 @@ again before any CPU diarization fallback. CPU diarization can overlap
 MPS/CUDA frames when current pressure admits it; if MPS fails while independent
 CPU frame work is already running, the CPU retry starts after those frames.
 Linux frame scheduling accounts for the Paddle OCR device separately from the
-Torch CLIP/Florence device, so GPU OCR remains mutually exclusive with another
+Torch CLIP device, so GPU OCR remains mutually exclusive with another
 stage using that CUDA device even when Torch frame models run on CPU.
 `parallel` may override
 CPU-count and memory admission with a warning, but never shared-accelerator
@@ -302,8 +367,10 @@ five full-run critical paths:
 `max(T + F, D) + M + E`, `max(T, D) + F + M + E`,
 `T + max(D, F) + M + E`, `T + D + F + M + E`, or
 `T + F + M + E`. Here `T`, `D`, and `F` are transcription, diarization, and
-frame intervals; `M` is speaker merge/output writing and `E` is manifest
-enrichment/promotion. A failed MPS attempt is represented separately as `R`;
+frame intervals. `M` counts only speaker merge and output time outside the
+frame intervals. If they overlap, `speech_publication` reports the full merge
+and write time. `E` is timeline assembly and frame publication. A failed MPS
+attempt is represented separately as `R`. Then
 ten retry-aware expressions also cover a failed MPS attempt overlapping CPU
 frames before the CPU retry begins. The scheduler derives
 the expression from recorded stage intervals rather than inferring overlap from
@@ -311,39 +378,127 @@ launch intent.
 
 The raw transcript checkpoint is atomically published as soon as transcription
 finishes, before speaker assignment. A later diarization or frame failure does
-not erase that completed checkpoint. Final transcript formats retain their
-existing schemas and millisecond formatting.
+not erase that completed checkpoint. The raw checkpoint keeps each word and
+its timing. The timeline and final transcripts omit word lists.
 
-Speaker labels use raw pyannote labels such as `SPEAKER_00`. TXT output places the label after the timestamp, SRT/VTT prefix each caption, and JSON includes `speaker` only on labeled segments.
+Speaker labels such as `SPEAKER_00` are local to one recording. When voices
+overlap for at least 0.75 seconds and a quarter of the spoken time, or half of the
+words lack usable timing, text output marks the segment `[mixed]` and JSON includes
+`"mixed": true`. Shorter overlaps have no mark. Check the recording
+before attributing a statement in one of these segments to a specific person.
+
+## Reading an extraction
+
+Start with `timeline.txt`. Search for the relevant words or times and read the
+surrounding lines. Each S row is speech. One row joins up to 20 seconds from the
+same speaker when no image or gap falls inside it. Gaps longer than two seconds
+between transcript segments get a marker. Verify the audio before concluding
+a speaker stopped. Each F row names one lossless image,
+with capture time rounded to tenths. For precise times, use `evidence` on a surrounding range and match the image ID. Open the file before
+describing the screen. Speech may refer to a past or future screen.
+
+The short text beside an image is a fallible OCR difference from the previous
+capture. A likely new page gets a heading. Search `ocr.txt` for the full text
+by image ID or to locate a control, number or label. An image gap of 30 seconds
+or longer gets an explicit marker. Even a shorter gap can hide a change.
+Use `keyframe look VIDEO --range START END` to check the original. It returns
+large changes as images and lists the times of possible small changes, such as
+one digit. Compare those times with `--at`. The first half-second bucket starts
+at START. Each nonempty bucket contributes its first decoded frame. The tool
+then ranks those samples by changes in brightness and color. With `--json`,
+`sample_times` lists all samples and `frames` lists the images returned.
+A change can fall between samples or be missed by the ranking step.
+
+Once a transition is located, use `keyframe look VIDEO --at 12.48 --count 6`
+to read up to six successive decoded frames starting at or after 12.48 seconds.
+This bypasses ranking and preserves repeated frames. Use 1–12 frames, within
+60 seconds of the request. Cite only the filenames and times you checked.
+If displayed times coincide, report the frame order and the tie.
+A later first frame leaves the intervening time unverified.
+
+`not saved` rows list screen changes without their own image. Each has a reason:
+
+| Reason | What it means |
+|---|---|
+| `similar picture F012` | An approximate comparison found no confirmed difference from F012. Small details can differ |
+| `text only F012` | Only the recognized text matches. The picture can differ |
+| `over image limit` | A distinct state that `--max-images` removed, with the most similar image |
+| `partly loaded` | Much less text than the named image, and nothing new |
+| `possible change` | Pixels without text changed. Nothing confirms a new state |
+| `control covered` | The cursor covered a checkbox or option that then had a new state. The time of the click is not known |
+| `brief` | The screen did not stay still for long enough |
+
+A row shows at most five times. `3 times to 00:02:10.0` means that one entry joins three
+separate events. To find the images for a time, use `keyframe evidence FOLDER --at TIME` or
+`--range START END`. It reads the manifest and does not need the video:
+
+| Result | What it means |
+|---|---|
+| `captured` | An image of that time. Only this shows the screen at the time itself |
+| `lead only` | An image of another time, with the estimated period that an approximate comparison of pictures, or of text only, links to it. `uncertain` names listed changes in the same period |
+| `not saved` | Each change without its own image, with its period, reason and place |
+| `no linked image` | Times without a capture or similarity lead. A square bracket includes the endpoint and a parenthesis excludes it |
+| `nearest` | The captures before and after, if no image is linked. They can show other screens |
+
+A similarity lead verifies the image at its own capture time. A second visit needs
+a separate observation. Use `keyframe look --at` with the source and cite the actual
+returned time, which can be later than requested. Range searches select from
+half-second samples and can miss brief changes. If no change is listed, a change
+can still have been missed.
+Periods include their start and exclude their end. A point link applies only to that instant.
+For a range, `--json` gives the boundary flags in `uncovered_intervals`. A link alone
+cannot establish that a state persisted. If only samples were checked, say “I saw
+no dialog in the frames I checked. It could have appeared between them.”
 
 ## Output structure
 
 ```
 output_dir/
+  timeline.txt
+  ocr.txt
   frames/
-    frame_000008_0.50s.png
-    frame_000296_18.48s.png
-    ...
-    captions.json           # Florence-2 captions + merge metadata
-    manifest.json           # Deterministic frame triage index
-  sampling.checkpoint.npz   # Durable Pass 1 sampling checkpoint for retry reuse
-  transcript.raw.json       # Full-precision start/end/text checkpoint
-  diarization.json          # Full-precision start/end/speaker checkpoint, when run
-  transcript.txt            # Timestamped transcript, speaker-labeled when available
-  transcript.json           # Machine-readable transcript, includes speaker when available
+    F001_00-00-00.5.webp
+    F002_00-00-18.5.webp
+    diagnostics/
+      manifest.json
+  sampling.checkpoint.npz
+  transcript.raw.json
+  diarization.json
+  transcript.txt
+  transcript.json
 ```
 
-`sampling.checkpoint.npz` is a durable Pass 1 sampling checkpoint reused on retry
-when the video and Pass 1 settings match. `transcript.raw.json` is durable once
-transcription succeeds. `diarization.json` is published only for the current
-successful speaker-detection run. In full extraction, frames, captions, and the
-manifest are staged as one generation and replace the public `frames/` directory
-only after validation and transcript-window enrichment complete.
+The available files depend on the extraction mode. The sampling checkpoint is
+reusable when the source and first-pass settings match. The raw transcript is
+saved before speaker assignment. Diarization results belong to the current run.
+Machine-readable times retain precision and subtitles follow their own formats.
+The diagnostics distinguish capture timestamps from repeated occurrences,
+each with its interval, representative and match reason. Repeated occurrences
+do not prove that all visible details match. Indexes and images are staged
+and checked before publication.
+
+## Diagnosing missed images
+
+Create a local JSON file with entries like this one.
+
+```json
+{"targets": [{"time": 75.5, "tolerance": 0.5, "label": "dialog"}]}
+```
+
+Run `keyframe video.mp4 --frames-only --debug-qa-targets targets.json -o run`.
+See `run/frames/diagnostics/debug_qa_trace.json`. Times and tolerances are in
+seconds. `captured` means a saved image falls in the window. Check the actual
+image. A repeated period of a saved screen does not count as a capture. For a miss,
+`cause` and `cause_detail` name the step that lost it, and `stable_screens` lists
+the stable periods in the window.
+
+When rerunning with a different image limit, copy the sampling checkpoint
+to a new output directory to preserve the first result. Keyframe verifies the
+source and sampling settings before reusing it.
 
 ## Tips
 
 - For UI recordings with many important states: try `--pass1-clusters 20`
 - Default transcription uses `--whisper-model medium` and `--transcription-backend auto`
 - Use `--no-speaker-detection` when you want an unlabeled transcript or do not want to use `HF_TOKEN`
-- Florence-2 uses `florence-community/Florence-2-base` (native transformers support). The original `microsoft/Florence-2-base` weights are broken with transformers 4.50+.
-- CLIP model is used for image embedding; deterministic OCR/dHash merge logic handles final dedupe.
+- CLIP adds images for visual changes between stable screens; text comparison decides the final selection.

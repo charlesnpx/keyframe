@@ -7,6 +7,8 @@ Usage:
     keyframe video.mp4 -o ./output
     keyframe video.mp4 --frames-only
     keyframe video.mp4 --transcript-only
+    keyframe look video.mp4 --range 00:04 00:12
+    keyframe evidence ./extraction --at 00:04
     keyframe batch video1.mp4 video2.mp4
     keyframe batch --from-stdin
     keyframe install-skills
@@ -248,11 +250,10 @@ def _frame_config(
     return KeyframeExtractionConfig(
         sample_interval=args.sample_interval,
         pass1_clusters=args.pass1_clusters,
-        similarity_threshold=args.similarity_threshold,
         device=device,
         ocr_device=ocr_device,
         paddle_runtime=paddle_runtime,
-        max_output_frames=getattr(args, "max_output_frames", None),
+        max_images=getattr(args, "max_images", 400),
         max_clustering_memory_mb=getattr(args, "max_clustering_memory_mb", 2048),
         max_frame_cache_mb=getattr(args, "max_frame_cache_mb", 8192),
         frame_cache_dir=(
@@ -354,12 +355,12 @@ def _run_decode_phase(
     cancel_event=None,
 ):
     from keyframe.pipeline.context import make_context
-    from keyframe.pipeline.orchestrator import DecodeAndMetricsPhase
+    from keyframe.pipeline.orchestrator import DecodePhase
     from keyframe.pipeline.trace import NoOpTraceSink
 
     cfg = _frame_config(args, device=frame_device)
     effective_spill_dir = spill_dir if spill_dir is not None else cfg.frame_cache_dir
-    phase = DecodeAndMetricsPhase(
+    phase = DecodePhase(
         spill_dir=effective_spill_dir,
         cancel_check=(cancel_event.is_set if cancel_event is not None else None),
     )
@@ -482,7 +483,6 @@ def _run_full_pipeline(
 
             active_preloader = ModelPreloader(
                 device=frame_device,
-                need_florence=True,
                 need_ocr=True,
                 ocr_device=effective_ocr_device or "cpu",
                 paddle_runtime=effective_paddle_runtime,
@@ -704,6 +704,8 @@ def _build_extract_parser() -> argparse.ArgumentParser:
                     "  keyframe video.mp4\n"
                     "  keyframe extract video.mp4\n"
                     "  keyframe video.mp4 -o ./output\n"
+                    "  keyframe look video.mp4 --range 00:04 00:12\n"
+                    "  keyframe evidence ./extraction --at 00:04\n"
                     "  keyframe batch video1.mp4 video2.mp4\n"
                     "  keyframe batch --from-stdin\n"
                     "  keyframe setup-paddle\n"
@@ -892,12 +894,83 @@ def cmd_setup_paddle(args) -> int:
     return exit_code
 
 
+def _cmd_look(argv: list[str]) -> None:
+    from keyframe.look import MAX_RANGE_SECONDS, look, parse_time
+
+    parser = argparse.ArgumentParser(
+        prog="keyframe look",
+        description="Read original frames without loading models. Times are elapsed seconds, MM:SS or HH:MM:SS.s.",
+    )
+    parser.add_argument("video", type=Path, help="Source video or extraction folder with timeline.txt")
+    when = parser.add_mutually_exclusive_group(required=True)
+    when.add_argument("--at", type=parse_time, metavar="TIME", help="First frame at or after TIME")
+    when.add_argument(
+        "--range", type=parse_time, nargs=2, metavar=("START", "END"),
+        help=f"Sample half-second buckets from START through END, up to {MAX_RANGE_SECONDS} seconds",
+    )
+    parser.add_argument("--count", type=_positive_int_arg,
+                        help="With --at, return up to N consecutive decoded frames (1–12, within 60 seconds)")
+    parser.add_argument("--max-frames", type=_positive_int_arg, default=12,
+                        help="Keep the first frame and largest changes (default 12 total)")
+    parser.add_argument("-o", "--output", type=Path, help="Parent of a new result folder (default system temp)")
+    parser.add_argument("--json", action="store_true", help="Print machine-readable results")
+    args = parser.parse_args(argv)
+    if args.count is not None and args.at is None:
+        parser.error("--count requires --at")
+    start, end = args.range or (args.at, None)
+    try:
+        result = look(args.video, start=start, end=end, limit=args.max_frames,
+                      output=args.output, count=args.count)
+    except (OSError, ValueError) as exc:
+        parser.error(str(exc))
+    if args.json:
+        print(json.dumps(result))
+    else:
+        for frame in result["frames"]:
+            print(frame["time"], frame["path"], sep="  ")
+        for notice in result["notices"]:
+            print(notice)
+        if result["omitted_count"]:
+            print("Omitted times:", ", ".join(result["omitted_times"]))
+        if result["small_change_times"]:
+            print("Possible small changes:", ", ".join(result["small_change_times"]))
+
+
+def _cmd_evidence(argv: list[str]) -> None:
+    from keyframe.evidence import find_evidence, format_evidence
+    from keyframe.look import parse_time
+
+    parser = argparse.ArgumentParser(
+        prog="keyframe evidence",
+        description="Find the saved images for a time or a range, without the video. "
+                    "'captured' is an image of that time. 'lead only' is an image that an approximate comparison "
+                    "of pictures or text links to that time. 'not saved' is a change without its own image.",
+    )
+    parser.add_argument("folder", type=Path, help="Extraction folder")
+    when = parser.add_mutually_exclusive_group(required=True)
+    when.add_argument("--at", type=parse_time, metavar="TIME", help="One moment")
+    when.add_argument("--range", type=parse_time, nargs=2, metavar=("START", "END"), help="A range of any length")
+    parser.add_argument("--json", action="store_true", help="Print machine-readable results")
+    args = parser.parse_args(argv)
+    try:
+        found = find_evidence(args.folder, *(args.range or (args.at, args.at)))
+    except (OSError, ValueError) as exc:
+        parser.error(str(exc))
+    print(json.dumps(found) if args.json else format_evidence(found))
+
+
 def main():
     for stream in (sys.stdout, sys.stderr):
         reconfigure = getattr(stream, "reconfigure", None)
         if reconfigure is not None:
             reconfigure(line_buffering=True)
-    # Check for `install-skills` subcommand first
+    if len(sys.argv) > 1 and sys.argv[1] == "look":
+        _cmd_look(sys.argv[2:])
+        return
+    if len(sys.argv) > 1 and sys.argv[1] == "evidence":
+        _cmd_evidence(sys.argv[2:])
+        return
+
     if len(sys.argv) > 1 and sys.argv[1] == "install-skills":
         parser = argparse.ArgumentParser(prog="keyframe install-skills")
         parser.add_argument("--target", choices=["claude", "codex", "tools", "all"], default="all")
@@ -962,10 +1035,8 @@ def _add_shared_extract_flags(parser, *, batch_mode: bool = False):
                         help="Maximum lossless candidate cache size in MiB (default: 8192)")
     parser.add_argument("--frame-cache-dir", default=None,
                         help="Directory for temporary candidate frames (default: the OS temp directory)")
-    parser.add_argument("--similarity-threshold", "-t", type=_probability_arg, default=0.85,
-                        help="Deprecated no-op; deterministic merge vetoes are used")
-    parser.add_argument("--max-output-frames", type=_positive_int_arg, default=None,
-                        help="Optional final frame cap applied after scoring and dedupe")
+    parser.add_argument("--max-images", type=_positive_int_arg, default=400,
+                        help="Maximum number of saved images (default: 400)")
     parser.add_argument("--verbose-trace", action="store_true",
                         help="Write structured pipeline trace snapshots for debugging")
     parser.add_argument("--debug-qa-targets", default=None,

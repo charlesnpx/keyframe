@@ -17,20 +17,16 @@ from numpy.lib import format as np_format
 
 from keyframe.artifacts import atomic_write_binary, sampling_checkpoint_path
 from keyframe.pipeline.config import KeyframeExtractionConfig
-from keyframe.pipeline.contracts import (
-    FeatureOutput,
-    FrameStore,
-    SampleTable,
-    SamplingOutput,
-)
-from keyframe.visual import FrameMetricTable
+from keyframe.pipeline.contracts import FeatureOutput, SampleTable
+from keyframe.pipeline.screens import Crop, Screen
 
 
-SAMPLING_CHECKPOINT_SCHEMA_VERSION = 1
+SAMPLING_CHECKPOINT_SCHEMA_VERSION = 4
 _FINGERPRINT_CHUNK_BYTES = 64 * 1024
 _METADATA_MEMBER = "metadata.json"
 _CLIP_EMBEDDINGS_MEMBER = "clip_embeddings.npy"
-_METRIC_FIELDS: tuple[str, ...] = tuple(FrameMetricTable.__dataclass_fields__)
+_CROPS_MEMBER = "crops.bin"
+_MEMBERS = {_METADATA_MEMBER, _CLIP_EMBEDDINGS_MEMBER, _CROPS_MEMBER}
 
 _VIDEO_MISMATCH_LABELS: tuple[tuple[str, str], ...] = (
     ("resolved_path", "video path changed"),
@@ -40,8 +36,6 @@ _VIDEO_MISMATCH_LABELS: tuple[tuple[str, str], ...] = (
 )
 _SETTINGS_KEYS: tuple[str, ...] = (
     "sample_interval",
-    "scene_detect_max_fps",
-    "scene_threshold",
     "video_timing",
 )
 
@@ -107,28 +101,13 @@ def video_identity(video_path: str | Path) -> dict[str, Any]:
 
 
 def pass1_settings_key(config: KeyframeExtractionConfig) -> dict[str, Any]:
-    """Return the normalized Pass 1 settings that determine SamplingOutput and FeatureOutput."""
+    """Return the normalized Pass 1 settings that determine the samples and screens."""
     return {
         "sample_interval": float(config.sample_interval),
         "video_timing": (
             config.video_timing.to_dict() if config.video_timing is not None else None
         ),
-        "scene_detect_max_fps": float(config.scene_detect_max_fps),
-        "scene_threshold": float(config.scene_threshold),
     }
-
-
-def _expected_archive_members(
-    *,
-    has_clip_embeddings: bool,
-    has_frame_metrics: bool,
-) -> set[str]:
-    members = {_METADATA_MEMBER}
-    if has_clip_embeddings:
-        members.add(_CLIP_EMBEDDINGS_MEMBER)
-    if has_frame_metrics:
-        members.update(f"frame_metrics/{field_name}.npy" for field_name in _METRIC_FIELDS)
-    return members
 
 
 def _open_and_validate_header(
@@ -184,16 +163,7 @@ def _open_and_validate_header(
             if saved_settings.get(field_name) != expected_settings[field_name]:
                 raise SamplingCheckpointMismatch(f"{field_name} changed")
 
-        has_clip_embeddings = features_meta.get("has_clip_embeddings")
-        has_frame_metrics = features_meta.get("has_frame_metrics")
-        if type(has_clip_embeddings) is not bool or type(has_frame_metrics) is not bool:
-            raise SamplingCheckpointError("checkpoint feature flags must be booleans")
-
-        expected_members = _expected_archive_members(
-            has_clip_embeddings=has_clip_embeddings,
-            has_frame_metrics=has_frame_metrics,
-        )
-        if set(zf.namelist()) != expected_members:
+        if set(zf.namelist()) != _MEMBERS:
             raise SamplingCheckpointError(
                 "sampling checkpoint archive members do not match metadata"
             )
@@ -227,46 +197,38 @@ def write_sampling_checkpoint(
     *,
     video_path: str | Path,
     config: KeyframeExtractionConfig,
-    sampling: SamplingOutput,
+    samples: SampleTable,
     features: FeatureOutput,
 ) -> Path:
-    """Atomically write Pass 1 SamplingOutput and FeatureOutput to a durable checkpoint."""
+    """Atomically write the Pass 1 samples and screens to a durable checkpoint."""
     video_info = video_identity(video_path)
     settings = pass1_settings_key(config)
 
-    clip_array = (
-        None if features.clip_embeddings is None else np.asarray(features.clip_embeddings)
-    )
-    metric_arrays = (
-        None
-        if features.frame_metrics is None
-        else {
-            field_name: np.asarray(getattr(features.frame_metrics, field_name))
-            for field_name in _METRIC_FIELDS
-        }
-    )
-
+    images: list[bytes] = []
+    screens = []
+    for screen in features.screens:
+        crops = []
+        for crop in screen.crops:
+            images += [crop.before, crop.after]
+            crops.append([*crop.area, *crop.origin, len(crop.before), len(crop.after), crop.states, crop.hidden_from])
+        screens.append([
+            screen.first, screen.last, screen.start, screen.end, screen.sample, screen.base, crops, screen.clear,
+        ])
     metadata = {
         "schema_version": SAMPLING_CHECKPOINT_SCHEMA_VERSION,
         "video": video_info,
         "settings": settings,
         "sampling": {
-            "timestamps": [float(ts) for ts in sampling.samples.timestamps],
-            "frame_indices": [int(idx) for idx in sampling.samples.frame_indices],
+            "timestamps": samples.timestamps,
+            "frame_indices": samples.frame_indices,
+            "frame_sizes": samples.frame_sizes,
+            "checksums": samples.checksums,
+            "origin_seconds": samples.origin_seconds,
         },
         "features": {
-            "dhashes": [int(h) for h in features.dhashes],
-            "source_sharpness": [float(val) for val in features.source_sharpness],
-            "pixel_digests": [str(digest) for digest in features.pixel_digests],
-            "frame_sizes": [[int(w), int(h)] for w, h in features.frame_sizes],
-            "sampling_timing": dict(features.sampling_timing),
-            "detected_scenes": (
-                None
-                if features.detected_scenes is None
-                else [[int(s), int(e)] for s, e in features.detected_scenes]
-            ),
-            "has_clip_embeddings": clip_array is not None,
-            "has_frame_metrics": metric_arrays is not None,
+            "screens": screens,
+            "brief": features.brief,
+            "sampling_timing": features.sampling_timing,
         },
     }
     metadata_bytes = json.dumps(
@@ -281,15 +243,11 @@ def write_sampling_checkpoint(
     def _write_archive(handle: Any) -> None:
         with zipfile.ZipFile(handle, mode="w", compression=zipfile.ZIP_STORED) as zf:
             zf.writestr(_METADATA_MEMBER, metadata_bytes)
-            if clip_array is not None:
-                with zf.open(_CLIP_EMBEDDINGS_MEMBER, "w", force_zip64=True) as entry:
-                    np_format.write_array(entry, clip_array, allow_pickle=False)
-            if metric_arrays is not None:
-                for field_name in _METRIC_FIELDS:
-                    with zf.open(
-                        f"frame_metrics/{field_name}.npy", "w", force_zip64=True
-                    ) as entry:
-                        np_format.write_array(entry, metric_arrays[field_name], allow_pickle=False)
+            with zf.open(_CLIP_EMBEDDINGS_MEMBER, "w", force_zip64=True) as entry:
+                np_format.write_array(entry, np.asarray(features.clip_embeddings), allow_pickle=False)
+            with zf.open(_CROPS_MEMBER, "w", force_zip64=True) as entry:
+                for image in images:
+                    entry.write(image)
 
     return atomic_write_binary(target, _write_archive)
 
@@ -299,7 +257,7 @@ def load_sampling_checkpoint(
     *,
     video_path: str | Path,
     config: KeyframeExtractionConfig,
-) -> tuple[SamplingOutput, FeatureOutput]:
+) -> tuple[SampleTable, FeatureOutput]:
     """Load and validate a Pass 1 sampling checkpoint."""
     checkpoint = Path(path)
     if not checkpoint.exists():
@@ -316,72 +274,60 @@ def load_sampling_checkpoint(
         expected_settings=expected_settings,
     )
     with zf:
+        clip_embeddings = _read_npy_member(zf, _CLIP_EMBEDDINGS_MEMBER)
         try:
-            timestamps = [float(ts) for ts in sampling_meta["timestamps"]]
-            frame_indices = [int(idx) for idx in sampling_meta["frame_indices"]]
-            dhashes = [int(h) for h in features_meta["dhashes"]]
-            source_sharpness = [float(val) for val in features_meta["source_sharpness"]]
-            pixel_digests = [str(digest) for digest in features_meta["pixel_digests"]]
-            frame_sizes = [(int(w), int(h)) for w, h in features_meta["frame_sizes"]]
-            sampling_timing = dict(features_meta["sampling_timing"])
-            raw_scenes = features_meta["detected_scenes"]
-            detected_scenes = (
-                None if raw_scenes is None else [(int(s), int(e)) for s, e in raw_scenes]
+            data = zf.read(_CROPS_MEMBER)
+        except (OSError, EOFError, zipfile.BadZipFile, zlib.error) as exc:
+            raise SamplingCheckpointError(f"sampling checkpoint crops are unreadable: {exc}") from exc
+
+    position = 0
+
+    def take(size: int) -> bytes:
+        nonlocal position
+        position += size
+        return data[position - size:position]
+
+    try:
+        samples = SampleTable(
+            [float(value) for value in sampling_meta["timestamps"]],
+            [int(value) for value in sampling_meta["frame_indices"]],
+            [(int(width), int(height)) for width, height in sampling_meta["frame_sizes"]],
+            [int(value) for value in sampling_meta["checksums"]],
+            None if sampling_meta["origin_seconds"] is None else float(sampling_meta["origin_seconds"]),
+        )
+        screens = [
+            Screen(
+                int(first), int(last), float(start), float(end), int(sample),
+                None if base is None else int(base),
+                tuple(
+                    Crop((left, top, right, bottom), take(before), take(after), (x, y),
+                         tuple(states) if states else None, hidden_from)
+                    for left, top, right, bottom, x, y, before, after, states, hidden_from in crops
+                ),
+                bool(clear),
             )
-        except (KeyError, TypeError, ValueError) as exc:
-            raise SamplingCheckpointError(f"invalid checkpoint payload: {exc}") from exc
+            for first, last, start, end, sample, base, crops, clear in features_meta["screens"]
+        ]
+        brief = [(int(first), int(last)) for first, last in features_meta["brief"]]
+        sampling_timing = dict(features_meta["sampling_timing"])
+    except (KeyError, TypeError, ValueError) as exc:
+        raise SamplingCheckpointError(f"invalid checkpoint payload: {exc}") from exc
 
-        sample_count = len(timestamps)
-        if len(frame_indices) != sample_count or len(dhashes) != sample_count:
-            raise SamplingCheckpointError("checkpoint sample list lengths do not match")
-        if (
-            len(source_sharpness) not in (0, sample_count)
-            or len(pixel_digests) not in (0, sample_count)
-            or len(frame_sizes) not in (0, sample_count)
-        ):
-            raise SamplingCheckpointError("checkpoint optional list lengths do not match")
-
-        clip_embeddings: np.ndarray | None = None
-        if features_meta["has_clip_embeddings"]:
-            clip_embeddings = _read_npy_member(zf, _CLIP_EMBEDDINGS_MEMBER)
-            if clip_embeddings.ndim != 2 or clip_embeddings.shape[0] != sample_count:
-                raise SamplingCheckpointError(
-                    "clip_embeddings array shape does not match sample count"
-                )
-
-        frame_metrics: FrameMetricTable | None = None
-        if features_meta["has_frame_metrics"]:
-            loaded_metrics: dict[str, np.ndarray] = {}
-            for field_name in _METRIC_FIELDS:
-                arr = _read_npy_member(zf, f"frame_metrics/{field_name}.npy")
-                if not (
-                    (arr.ndim == 1 and arr.shape == (sample_count,))
-                    or (arr.ndim == 3 and arr.shape[0] in (0, sample_count))
-                ):
-                    raise SamplingCheckpointError(
-                        f"frame_metrics.{field_name} has invalid shape {arr.shape}"
-                    )
-                loaded_metrics[field_name] = arr
-            frame_metrics = FrameMetricTable(**loaded_metrics)
-
-    sampling = SamplingOutput(
-        frame_store=FrameStore(frames=[]),
-        samples=SampleTable(
-            timestamps=timestamps,
-            frame_indices=frame_indices,
-        ),
-    )
-    features = FeatureOutput(
-        dhashes=dhashes,
-        clip_embeddings=clip_embeddings,
-        frame_metrics=frame_metrics,
-        source_sharpness=source_sharpness,
-        pixel_digests=pixel_digests,
-        frame_sizes=frame_sizes,
-        sampling_timing=sampling_timing,
-        detected_scenes=detected_scenes,
-    )
-    return sampling, features
+    count = samples.sample_count
+    if any(len(row) != count for row in (samples.frame_indices, samples.frame_sizes, samples.checksums)):
+        raise SamplingCheckpointError("checkpoint sample list lengths do not match")
+    if clip_embeddings.ndim != 2 or clip_embeddings.shape[0] != count:
+        raise SamplingCheckpointError("clip_embeddings array shape does not match sample count")
+    if position != len(data):
+        raise SamplingCheckpointError("checkpoint crop data does not match its index")
+    ranges = [*brief, *((screen.first, screen.last) for screen in screens)]
+    if any(not 0 <= first <= last < count for first, last in ranges) or any(
+        not screen.first <= screen.sample <= screen.last
+        or (screen.base is not None and not 0 <= screen.base < index)
+        for index, screen in enumerate(screens)
+    ):
+        raise SamplingCheckpointError("checkpoint screen is outside the sample table")
+    return samples, FeatureOutput(screens, brief, clip_embeddings, sampling_timing)
 
 
 def has_matching_sampling_checkpoint(
@@ -412,7 +358,7 @@ def try_load_sampling_checkpoint(
     *,
     video_path: str | Path,
     config: KeyframeExtractionConfig,
-) -> tuple[SamplingOutput, FeatureOutput] | None:
+) -> tuple[SampleTable, FeatureOutput] | None:
     """Attempt to load a matching checkpoint, warning on corruption and returning None on miss."""
     checkpoint = Path(path)
     try:

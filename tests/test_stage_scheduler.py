@@ -1178,7 +1178,7 @@ def test_gpu_coschedule_blocks_paddle_torch_mix_without_2x_slack():
     whisper_torch = scheduler_module.transcription_phase_demand(
         "medium", backend="whisper", device="cuda:0"
     )
-    paddle_ocr = scheduler_module.frame_phase_demand("frames.rescue_ocr", device="cuda:0")
+    paddle_ocr = scheduler_module.frame_phase_demand("frames.ocr", device="cuda:0")
     assert paddle_ocr.framework == "paddle"
     assert whisper_torch.framework == "torch"
 
@@ -1199,11 +1199,16 @@ def test_gpu_coschedule_blocks_paddle_torch_mix_without_2x_slack():
     assert "cross-framework" in reason_11gb
 
     # Symmetric check: paddle active, torch candidate without 2x slack.
-    florence_torch = scheduler_module.frame_phase_demand(
-        "frames.florence_caption", device="cuda:0"
+    clip_torch = scheduler_module.frame_phase_demand("frames.clip_embed", device="cuda:0")
+    res_tight = RuntimeResources(
+        16,
+        64 * GIB,
+        gpu_devices=(
+            scheduler_module.GpuDeviceResources("cuda:0", 11 * GIB, 3 * GIB, "injected"),
+        ),
     )
     admitted_rev, reason_rev = gpu_scheduler.can_admit(
-        florence_torch, active=(paddle_ocr,), resources=res_11gb
+        clip_torch, active=(paddle_ocr,), resources=res_tight
     )
     assert admitted_rev is False
     assert "cross-framework" in reason_rev
@@ -1228,9 +1233,7 @@ def test_gpu_coschedule_caps_at_two_and_serializes_8gb_or_smaller_cards():
         "medium", backend="faster-whisper", device="cuda:0"
     )
     clip = scheduler_module.frame_phase_demand("frames.clip_embed", device="cuda:0")
-    florence = scheduler_module.frame_phase_demand(
-        "frames.florence_caption", device="cuda:0"
-    )
+    second_clip = scheduler_module.frame_phase_demand("frames.clip_embed", device="cuda:0")
 
     # 8 GiB card must strictly serialize GPU phases even with ample free VRAM.
     res_8gb = RuntimeResources(
@@ -1269,14 +1272,14 @@ def test_gpu_coschedule_caps_at_two_and_serializes_8gb_or_smaller_cards():
     )
     assert admitted_second is True
     admitted_third, reason_third = sched_24gb.can_admit(
-        florence, active=(whisper, clip), resources=res_24gb
+        second_clip, active=(whisper, clip), resources=res_24gb
     )
     assert admitted_third is False
     assert "maximum concurrent GPU phases" in reason_third
 
     # policy="serial" allows at most 1 phase total (even CPU + GPU).
     serial_sched = scheduler_module.GpuScheduler("serial", resource_probe=lambda: res_24gb)
-    cpu_decode = scheduler_module.frame_phase_demand("frames.decode_and_metrics")
+    cpu_decode = scheduler_module.frame_phase_demand("frames.decode")
     admitted_serial, _ = serial_sched.can_admit(
         cpu_decode, active=(whisper,), resources=res_24gb
     )
@@ -1429,9 +1432,7 @@ def test_gpu_scheduler_acquire_lease_respects_exclusive_waiter_registered_during
         "medium", backend="faster-whisper", device="cuda:0"
     )
     clip = scheduler_module.frame_phase_demand("frames.clip_embed", device="cuda:0")
-    florence = scheduler_module.frame_phase_demand(
-        "frames.florence_caption", device="cuda:0"
-    )
+    second_clip = scheduler_module.frame_phase_demand("frames.clip_embed", device="cuda:0")
 
     clip_in_probe = threading.Event()
     exclusive_registered = threading.Event()
@@ -1464,7 +1465,7 @@ def test_gpu_scheduler_acquire_lease_respects_exclusive_waiter_registered_during
 
         notifier = threading.Thread(target=notify_after_register, daemon=True)
         notifier.start()
-        lease = gpu_scheduler.acquire_lease(florence, exclusive=True, timeout=5.0)
+        lease = gpu_scheduler.acquire_lease(second_clip, exclusive=True, timeout=5.0)
         order.append("exclusive-acquired")
         gpu_scheduler.release_lease(lease)
         notifier.join(timeout=5.0)
@@ -1524,7 +1525,7 @@ def test_paddle_ocr_client_coscheduled_oom_propagates_without_persisting_failure
     whisper = scheduler_module.transcription_phase_demand(
         "medium", backend="faster-whisper", device="cuda:0"
     )
-    ocr_demand = scheduler_module.frame_phase_demand("frames.rescue_ocr", device="gpu:0")
+    ocr_demand = scheduler_module.frame_phase_demand("frames.ocr", device="gpu:0")
 
     whisper_lease = gpu_scheduler.acquire_lease(whisper)
     oom_seen = threading.Event()
@@ -1636,7 +1637,7 @@ def test_gpu_scheduler_solo_acquire_lease_skips_nvidia_smi_probe(monkeypatch):
 
     gpu_scheduler = scheduler_module.GpuScheduler("auto")
     clip = scheduler_module.frame_phase_demand("frames.clip_embed", device="cuda:0")
-    florence = scheduler_module.frame_phase_demand("frames.florence_caption", device="cuda:0")
+    second_clip = scheduler_module.frame_phase_demand("frames.clip_embed", device="cuda:0")
 
     solo_lease = gpu_scheduler.acquire_lease(clip)
     try:
@@ -1644,7 +1645,7 @@ def test_gpu_scheduler_solo_acquire_lease_skips_nvidia_smi_probe(monkeypatch):
         assert solo_lease.coscheduled_at_launch is False
         assert solo_lease.free_vram_at_launch is None
 
-        second_lease = gpu_scheduler.acquire_lease(florence, timeout=1.0)
+        second_lease = gpu_scheduler.acquire_lease(second_clip, timeout=1.0)
         try:
             assert vram_probe_calls == 1
             assert second_lease.coscheduled_at_launch is True
