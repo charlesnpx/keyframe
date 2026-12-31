@@ -88,6 +88,7 @@ def test_install_skill_script_falls_back_to_uv_when_python_unavailable(tmp_path)
     env = {
         **os.environ,
         "PATH": str(fake_bin),
+        "PWD": str(repo_root),
     }
     env.pop("PYTHON", None)
 

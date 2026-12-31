@@ -59,7 +59,7 @@ def test_hint_shows_a_changed_status_before_repeating_buttons():
 def test_timeline_has_each_event_once_in_order_and_separate_ocr(tmp_path):
     source = tmp_path / 'demo with "quotes".mp4'
     speech = [dict(start=1.7, end=3.1, text="first\nline", speaker="A"),
-              dict(start=90, end=91, text="second", words=["private"])]
+              dict(start=90, end=91, text="second", words=["unlisted-word"])]
     rows = [dict(timestamp=t, filename=frame_name(i, t),
                  ocr_text="Label\nID #123", caption="invented")
             for i, t in enumerate([0.1, 2.0, 98.4], 1)]
@@ -72,7 +72,7 @@ def test_timeline_has_each_event_once_in_order_and_separate_ocr(tmp_path):
     assert "00:00:02.0  -- image gap to 00:01:38.4" in text
     assert "00:01:38.4  -- no further image to 00:02:09.0" in text
     assert "A  first line" in text and "?  second" in text
-    assert "private" not in text and "invented" not in text
+    assert "unlisted-word" not in text and "invented" not in text
     assert (tmp_path / "ocr.txt").read_text().count("Label ID #123") == 3
 
 
