@@ -18,6 +18,7 @@ dependencies = [
     "huggingface-hub>=0.34,<1",
     "scikit-learn",
     "numpy",
+    "numba>=0.64",
     "pillow",
     "openai-whisper",
     "whisperx==3.8.6",
